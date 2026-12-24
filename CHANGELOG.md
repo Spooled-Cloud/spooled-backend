@@ -9,6 +9,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **Updated libraries with published security advisories.** `lettre` 0.11.23 to 0.11.26, the library that sends mail when `EMAIL_PROVIDER=smtp` (SMTP command and header injection, messages for a quoted
+  address sent to another one, forged replies before STARTTLS, crashes and unbounded memory on hostile server replies); `serde_json` 1.0.151 to 1.0.157 (untrusted input could overflow the stack);
+  `url` 2.5.8 to 2.5.9 (the same for nested `blob:` addresses); `jsonwebtoken` 11 to 12, which brings `curve25519-dalek` 5.1.0. Access tokens issued before the update stay valid.
+
 ---
 
 ## [0.1.131] - 2026-11-16
