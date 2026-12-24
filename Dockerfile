@@ -6,7 +6,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Build
 # -----------------------------------------------------------------------------
-FROM rust:1.98-bookworm AS builder
+FROM rust:1.100-trixie AS builder
 
 # Install build dependencies (including protoc for gRPC)
 RUN apt-get update && apt-get install -y \
@@ -46,12 +46,12 @@ RUN cargo build --release
 # -----------------------------------------------------------------------------
 # Stage 2: Runtime
 # -----------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
-    libssl3 \
+    libssl3t64 \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -84,7 +84,7 @@ EXPOSE 8080 9090 50051
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8080/health || exit 1
+    CMD curl -f "http://localhost:${PORT:-8080}/health" || exit 1
 
 # Run the application
 CMD ["/app/spooled-backend"]

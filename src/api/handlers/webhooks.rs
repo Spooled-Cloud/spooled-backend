@@ -10,6 +10,7 @@ use chrono::Utc;
 use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 
+use crate::announce::{JobSource, NewJob};
 use crate::api::handlers::jobs::{paged, split_page};
 use crate::api::handlers::require_unrestricted_key;
 use crate::api::middleware::limits::{
@@ -383,28 +384,16 @@ pub async fn custom(
         // Quota was already accounted for by the reservation above.
         state.metrics.jobs_enqueued.inc();
 
-        state.outgoing_webhooks.spawn_dispatch(
-            org_id.clone(),
-            "job.created".to_string(),
-            returned_id.clone(),
-            serde_json::json!({
-                "job_id": returned_id,
-                "queue_name": request.queue_name,
-                "priority": priority,
-                "status": "pending",
-                "source": "incoming_webhook",
-            }),
+        state.announcer().job_created(
+            &org_id,
+            NewJob {
+                id: &returned_id,
+                queue_name: &request.queue_name,
+                priority,
+                status: "pending",
+            },
+            JobSource::IncomingWebhook,
         );
-    }
-
-    // Publish to Redis with org context to prevent cross-tenant leakage
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:queue:{}", org_id, request.queue_name),
-                &returned_id,
-            )
-            .await;
     }
 
     Ok(Json(CustomWebhookResponse {
@@ -503,7 +492,7 @@ fn require_webhook_token(
     configured_token: Option<&str>,
     provided_token: Option<&str>,
 ) -> AppResult<()> {
-    let Some(expected) = configured_token else {
+    let Some(expected) = configured_token.filter(|token| !token.trim().is_empty()) else {
         // Do not allow public ingestion; force token configuration via dashboard/API.
         return Err(AppError::Authentication(
             "Webhook token is not configured for this organization".to_string(),

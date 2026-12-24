@@ -21,11 +21,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, error, info, warn};
 
+use crate::announce::{Announcer, JobSource, NewJob};
 use crate::api::middleware::limits::{
     check_active_jobs_added, check_job_limits_generic, check_new_queue_limit_generic,
     check_new_queue_limit_generic_conn, check_payload_size_generic, daily_jobs_limit,
     lock_resource, queue_job_defaults, queue_name_exists, refund_daily_jobs,
-    try_increment_daily_jobs, LimitCheckError,
+    try_increment_daily_jobs, LimitCheckError, BUSY_RETRY_AFTER_SECS,
 };
 use crate::cache::RedisCache;
 use crate::config::{PlanLimits, QueueSettings, WorkerSettings};
@@ -46,14 +47,18 @@ use crate::grpc::proto::{
     queue_service_server::QueueService, CompleteRequest, CompleteResponse, DequeueRequest,
     DequeueResponse, EnqueueRequest, EnqueueResponse, FailRequest, FailResponse, GetJobRequest,
     GetJobResponse, GetQueueStatsRequest, GetQueueStatsResponse, Job, ProcessRequest,
-    ProcessResponse, RenewLeaseRequest, RenewLeaseResponse, StreamJobsRequest,
+    ProcessResponse, ReleaseRequest, ReleaseResponse, RenewLeaseRequest, RenewLeaseResponse,
+    StreamJobsRequest,
 };
 use crate::grpc::validation::lease_duration_or_default;
-use crate::models::Job as DbJob;
+use crate::grpc::{rate_limited, rate_limited_until, refused_for};
+use crate::models::{columns, Job as DbJob};
 use crate::observability::Metrics;
 use crate::outgoing_webhooks::service::OutgoingWebhookService;
-use crate::queue::settle::{self, CompletedJob, FailedJob, HeldLease, Settled};
+use crate::queue::claim::{ready_jobs, ready_since, CLAIM_FOR_KEY_SQL, CLAIM_UNPAUSED_SQL};
+use crate::queue::settle::{self, FailedJob, HeldLease, Settled};
 use crate::queue::WorkerOpOutcome;
+use crate::shutdown::Shutdown;
 
 /// Maximum error message length
 #[cfg(test)]
@@ -91,7 +96,7 @@ pub struct QueueServiceImpl {
     pool: Arc<PgPool>,
     metrics: Arc<Metrics>,
     cache: Option<RedisCache>,
-    outgoing_webhooks: Arc<OutgoingWebhookService>,
+    announce: Announcer,
     /// Shared with REST (`QUEUE_DEFAULT_*`) so omit/`<=0` proto3 zeros match.
     queue_defaults: QueueSettings,
     /// Mirror REST `RATE_LIMIT_FAIL_CLOSED`.
@@ -102,6 +107,8 @@ pub struct QueueServiceImpl {
     stream_slots: Arc<StreamSlots>,
     /// Wakes a StreamJobs stream when this process settles the job it waits on.
     settle_signals: Arc<SettleSignals>,
+    /// Ends the streams when the server stops.
+    shutdown: Shutdown,
 }
 
 /// An org's plan rate limits, as REST's `plan_rate_limit` computes and caches
@@ -261,13 +268,19 @@ impl QueueServiceImpl {
             worker_settings,
             pool,
             metrics,
+            announce: Announcer::new(cache.clone(), outgoing_webhooks),
             cache,
-            outgoing_webhooks,
             queue_defaults,
             rate_limit_fail_closed,
             stream_slots: Arc::default(),
             settle_signals: Arc::default(),
+            shutdown: Shutdown::default(),
         }
+    }
+
+    /// Once this begins, the streams claim nothing more and end.
+    pub fn shutdown(&self) -> Shutdown {
+        self.shutdown.clone()
     }
 
     /// Lease for a claim: `<= 0` (omitted) is
@@ -309,6 +322,16 @@ impl QueueServiceImpl {
             self.queue_defaults.default_timeout_secs.clamp(1, 86400)
         } else {
             value.clamp(1, 86400)
+        }
+    }
+
+    /// The service for calls that report on a job a worker holds already. They are
+    /// answered while Redis is down, also with `RATE_LIMIT_FAIL_CLOSED`: refused, a
+    /// finished job runs a second time when its lease ends.
+    fn for_held_jobs(&self) -> Self {
+        Self {
+            rate_limit_fail_closed: false,
+            ..self.clone()
         }
     }
 
@@ -382,10 +405,10 @@ impl QueueServiceImpl {
         // Key window first: a key 429 must not spend an org token.
         if let Some(per_min) = api_key_per_minute {
             let per_min = per_min.max(1) as u32;
-            let key = format!("rate_limit:grpc:api_key:{}", api_key_id);
+            let key = crate::api::middleware::plan_rate_limit::api_key_window_key(api_key_id);
             match cache.check_rate_limit(&key, per_min, 60).await {
                 Ok(rl) if !rl.allowed => {
-                    return Err(Status::resource_exhausted("Rate limit exceeded"));
+                    return Err(rate_limited_until(rl.reset_at));
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -398,13 +421,13 @@ impl QueueServiceImpl {
             }
         }
 
-        let bucket_key = format!("rate_limit:grpc:org:{}", org_id);
+        let bucket_key = crate::api::middleware::plan_rate_limit::org_bucket_key(org_id);
         match cache
             .check_token_bucket(&bucket_key, org_limits.rps, org_limits.burst)
             .await
         {
             Ok(result) if !result.allowed => {
-                return Err(Status::resource_exhausted("Rate limit exceeded"));
+                return Err(rate_limited(result.retry_after_ms));
             }
             Ok(_) => {}
             Err(e) => {
@@ -524,51 +547,19 @@ impl QueueServiceImpl {
     ) -> Result<Option<DbJob>, Status> {
         let lease_id = uuid::Uuid::new_v4().to_string();
 
-        let job: Option<DbJob> = sqlx::query_as(
-            r#"
-            UPDATE jobs
-            SET
-                status = 'processing',
-                started_at = NOW(),
-                assigned_worker_id = $1,
-                lease_id = $2,
-                lease_expires_at = NOW() + ($3 || ' seconds')::INTERVAL,
-                -- The granted length, so a REST heartbeat that names none keeps it.
-                lease_duration_secs = $3,
-                updated_at = NOW()
-            WHERE id = (
-                SELECT id FROM jobs
-                WHERE organization_id = $4
-                  AND queue_name = $5
-                  AND status IN ('pending', 'scheduled')
-                  AND (scheduled_at IS NULL OR scheduled_at <= NOW())
-                  AND (expires_at IS NULL OR expires_at > NOW())
-                  AND (dependencies_met IS NULL OR dependencies_met = TRUE)
-                  -- Respect paused queues, matching the REST dequeue path.
-                  AND NOT EXISTS (
-                      SELECT 1 FROM queue_config qc
-                      WHERE qc.organization_id = $4
-                        AND qc.queue_name = $5
-                        AND qc.enabled = false
-                  )
-                ORDER BY priority DESC, created_at ASC
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING *
-            "#,
-        )
-        .bind(worker_id)
-        .bind(&lease_id)
-        .bind(lease_duration)
-        .bind(org_id)
-        .bind(queue_name)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to claim job");
-            Status::internal("Failed to claim job")
-        })?;
+        let job: Option<DbJob> = sqlx::query_as(CLAIM_UNPAUSED_SQL)
+            .bind(worker_id)
+            .bind(&lease_id)
+            .bind(org_id)
+            .bind(queue_name)
+            .bind(1_i32)
+            .bind(lease_duration)
+            .fetch_optional(self.pool.as_ref())
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to claim job");
+                Status::internal("Failed to claim job")
+            })?;
 
         Ok(job)
     }
@@ -641,6 +632,7 @@ impl QueueService for QueueServiceImpl {
                 }
                 // Not expected for payload checks, but map defensively
                 LimitCheckError::LimitExceeded(err) => Status::resource_exhausted(err.to_string()),
+                LimitCheckError::Busy => refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS),
             })?;
 
         // A replay is answered before the quota check. At a full daily cap the
@@ -683,6 +675,7 @@ impl QueueService for QueueServiceImpl {
                     Status::internal("Failed to check job limits")
                 }
                 LimitCheckError::LimitExceeded(err) => Status::resource_exhausted(err.to_string()),
+                LimitCheckError::Busy => refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS),
                 LimitCheckError::PayloadTooLarge { .. } => {
                     // Not expected for job count checks
                     Status::internal("Limit check error")
@@ -896,6 +889,7 @@ impl QueueService for QueueServiceImpl {
                     LimitCheckError::LimitExceeded(err) => {
                         Status::resource_exhausted(err.to_string())
                     }
+                    LimitCheckError::Busy => refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS),
                     other => {
                         error!(error = %other, "Failed to check the active jobs limit");
                         Status::internal("Failed to check limits")
@@ -930,18 +924,15 @@ impl QueueService for QueueServiceImpl {
         );
 
         if created {
-            self.outgoing_webhooks.spawn_dispatch(
-                auth.organization_id.clone(),
-                "job.created".to_string(),
-                returned_id.clone(),
-                // Same shape as REST `POST /jobs`: the real initial status (a
-                // future `scheduled_at` is `scheduled`) and the priority.
-                serde_json::json!({
-                    "job_id": returned_id,
-                    "queue_name": req.queue_name,
-                    "priority": req.priority,
-                    "status": status,
-                }),
+            self.announce.job_created(
+                &auth.organization_id,
+                NewJob {
+                    id: &returned_id,
+                    queue_name: &req.queue_name,
+                    priority: req.priority,
+                    status,
+                },
+                JobSource::Request,
             );
         }
 
@@ -1015,7 +1006,7 @@ impl QueueService for QueueServiceImpl {
                 dead_letter_oversized(
                     self.pool.as_ref(),
                     &self.metrics,
-                    &self.outgoing_webhooks,
+                    &self.announce,
                     &job,
                     size,
                 )
@@ -1058,15 +1049,11 @@ impl QueueService for QueueServiceImpl {
         );
 
         for job in &jobs {
-            self.outgoing_webhooks.spawn_dispatch(
-                auth.organization_id.clone(),
-                "job.started".to_string(),
-                job.id.clone(),
-                serde_json::json!({
-                    "job_id": job.id,
-                    "queue_name": job.queue_name,
-                    "worker_id": req.worker_id,
-                }),
+            self.announce.job_started(
+                &auth.organization_id,
+                &job.id,
+                &job.queue_name,
+                &req.worker_id,
             );
         }
 
@@ -1081,7 +1068,8 @@ impl QueueService for QueueServiceImpl {
         let auth =
             authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
                 .await?;
-        self.enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
+        self.for_held_jobs()
+            .enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
             .await?;
         let req = request.into_inner();
 
@@ -1127,12 +1115,8 @@ impl QueueService for QueueServiceImpl {
         if let Some(ms) = job.duration_ms {
             self.metrics.job_duration.observe(ms.max(0) as f64 / 1000.0);
         }
-        dispatch_completed(
-            &self.outgoing_webhooks,
-            &auth.organization_id,
-            &req.job_id,
-            job,
-        );
+        self.announce
+            .job_completed(&auth.organization_id, &req.job_id, job);
 
         Ok(Response::new(CompleteResponse { success: true }))
     }
@@ -1142,7 +1126,8 @@ impl QueueService for QueueServiceImpl {
         let auth =
             authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
                 .await?;
-        self.enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
+        self.for_held_jobs()
+            .enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
             .await?;
         let req = request.into_inner();
 
@@ -1186,7 +1171,7 @@ impl QueueService for QueueServiceImpl {
         announce_failure(
             self.pool.as_ref(),
             &self.metrics,
-            &self.outgoing_webhooks,
+            &self.announce,
             &auth.organization_id,
             &req.job_id,
             &error_message,
@@ -1209,7 +1194,8 @@ impl QueueService for QueueServiceImpl {
         let auth =
             authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
                 .await?;
-        self.enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
+        self.for_held_jobs()
+            .enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
             .await?;
         let req = request.into_inner();
 
@@ -1254,6 +1240,48 @@ impl QueueService for QueueServiceImpl {
         }))
     }
 
+    /// Give a claimed job back
+    async fn release(
+        &self,
+        request: Request<ReleaseRequest>,
+    ) -> Result<Response<ReleaseResponse>, Status> {
+        let auth =
+            authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
+                .await?;
+        self.for_held_jobs()
+            .enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
+            .await?;
+        let req = request.into_inner();
+
+        if req.job_id.is_empty() {
+            return Err(Status::invalid_argument("Job ID is required"));
+        }
+        validate_worker_id(&req.worker_id)?;
+        let lease = HeldLease {
+            job_id: &req.job_id,
+            worker_id: &req.worker_id,
+            org_id: &auth.organization_id,
+            lease_id: Some(Self::require_lease_id(&req.lease_id)?),
+            queues: queue_scope_filter(&auth),
+        };
+        let settled = settle::release_in(self.pool.as_ref(), lease)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to release job");
+                internal_or_refused(&e, "Failed to release job")
+            })?;
+        let Settled::Done(job) = settled else {
+            return Err(worker_miss_status(settled.outcome()));
+        };
+        self.metrics.jobs_processing.dec();
+        if job.status == "pending" {
+            self.metrics.jobs_pending.inc();
+        }
+        self.settle_signals.settled(&req.job_id);
+        self.announce.job_released(&job);
+        Ok(Response::new(ReleaseResponse { success: true }))
+    }
+
     /// Get job by ID
     async fn get_job(
         &self,
@@ -1272,7 +1300,7 @@ impl QueueService for QueueServiceImpl {
 
         let allowed_queues = queue_scope_filter(&auth);
         let job: Option<DbJob> = sqlx::query_as(
-            "SELECT * FROM jobs WHERE id = $1 AND organization_id = $2 AND queue_in_key_scope(queue_name, $3::TEXT[])",
+            concat!("SELECT ", columns!(jobs), " FROM jobs WHERE id = $1 AND organization_id = $2 AND queue_in_key_scope(queue_name, $3::TEXT[])"),
         )
                 .bind(&req.job_id)
                 .bind(&auth.organization_id)
@@ -1308,7 +1336,7 @@ impl QueueService for QueueServiceImpl {
         Self::validate_queue_name(&req.queue_name)?;
         Self::require_queue_access(&auth, &req.queue_name)?;
 
-        let stats: (i64, i64, i64, i64, i64, i64, i64, Option<i64>) = sqlx::query_as(
+        let stats: (i64, i64, i64, i64, i64, i64, i64, Option<i64>) = sqlx::query_as(concat!(
             r#"
             SELECT
                 COUNT(*) FILTER (WHERE status = 'pending') as pending,
@@ -1318,11 +1346,15 @@ impl QueueService for QueueServiceImpl {
                 COUNT(*) FILTER (WHERE status = 'failed') as failed,
                 COUNT(*) FILTER (WHERE status = 'deadletter') as deadletter,
                 COUNT(*) as total,
-                EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status = 'pending')))::BIGINT * 1000 as max_age_ms
+                EXTRACT(EPOCH FROM (NOW() - MIN("#,
+            ready_since!(),
+            ") FILTER (WHERE ",
+            ready_jobs!(),
+            r#")))::BIGINT * 1000 as max_age_ms
             FROM jobs
             WHERE queue_name = $1 AND organization_id = $2
-            "#,
-        )
+            "#
+        ))
         .bind(&req.queue_name)
         .bind(&auth.organization_id)
         .fetch_one(self.pool.as_ref())
@@ -1399,6 +1431,7 @@ impl QueueService for QueueServiceImpl {
         let this = self.clone();
         tokio::spawn(async move {
             let _slot = slot;
+            let (shutdown, end) = (this.shutdown(), tx.clone());
             this.run_job_stream(
                 tx,
                 auth.organization_id,
@@ -1408,22 +1441,16 @@ impl QueueService for QueueServiceImpl {
                 lease_duration,
             )
             .await;
+            if shutdown.has_begun() {
+                let _ = end.send(Err(going_away())).await;
+            }
         });
 
-        let outgoing_webhooks = self.outgoing_webhooks.clone();
+        let announce = self.announce.clone();
         let stream = ReceiverStream::new(rx).map(move |item: Result<BufferedJob, Status>| {
             item.map(|buffered| {
                 let job = buffered.deliver();
-                outgoing_webhooks.spawn_dispatch(
-                    org_id.clone(),
-                    "job.started".to_string(),
-                    job.id.clone(),
-                    serde_json::json!({
-                        "job_id": job.id,
-                        "queue_name": job.queue_name,
-                        "worker_id": worker_id,
-                    }),
-                );
+                announce.job_started(&org_id, &job.id, &job.queue_name, &worker_id);
                 job
             })
         });
@@ -1454,11 +1481,20 @@ impl QueueService for QueueServiceImpl {
         let this = self.clone();
 
         let (tx, rx) = mpsc::channel(16);
+        let mut shutdown = Box::pin(self.shutdown.begun());
 
         // Spawn background task to handle incoming requests
         tokio::spawn(async move {
             loop {
-                let req = match stream.message().await {
+                let message = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => {
+                        let _ = tx.send(Err(going_away())).await;
+                        break;
+                    }
+                    message = stream.message() => message,
+                };
+                let req = match message {
                     Ok(Some(req)) => req,
                     Ok(None) => break,
                     // A broken request stream (oversized or malformed message, a
@@ -1481,7 +1517,14 @@ impl QueueService for QueueServiceImpl {
 
                 // IMPORTANT: enforce rate limits per message, otherwise the stream can bypass limits.
                 // The key's limit as it is now: a limit removed mid-stream is gone.
-                if let Err(status) = this
+                use crate::grpc::proto::process_request::Request as Message;
+                let limiter = match req.request {
+                    Some(Message::Complete(_) | Message::Fail(_) | Message::RenewLease(_)) => {
+                        this.for_held_jobs()
+                    }
+                    Some(Message::Dequeue(_)) | None => this.clone(),
+                };
+                if let Err(status) = limiter
                     .enforce_rate_limits(&org_id, &api_key_id, current_auth.rate_limit)
                     .await
                 {
@@ -1504,7 +1547,7 @@ impl QueueService for QueueServiceImpl {
                         handle_process_dequeue(
                             &pool,
                             &metrics,
-                            &this.outgoing_webhooks,
+                            &this.announce,
                             &org_id,
                             &api_key_id,
                             this.lease_secs(dequeue_req.lease_duration_secs),
@@ -1517,7 +1560,7 @@ impl QueueService for QueueServiceImpl {
                         let response = handle_process_complete(
                             &pool,
                             &metrics,
-                            &this.outgoing_webhooks,
+                            &this.announce,
                             &org_id,
                             &api_key_id,
                             complete_req,
@@ -1531,7 +1574,7 @@ impl QueueService for QueueServiceImpl {
                         let response = handle_process_fail(
                             &pool,
                             &metrics,
-                            &this.outgoing_webhooks,
+                            &this.announce,
                             &org_id,
                             &api_key_id,
                             fail_req,
@@ -1566,6 +1609,15 @@ impl QueueService for QueueServiceImpl {
 }
 
 impl QueueServiceImpl {
+    /// Wait `delay`; `true`, and at once, when the stream has to end: its consumer
+    /// went away or the server stops.
+    async fn pause<T>(&self, tx: &mpsc::Sender<T>, delay: Duration) -> bool {
+        tokio::select! {
+            _ = tx.closed() => true,
+            stopping = self.shutdown.within(delay) => stopping,
+        }
+    }
+
     /// Producer behind one StreamJobs stream. It keeps one job out with the
     /// worker at a time: the next job is claimed only once the worker no longer
     /// holds the previous one (completed, failed, released, or its lease ran
@@ -1589,7 +1641,11 @@ impl QueueServiceImpl {
         // The last job handed to the worker: (job id, lease id, settle wake-up).
         let mut held: Option<(String, String, SettleWatch)> = None;
         let mut settle_check = first_settle_check;
+        let mut shutdown = std::pin::pin!(self.shutdown.begun());
         loop {
+            if self.shutdown.has_begun() {
+                break;
+            }
             if let Some((job_id, lease_id, watch)) = held.as_ref() {
                 match delivery_still_held(self.pool.as_ref(), &org_id, job_id, lease_id).await {
                     Ok(true) => {
@@ -1598,6 +1654,7 @@ impl QueueServiceImpl {
                                 debug!(worker = %worker_id, "Stream closed by client");
                                 break;
                             }
+                            _ = &mut shutdown => {}
                             _ = watch.notify.notified() => {}
                             _ = tokio::time::sleep(settle_check) => {
                                 settle_check = (settle_check * 2).min(poll_interval);
@@ -1621,7 +1678,11 @@ impl QueueServiceImpl {
 
             // Wait until the transport has taken the previous message. Fails once
             // the client has gone.
-            let Ok(permit) = tx.reserve().await else {
+            let permit = tokio::select! {
+                _ = &mut shutdown => break,
+                permit = tx.reserve() => permit,
+            };
+            let Ok(permit) = permit else {
                 debug!(worker = %worker_id, "Stream closed by client");
                 break;
             };
@@ -1646,60 +1707,16 @@ impl QueueServiceImpl {
 
             // Try to claim a job
             let lease_id = uuid::Uuid::new_v4().to_string();
-            let job_result: Result<Option<DbJob>, _> = sqlx::query_as(
-                r#"
-                UPDATE jobs
-                SET
-                    status = 'processing',
-                    assigned_worker_id = $1,
-                    lease_id = $2,
-                    lease_expires_at = NOW() + ($3 || ' seconds')::INTERVAL,
-                    -- The granted length, so a REST heartbeat that names none keeps it.
-                    lease_duration_secs = $3,
-                    started_at = NOW(),
-                    updated_at = NOW()
-                WHERE id = (
-                    SELECT id FROM jobs
-                    WHERE organization_id = $4
-                      AND queue_name = $5
-                      AND EXISTS (
-                          SELECT 1
-                          FROM api_keys k
-                          INNER JOIN organizations o ON o.id = k.organization_id
-                          WHERE k.id = $6
-                            AND k.organization_id = jobs.organization_id
-                            AND k.is_active = TRUE
-                            AND (k.expires_at IS NULL OR k.expires_at > NOW())
-                            AND o.plan_tier <> 'deleted'
-                            AND queue_in_key_scope(jobs.queue_name, k.queues)
-                      )
-                      AND status IN ('pending', 'scheduled')
-                      AND (scheduled_at IS NULL OR scheduled_at <= NOW())
-                      AND (expires_at IS NULL OR expires_at > NOW())
-                      AND (dependencies_met IS NULL OR dependencies_met = TRUE)
-                      -- Respect paused queues (queue_config.enabled = false), matching
-                      -- the REST QueueManager::dequeue_batch path.
-                      AND NOT EXISTS (
-                          SELECT 1 FROM queue_config qc
-                          WHERE qc.organization_id = $4
-                            AND qc.queue_name = $5
-                            AND qc.enabled = false
-                      )
-                    ORDER BY priority DESC, created_at ASC
-                    LIMIT 1
-                    FOR UPDATE SKIP LOCKED
-                )
-                RETURNING *
-                "#,
-            )
-            .bind(&worker_id)
-            .bind(&lease_id)
-            .bind(lease_duration)
-            .bind(&org_id)
-            .bind(&queue_name)
-            .bind(&api_key_id)
-            .fetch_optional(&mut *operation_tx)
-            .await;
+            let job_result: Result<Option<DbJob>, _> = sqlx::query_as(CLAIM_FOR_KEY_SQL)
+                .bind(&worker_id)
+                .bind(&lease_id)
+                .bind(&org_id)
+                .bind(&queue_name)
+                .bind(1_i32)
+                .bind(lease_duration)
+                .bind(&api_key_id)
+                .fetch_optional(&mut *operation_tx)
+                .await;
 
             let job = match job_result {
                 Ok(Some(job)) => job,
@@ -1711,7 +1728,7 @@ impl QueueServiceImpl {
                     }
                     drop(permit);
                     // No jobs available, wait before polling again
-                    if sleep_unless_closed(&tx, poll_interval).await {
+                    if self.pause(&tx, poll_interval).await {
                         break;
                     }
                     continue;
@@ -1735,12 +1752,18 @@ impl QueueServiceImpl {
                 dead_letter_oversized(
                     self.pool.as_ref(),
                     &self.metrics,
-                    &self.outgoing_webhooks,
+                    &self.announce,
                     &job,
                     size,
                 )
                 .await;
                 continue;
+            }
+
+            // Nobody may be there any more to complete it.
+            if self.shutdown.has_begun() {
+                let _ = operation_tx.rollback().await;
+                break;
             }
 
             // Charged per delivered job, against the key's current limit. Over the
@@ -1754,7 +1777,7 @@ impl QueueServiceImpl {
                 let _ = operation_tx.rollback().await;
                 drop(permit);
                 debug!(worker = %worker_id, reason = %status.message(), "StreamJobs held back by the rate limit");
-                if sleep_unless_closed(&tx, poll_interval).await {
+                if self.pause(&tx, poll_interval).await {
                     break;
                 }
                 continue;
@@ -1913,12 +1936,11 @@ async fn begin_stream_operation<'a>(
     ))
 }
 
-/// Wait `delay`, or less if the stream's consumer goes away; `true` when it did.
-async fn sleep_unless_closed<T>(tx: &mpsc::Sender<T>, delay: Duration) -> bool {
-    tokio::select! {
-        _ = tx.closed() => true,
-        _ = tokio::time::sleep(delay) => false,
-    }
+/// How a job stream ends when the server stops. Clients open a new one, which
+/// another server or this one after its restart answers; a job they hold stays
+/// theirs until its lease ends.
+fn going_away() -> Status {
+    Status::unavailable("Server is shutting down; open a new stream")
 }
 
 /// INTERNAL with `message`, unless the database refused a NUL character: that is
@@ -1967,34 +1989,42 @@ fn enqueue_db_error_status(e: &sqlx::Error) -> Status {
 
 /// Undo a claim whose job never reached the worker: back to `pending` with the
 /// lease and the start time cleared and `retry_count` untouched. Fenced on the claim's `lease_id`,
-/// so a job settled or claimed again since is left alone. Returns whether the
-/// job was released.
+/// so a job settled or claimed again since is left alone. A step whose workflow
+/// was cancelled meanwhile is cancelled. Returns whether the job was released.
 async fn release_unsent_claim(pool: &PgPool, org_id: &str, job_id: &str, lease_id: &str) -> bool {
-    let released = sqlx::query(
-        r#"
-        UPDATE jobs
-        SET
-            status = 'pending',
-            assigned_worker_id = NULL,
-            lease_id = NULL,
-            lease_expires_at = NULL,
-            started_at = NULL,
-            updated_at = NOW()
-        WHERE id = $1
-          AND organization_id = $2
-          AND lease_id = $3
-          AND status = 'processing'
-        "#,
-    )
-    .bind(job_id)
-    .bind(org_id)
-    .bind(lease_id)
-    .execute(pool)
-    .await;
-
-    match released {
-        Ok(done) => {
-            let released = done.rows_affected() > 0;
+    let release = || async {
+        let mut tx = pool.begin().await?;
+        let released: Option<Option<String>> = sqlx::query_scalar(
+            r#"
+            UPDATE jobs
+            SET
+                status = 'pending',
+                assigned_worker_id = NULL,
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                started_at = NULL,
+                updated_at = NOW()
+            WHERE id = $1
+              AND organization_id = $2
+              AND lease_id = $3
+              AND status = 'processing'
+            RETURNING workflow_id
+            "#,
+        )
+        .bind(job_id)
+        .bind(org_id)
+        .bind(lease_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(Some(_)) = &released {
+            let step = [job_id.to_string()];
+            crate::queue::cancel_steps_of_cancelled_workflows(&mut tx, &step).await?;
+        }
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(released.is_some())
+    };
+    match repeat_on_conflict("release claim", release).await {
+        Ok(released) => {
             if released {
                 debug!(job_id = %job_id, "Released an undelivered job claim");
             }
@@ -2024,7 +2054,7 @@ async fn release_unsent_claim(pool: &PgPool, org_id: &str, job_id: &str, lease_i
 async fn dead_letter_oversized(
     pool: &PgPool,
     metrics: &Metrics,
-    outgoing_webhooks: &Arc<OutgoingWebhookService>,
+    announce: &Announcer,
     job: &DbJob,
     size: usize,
 ) {
@@ -2117,29 +2147,18 @@ async fn dead_letter_oversized(
         "Dead-lettered a job too large for a gRPC message"
     );
 
-    let event = serde_json::json!({
-        "job_id": job.id,
-        "queue_name": job.queue_name,
-        "status": "deadletter",
-        "error": reason,
-    });
-    outgoing_webhooks.spawn_dispatch(
-        job.organization_id.clone(),
-        "job.failed".to_string(),
-        job.id.clone(),
-        event.clone(),
-    );
-    if let Some(url) = job.completion_webhook.clone().filter(|u| !u.is_empty()) {
-        crate::outgoing_webhooks::service::spawn_completion_webhook(
-            &job.organization_id,
-            url,
-            "job.failed".to_string(),
-            event,
-            job.completion_webhook_secret
-                .clone()
-                .filter(|s| !s.is_empty()),
-        );
-    }
+    let failed = FailedJob {
+        queue_name: job.queue_name.clone(),
+        workflow_id: job.workflow_id.clone(),
+        status: "deadletter".to_string(),
+        retry_count: job.retry_count,
+        scheduled_at: None,
+        retry_delay_secs: None,
+        completion_webhook: job.completion_webhook.clone(),
+        completion_webhook_secret: job.completion_webhook_secret.clone(),
+    };
+    // Nobody heard of the claim, so for everybody else it was still waiting.
+    announce.job_failed(&job.organization_id, &job.id, "pending", failed, &reason);
 }
 
 fn process_status_error(status: &Status) -> ProcessResponse {
@@ -2173,7 +2192,7 @@ fn truncate_error_message(message: &str) -> String {
 async fn handle_process_dequeue(
     pool: &PgPool,
     metrics: &Metrics,
-    outgoing_webhooks: &Arc<OutgoingWebhookService>,
+    announce: &Announcer,
     org_id: &str,
     api_key_id: &str,
     lease_duration: i32,
@@ -2199,47 +2218,15 @@ async fn handle_process_dequeue(
             };
         let lease_id = uuid::Uuid::new_v4().to_string();
 
-        let job: Result<Option<DbJob>, _> = sqlx::query_as(
-            r#"
-            UPDATE jobs
-            SET
-                status = 'processing',
-                assigned_worker_id = $1,
-                lease_id = $2,
-                lease_expires_at = NOW() + ($3 || ' seconds')::INTERVAL,
-                -- The granted length, so a REST heartbeat that names none keeps it.
-                lease_duration_secs = $3,
-                started_at = NOW(),
-                updated_at = NOW()
-            WHERE id = (
-                SELECT id FROM jobs
-                WHERE organization_id = $4
-                  AND queue_name = $5
-                  AND status IN ('pending', 'scheduled')
-                  AND (scheduled_at IS NULL OR scheduled_at <= NOW())
-                  AND (expires_at IS NULL OR expires_at > NOW())
-                  AND (dependencies_met IS NULL OR dependencies_met = TRUE)
-                  -- Respect paused queues, matching the REST dequeue path.
-                  AND NOT EXISTS (
-                      SELECT 1 FROM queue_config qc
-                      WHERE qc.organization_id = $4
-                        AND qc.queue_name = $5
-                        AND qc.enabled = false
-                  )
-                ORDER BY priority DESC, created_at ASC
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING *
-            "#,
-        )
-        .bind(&req.worker_id)
-        .bind(&lease_id)
-        .bind(lease_duration)
-        .bind(org_id)
-        .bind(&req.queue_name)
-        .fetch_optional(&mut *tx)
-        .await;
+        let job: Result<Option<DbJob>, _> = sqlx::query_as(CLAIM_UNPAUSED_SQL)
+            .bind(&req.worker_id)
+            .bind(&lease_id)
+            .bind(org_id)
+            .bind(&req.queue_name)
+            .bind(1_i32)
+            .bind(lease_duration)
+            .fetch_optional(&mut *tx)
+            .await;
 
         match job {
             Ok(Some(job)) => {
@@ -2250,7 +2237,7 @@ async fn handle_process_dequeue(
                 let job_proto = job_to_proto(&job);
                 let size = prost::encoding::message::encoded_len(1, &job_proto);
                 if size > MAX_GRPC_MESSAGE_SIZE {
-                    dead_letter_oversized(pool, metrics, outgoing_webhooks, &job, size).await;
+                    dead_letter_oversized(pool, metrics, announce, &job, size).await;
                     continue;
                 }
                 metrics.jobs_processing.inc();
@@ -2265,16 +2252,7 @@ async fn handle_process_dequeue(
                     }),
                 )
                 .await;
-                outgoing_webhooks.spawn_dispatch(
-                    org_id.to_string(),
-                    "job.started".to_string(),
-                    job.id.clone(),
-                    serde_json::json!({
-                        "job_id": job.id,
-                        "queue_name": job.queue_name,
-                        "worker_id": req.worker_id,
-                    }),
-                );
+                announce.job_started(org_id, &job.id, &job.queue_name, &req.worker_id);
                 return ProcessResponse {
                     response: Some(crate::grpc::proto::process_response::Response::Job(
                         job_proto,
@@ -2348,36 +2326,6 @@ fn worker_miss_response(outcome: WorkerOpOutcome) -> ProcessResponse {
     process_error(code, &message)
 }
 
-/// `job.completed` and the job's completion webhook.
-fn dispatch_completed(
-    outgoing_webhooks: &Arc<OutgoingWebhookService>,
-    org_id: &str,
-    job_id: &str,
-    job: CompletedJob,
-) {
-    let event = serde_json::json!({
-        "job_id": job_id,
-        "queue_name": job.queue_name,
-        "status": "completed",
-        "result": job.result,
-    });
-    outgoing_webhooks.spawn_dispatch(
-        org_id.to_string(),
-        "job.completed".to_string(),
-        job_id.to_string(),
-        event.clone(),
-    );
-    if let Some(url) = job.completion_webhook.filter(|u| !u.is_empty()) {
-        crate::outgoing_webhooks::service::spawn_completion_webhook(
-            org_id,
-            url,
-            "job.completed".to_string(),
-            event,
-            job.completion_webhook_secret.filter(|s| !s.is_empty()),
-        );
-    }
-}
-
 /// The answer to a `Fail` that was applied before.
 fn repeated_failure(job: &settle::Repeat) -> FailResponse {
     FailResponse {
@@ -2387,12 +2335,11 @@ fn repeated_failure(job: &settle::Repeat) -> FailResponse {
     }
 }
 
-/// Everything that follows a reported failure: metrics, history and, for a
-/// dead-lettered job, `job.failed` and the completion webhook.
+/// Everything that follows a reported failure: metrics, history and events.
 async fn announce_failure(
     pool: &PgPool,
     metrics: &Metrics,
-    outgoing_webhooks: &Arc<OutgoingWebhookService>,
+    announce: &Announcer,
     org_id: &str,
     job_id: &str,
     error: &str,
@@ -2401,31 +2348,10 @@ async fn announce_failure(
     metrics.jobs_failed.inc();
     metrics.jobs_processing.dec();
     crate::queue::record_failure(pool, job_id, &job, error, Some("grpc")).await;
-    if job.will_retry() {
-        return;
+    if job.is_dead_lettered() {
+        metrics.jobs_deadlettered.inc();
     }
-    metrics.jobs_deadlettered.inc();
-    let event = serde_json::json!({
-        "job_id": job_id,
-        "queue_name": job.queue_name,
-        "status": job.status,
-        "error": error,
-    });
-    outgoing_webhooks.spawn_dispatch(
-        org_id.to_string(),
-        "job.failed".to_string(),
-        job_id.to_string(),
-        event.clone(),
-    );
-    if let Some(url) = job.completion_webhook.filter(|u| !u.is_empty()) {
-        crate::outgoing_webhooks::service::spawn_completion_webhook(
-            org_id,
-            url,
-            "job.failed".to_string(),
-            event,
-            job.completion_webhook_secret.filter(|s| !s.is_empty()),
-        );
-    }
+    announce.job_failed(org_id, job_id, "processing", job, error);
 }
 
 /// JSON text for `jobs.result` (`$1::JSONB`). An omitted Complete `result`
@@ -2452,7 +2378,7 @@ fn complete_result_text(result: Option<&prost_types::Struct>) -> Result<Option<S
 async fn handle_process_complete(
     pool: &PgPool,
     metrics: &Metrics,
-    outgoing_webhooks: &Arc<OutgoingWebhookService>,
+    announce: &Announcer,
     org_id: &str,
     api_key_id: &str,
     req: CompleteRequest,
@@ -2508,7 +2434,7 @@ async fn handle_process_complete(
             metrics.jobs_processing.dec();
             crate::queue::record_job_history(pool, &req.job_id, "completed", serde_json::json!({}))
                 .await;
-            dispatch_completed(outgoing_webhooks, org_id, &req.job_id, job);
+            announce.job_completed(org_id, &req.job_id, job);
             ProcessResponse {
                 response: Some(crate::grpc::proto::process_response::Response::Complete(
                     CompleteResponse { success: true },
@@ -2533,7 +2459,7 @@ async fn handle_process_complete(
 async fn handle_process_fail(
     pool: &PgPool,
     metrics: &Metrics,
-    outgoing_webhooks: &Arc<OutgoingWebhookService>,
+    announce: &Announcer,
     org_id: &str,
     api_key_id: &str,
     req: FailRequest,
@@ -2577,7 +2503,7 @@ async fn handle_process_fail(
             announce_failure(
                 pool,
                 metrics,
-                outgoing_webhooks,
+                announce,
                 org_id,
                 &req.job_id,
                 &error_message,

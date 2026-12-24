@@ -43,7 +43,8 @@ docker logs spooled-backend --tail 5000 | grep -i "auth" | sort | uniq -c | sort
 ```bash
 # Test a known good API key
 curl -H "Authorization: Bearer sp_live_XXXXX" \
-  https://api.spooled.cloud/api/v1/health
+  https://api.spooled.cloud/api/v1/organizations/usage
+# 200: the key works. 401: unknown, revoked or expired key.
 ```
 
 ### 4. Check JWT Configuration
@@ -115,9 +116,15 @@ LIMIT 50;
 
 3. **Generate new key** (via Dashboard or API):
    ```bash
-   # Via API (requires admin token)
-   curl -X POST https://api.spooled.cloud/api/v1/organizations/ORG_ID/api-keys \
-     -H "Authorization: Bearer ADMIN_TOKEN" \
+   # With another working key of the organization
+   curl -X POST https://api.spooled.cloud/api/v1/api-keys \
+     -H "Authorization: Bearer sp_live_XXXXX" \
+     -H "Content-Type: application/json" \
+     -d '{"name": "New Key"}'
+
+   # With no working key left (operator, ADMIN_API_KEY)
+   curl -X POST https://api.spooled.cloud/api/v1/admin/organizations/ORG_ID/api-keys \
+     -H "X-Admin-Key: $ADMIN_API_KEY" \
      -H "Content-Type: application/json" \
      -d '{"name": "New Key"}'
    ```
@@ -249,38 +256,30 @@ other way round.
 
 ### Scenario G: Email login answers 429 or CAPTCHA_FAILED
 
-**Cause**: the email-login throttles (0.1.120), or Cloudflare Turnstile.
+**Cause**: the limits on signing in by email, or Cloudflare Turnstile.
 
-All counters are fixed windows in Redis. `{ip}` is the client's rate-limit id (an IPv4 address,
-or an IPv6 /64 written `2001:db8:1:2::/64`):
-
-| Redis key | Limit | Meaning |
-|-----------|-------|---------|
-| `email_start:minute:{ip}` | 3 per 60 s | login codes requested by one client |
-| `email_start:hour:{ip}` | 10 per 3600 s | same, per hour |
-| `email_verify_attempts:{email}:{ip}` | 5 per 10 min | code guesses by one client for one address |
-| `email_verify_ceiling:{email}` | 20 per 10 min | code guesses for one address from all clients |
-
-Over a limit the answer is `429 RATE_LIMIT_EXCEEDED` with a `Retry-After` header and
-`details.retry_after_seconds`. Separately, an address gets at most 5 login codes per hour
-(a `429` without `Retry-After`). The counters only make callers wait: a stranger's wrong
-guesses never invalidate the owner's code (a code tolerates 40 attempts while the Redis
-budgets are enforced), and a code the mail provider failed to send is not counted.
+The limits are listed in the operations guide, under
+[Per-Client Rate Limiting](../operations.md#per-client-rate-limiting). They are fixed windows in the
+Postgres table `sign_in_counts`, the same for all servers and independent of Redis. A row holds the
+kind of the limit and a keyed hash, not the addresses. Over a limit the answer is
+`429 RATE_LIMIT_EXCEEDED` with a `Retry-After` header and `details.retry_after_seconds`. The message
+says which one it is: "requested from this network" and "sent to this address several times" (asking),
+"Too many attempts" (this client's wrong codes), "Too many attempts for this address" (all clients').
 
 #### Actions:
 
-1. **Wait for `Retry-After`.** Every window ends by itself.
+1. **Wait for `Retry-After`,** or sign in with an API key. Every window ends by itself.
 
-2. **Release a legitimate user early** (for example many users behind one NAT address):
-   ```bash
-   redis-cli DEL "email_start:minute:203.0.113.9" "email_start:hour:203.0.113.9"
-   redis-cli DEL "email_verify_attempts:user@example.com:203.0.113.9" "email_verify_ceiling:user@example.com"
+2. **Everybody at once?** Then the server probably takes all clients for one:
+   [Scenario H](#scenario-h-every-caller-shares-one-rate-limit-bucket).
+
+3. **Look for a guesser** if "for this address" keeps coming: the log line `Too many login codes tried`
+   names the masked address and the client. It takes more than 40 networks to stop an owner who
+   signs in from a new network, and none can stop one on a network the owner has signed in from. To
+   let everybody start afresh:
+   ```sql
+   DELETE FROM sign_in_counts WHERE bucket LIKE 'try%' OR bucket LIKE 'ask%';
    ```
-
-3. **Look for a guesser** if the per-address ceiling keeps tripping: the log line
-   `Login verify attempt budget exhausted` names the masked address and the client.
-   A guesser who rotates through many addresses (for example the /64s of an IPv6 /56) can keep
-   the ceiling spent, so the owner has to wait out each window; no code is invalidated.
 
 4. **`400 CAPTCHA_FAILED`** comes only from `POST /auth/email/start` and only while
    `TURNSTILE_SECRET_KEY` is set. If the website or the dashboard does not send a
@@ -288,26 +287,23 @@ budgets are enforced), and a code the mail provider failed to send is not counte
    `Turnstile siteverify` errors (an unreachable or erroring Turnstile counts as failed) and that
    the widget's site key belongs to the configured secret.
 
-5. **Without Redis** the start throttle fails open (with `RATE_LIMIT_FAIL_CLOSED` it answers
-   429 instead), and the verify budgets are skipped, so each code allows 5 attempts and a
-   stranger can spend them, as before 0.1.120.
-
 ### Scenario H: Every caller shares one rate-limit bucket
 
-**Cause**: client addresses come from the TCP peer. `CF-Connecting-IP` and `X-Real-IP` are
-believed only from a loopback, private, link-local or unique-local peer unless
-`TRUSTED_CLIENT_IP_HEADER` names the header. A proxy that reaches the backend from a **public**
-address, with `TRUSTED_CLIENT_IP_HEADER` unset, puts every caller in the proxy's one bucket.
-Production's cloudflared connects over the docker network and is not affected.
+**Cause**: the backend is behind a proxy and `TRUSTED_CLIENT_IP_HEADER` is not set, or names a header
+the proxy does not write. The address of the connection counts then, which is the proxy's for
+everybody. One symptom is `429 Too many login codes requested from this network` for users who
+asked once. Versions up to 0.1.133 read `CF-Connecting-IP` and `X-Real-IP` without a setting.
 
 #### Actions:
 
-1. **Confirm**: production logs `TRUSTED_CLIENT_IP_HEADER is not set` at boot, and the
-   `auth_fail:*` / `email_start:*` keys in Redis show the proxy's address for everybody.
+1. **Confirm**: the log has `TRUSTED_CLIENT_IP_HEADER is not set` (at boot, or with the header and
+   the proxy's address at the first request through it), and the `auth_fail:*` / `check_email:*` keys
+   in Redis show the proxy's address for everybody.
 
 2. **Set the header** your proxy writes and redeploy: `TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP`
-   behind Cloudflare, `X-Real-IP` behind nginx. It is then believed from any peer, so the backend
-   port must be reachable only through that proxy.
+   behind Cloudflare, `X-Real-IP` behind nginx, Traefik or ingress-nginx. It is then believed from
+   any peer, so the backend port must be reachable only through that proxy. All cases:
+   [Client IP Resolution](../operations.md#client-ip-resolution).
 
 ---
 

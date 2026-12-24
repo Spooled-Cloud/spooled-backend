@@ -29,11 +29,7 @@ All API operations automatically enforce tier-based limits to ensure fair multi-
 
 ### Available Tiers
 
-| Tier | Active Jobs | Daily Jobs | Queues | Workers | Webhooks |
-|------|-------------|------------|--------|---------|----------|
-| **Free** | 10 | 1,000 | 5 | 3 | 2 |
-| **Starter** | 100 | 100,000 | 25 | 25 | 10 |
-| **Enterprise** | Unlimited | Unlimited | Unlimited | Unlimited | Unlimited |
+`free`, `starter`, `pro` and `enterprise`. The limits of each are in one table under [Plan Limits](#plan-limits-1) below; self-hosted installs can change them.
 
 ### Operations with Limit Enforcement
 
@@ -178,6 +174,10 @@ Content-Type: application/json
 }
 ```
 
+The answer holds a new access token with the key's current scope. The refresh token stays the same and
+works until it expires (24 times as long as an access token), the session is logged out, the key is
+revoked or expires, or the organization is deleted.
+
 #### Get Current User
 
 ```bash
@@ -212,7 +212,8 @@ Content-Type: application/json
 }
 ```
 
-Response: `{"valid": true, "claims": {...}}`, or `{"valid": false, "error": "..."}`. `valid` is `true`
+Response: `{"valid": true, "claims": {...}}`, or `{"valid": false, "error": "..."}`. `queues` in the
+claims is the key's current scope. `valid` is `true`
 only for a token the API would accept (since 0.1.126): an access token whose session was not
 logged out, whose key is active and not expired, and whose organization is not deleted. A refresh
 token, a token of a revoked or expired key and a logged-out token are `valid: false`. When the
@@ -368,6 +369,7 @@ alias `order` works too). `limit` is 1 to 500 (default 100), `offset` skips even
 | `completed` | The worker completed it |
 | `retry_scheduled` | It failed, or its lease was lost, and it runs again |
 | `deadlettered` | It has no retries left, or expired while waiting for one |
+| `released` | Its worker gave it back (`POST /jobs/{id}/release`); `details.worker_id` |
 | `retried` | Someone retried it: `details.source` is `job_retry`, `dlq_retry` or `workflow_retry`. `details.reopened` marks a dependent that came back with the job |
 | `cancelled` | By a request (`details.source` is `job_cancel` or `workflow_cancel`) or because a job it waits for cannot complete (`details.reason`) |
 
@@ -671,6 +673,17 @@ DELETE /api/v1/queues/{queue_name}?delete_jobs=true
 Authorization: Bearer <token>
 ```
 
+The answer is `204` when everything is gone. A queue of more than 5,000 jobs is paused at once and its
+jobs are deleted in batches; when that takes longer than 10 seconds, the answer is `202` with
+`"status": "deleting"`, and the rest goes in the background, also after a restart of the server. Until
+then the queue is listed as paused ("The queue is being deleted") and cannot be resumed (`409`). Jobs you
+enqueue into it after the request are kept and can be claimed when the deletion is done; a second
+`DELETE` removes them too.
+
+Jobs that a worker is running go as well: its `complete` or `fail` then answers `404`. A schedule that
+enqueues into the queue stays active and opens the queue again with its next run, so pause or delete it
+first.
+
 ---
 
 ## Workers
@@ -709,11 +722,10 @@ server mints a UUID — the previous behaviour — but each restart then leaves 
 occupying a slot in your plan's worker limit until the stale-worker reaper clears it
 (about two minutes), which is enough for a crash-looping worker on a small plan to `429`
 itself out of registering. Re-registering an id you already own is not charged against the
-cap. An id owned by a different organization returns `409`, and so does, for a queue-scoped key, the
-id of a worker of your organization that serves a queue outside the key's scope. Both answer with
-the same text ("This worker_id cannot be used: register with a different worker_id, or omit it to
-get a generated one"), which does not say which case it was. Workers that stay `offline` for more
-than 7 days are removed.
+cap. An id belongs to your organization: others may use the same one. For a queue-scoped key, the
+id of a worker of your organization that serves a queue outside the key's scope returns `409`
+("This worker_id cannot be used: register with a different worker_id, or omit it to get a generated
+one"). Workers that stay `offline` for more than 7 days are removed.
 
 ### Worker Heartbeat
 
@@ -726,7 +738,7 @@ Authorization: Bearer <token>
 
 {
   "status": "healthy",
-  "current_jobs": ["job_xxx1", "job_xxx2"]
+  "current_jobs": 2
 }
 ```
 
@@ -819,6 +831,11 @@ default to `0`.
 - `0 0 9 * * *` - Daily at 9 AM (6-field, seconds explicit)
 - `0 0 * * 1` - Every Monday at midnight
 - `0 0 1 * *` - First of every month
+- `*/10 * * * * *` - Every 10 seconds (6-field)
+
+The server looks for due schedules every second, so a schedule can run every second. Each run is a job
+and counts against the plan's daily and active jobs. On a very busy server a run may come some seconds
+late, and a time that has passed by then is skipped.
 
 **Step values (`*/N`)** count from each field's minimum, so on day-of-month
 `*/2` matches the 1st, 3rd, 5th, … and on month `*/3` matches January, April,
@@ -834,9 +851,16 @@ days that are also Mondays.
 run are rejected with `400` when the schedule is created or updated.
 
 **Timezone:** cron fields are evaluated in the schedule's `timezone` (IANA
-name or `+HH:MM` offset, default `UTC`), DST-aware. Times skipped by a
-spring-forward transition are not fired that day; times repeated by a
-fall-back transition fire once, at the first occurrence.
+name or `+HH:MM` offset, default `UTC`), DST-aware. A schedule with fixed times
+(`30 2 * * *`, `0 */2 * * *`) runs once for each of them, whatever the clock
+does: a time that is skipped when the clock goes forward runs right after the
+gap (at 3:00 for 2:30, and once for all times in the same gap), and a time that
+comes twice when it goes back runs at its first occurrence. A schedule whose
+minute is `*` or `*/N`, or whose hour is `*`, follows real time through both.
+
+**Changing a schedule:** a new `cron_expression` or `timezone`, and the end of a pause, count from the
+moment of the change. Everything else, the same expression sent again included, leaves the next run as
+it is, also when it is already due.
 
 **Catch-up policy:** fires missed while the platform is down are skipped, not
 backfilled — the schedule runs once when service resumes and then advances to
@@ -986,9 +1010,12 @@ rules are not applied (`depends_on` must still name keys that exist).
 ### List Workflows
 
 ```bash
-GET /api/v1/workflows
+GET /api/v1/workflows?status=running&limit=50&offset=0
 Authorization: Bearer <token>
 ```
+
+Newest first, at most 100 (default 50); the `X-Has-More` header says whether another page follows.
+`status` is `pending`, `running`, `completed`, `failed` or `cancelled`; anything else is a `400`.
 
 ### Get Workflow
 
@@ -999,9 +1026,11 @@ Authorization: Bearer <token>
 
 Each job in `jobs` has a `job_type` (the `job_type` of its payload, `"job"` when the payload has
 none) and, for a failed or dead-lettered job, a `failed_at`. A workflow turns `running`, with
-`started_at` set, within about 10 seconds of its first job being claimed. When a step failed the
+`started_at` set, when its first job is claimed. When a step failed the
 workflow ends `failed`; when a step was cancelled and none failed it ends `cancelled`; it is
-`completed` only when every step completed. `progress` counts the steps as `total`, `completed`,
+`completed` only when every step completed. That includes steps that are deleted before the workflow
+ends: a failed one that was purged from the dead-letter queue still fails the workflow, and one that
+went with its queue before it ran leaves it `cancelled`. Such steps are counted, but not listed. `progress` counts the steps as `total`, `completed`,
 `failed` (failed and dead-lettered, like `failed_jobs` in the list), `pending`, `processing` and
 `cancelled`; before 0.1.128 cancelled steps were added to `failed`. A workflow whose jobs expire
 (`expires_at`) before they run ends `failed` when a step failed, otherwise `cancelled`, and stops
@@ -1016,6 +1045,10 @@ Authorization: Bearer <token>
 
 Only a `pending` or `running` workflow can be cancelled. A `completed`, `failed` or `cancelled`
 workflow answers `409` and keeps its outcome.
+
+A step that is running goes on. If that attempt fails with retries left, or its worker is lost, the
+step is `cancelled` and not run again (gRPC: `will_retry: false`); a `job.cancelled` webhook with the
+`reason` `workflow_cancelled` says so.
 
 ### Retry Failed Workflow
 
@@ -1511,20 +1544,54 @@ ws.onopen = () => {
 };
 
 ws.onmessage = (event) => {
-  const data = JSON.parse(event.data);
-  switch (data.type) {
-    case 'job.created':
-      console.log('New job:', data.payload.id);
+  const { type, data } = JSON.parse(event.data);
+  switch (type) {
+    case 'JobCreated':
+      console.log('New job:', data.job_id);
       break;
-    case 'job.completed':
-      console.log('Job completed:', data.payload.id);
+    case 'JobCompleted':
+      console.log('Job completed:', data.job_id, data.result);
       break;
-    case 'job.failed':
-      console.log('Job failed:', data.payload.id, data.payload.error);
+    case 'JobFailed':
+      console.log('Job failed:', data.job_id, data.error);
       break;
   }
 };
 ```
+
+### Events
+
+Every change is announced, whatever made it: REST, gRPC, a schedule, a workflow, an inbound webhook or
+the server itself. A message is `{"type": "<Variant>", "data": {...}}`; `data` always has a `timestamp`.
+The name in brackets is the SSE `event:` and the name for `events=`.
+
+| `type` | Sent when | `data` |
+|---|---|---|
+| `JobCreated` (`job.created`) | A job is created; not for an idempotent repeat | `job_id`, `queue_name`, `priority` |
+| `JobStatusChange` (`job.status`) | A job's status changes: claimed, completed, failed, cancelled, retried, its lease lost | `job_id`, `queue_name`, `old_status`, `new_status` |
+| `JobCompleted` (`job.completed`) | Right after the change to `completed` | `job_id`, `queue_name`, `duration_ms`, `result` (when the worker sent one) |
+| `JobFailed` (`job.failed`) | An attempt fails, right after the change to `scheduled` (it is retried) or `deadletter` | `job_id`, `queue_name`, `error`, `retry_count` |
+| `WorkerRegistered` (`worker.registered`) | A worker registers, also again | `worker_id`, `queue_name`, `hostname` |
+| `WorkerHeartbeat` (`worker.heartbeat`) | The **status** of a worker changes: by a heartbeat, or to `offline` when it has sent none for more than 2 minutes. Not for every heartbeat | `worker_id`, `queue_name`, `status` |
+| `WorkerDeregistered` (`worker.deregistered`) | A worker deregisters | `worker_id`, `queue_name` |
+| `QueueStats` (`queue.stats`) | Every 5 seconds, only on `/events/queues/{name}` | `queue_name`, `pending`, `processing`, `completed`, `failed` |
+| `SystemHealth` (`system.health`) | Every 10 seconds, only on `/events` | `database`, `redis` |
+| `Ping` | On a WebSocket: after connecting, every 30 seconds, and as the answer to a `Ping` | |
+| `Error` | The stream has a problem | `message` |
+
+- A delayed job that becomes due sends nothing: it counts as `pending` from its time on.
+- There are no events for queues that are paused or resumed, schedules, workflows as a whole or a job's
+  progress. [Outgoing webhooks](./webhooks.md#event-types) have the first three.
+- Ignore types and fields you do not know: there may be more later.
+- **Events are not stored.** What happens while you are not connected is not sent later, and there is no
+  `Last-Event-ID`. Read the state over REST after every connect; everything after the server's answer
+  arrives. Two events of different requests can arrive in either order: go by `timestamp`.
+
+**Filters.** `/ws` and `/events` take `queue` (one name, `*` for all), `queues` (several, separated by
+commas), `job_id`, `worker_id` (the `worker.*` events of that worker) and `events` (names, separated by
+commas; `job.status_changed`, as the SDKs call it, is `job.status`). A filter that no event can match
+answers `400`: an empty value, a `*` inside a name, an unknown event name, or only names the stream never
+sends. On `/events` an unknown `job_id` answers `404`.
 
 **Lifetime and close codes.** A realtime connection lasts as long as the token it was opened
 with: the server re-checks the session (logout), the key and its queue scope at most every 2
@@ -1534,20 +1601,24 @@ seconds, and closes the socket when the token expires or the session is revoked.
 |------|---------|------------|
 | `1008` | The access token expired, or the token, session or key was revoked (an `Error` event comes first) | Get a new token, then reconnect |
 | `1000` | Maximum age of 1 hour reached | Reconnect |
+| `1001` | The server stops, for example for an update | Reconnect |
 | `1011` | The server lost its event channel (after an `Error` event), or the authorization lookup failed | Reconnect with backoff |
 
-An organization can have 100 open WebSockets; the next connection answers `429`.
+An organization can have 100 open WebSockets; the next connection answers `429`. A client that reads
+nothing for 60 seconds, or needs more than 30 for one message, is disconnected.
 
 **Commands.** Send `{"cmd":"Subscribe","queue":"emails","job_id":null}`, `{"cmd":"Unsubscribe",...}`
 or `{"cmd":"Ping"}` after connecting. Since 0.1.126 `cmd` is case-insensitive (the Go, Python and PHP
 SDKs send `"subscribe"`), `type` works in its place, `queues: ["emails","billing"]` is read next to
 `queue`, and a missing field, `null` and `""` all mean "not set". A frame that is not a command
 gets an `Error` event and the socket stays open; `Ping` is answered with a `Ping` event.
-Subscriptions add up, and an event is delivered when any of them matches: a `Subscribe` adds one
-subscription per named queue (its `job_id` is combined with each queue), the `queue` / `job_id` of
-the URL is the first one, and a socket with none receives everything the key's scope allows. An
-`Unsubscribe` removes the subscriptions whose named fields all match, and nothing when it names
-nothing.
+A socket starts with every event the key's scope allows. Its first subscription (`queue`, `queues` and
+`job_id` of the URL count as one) ends that for good: from then on it gets what a subscription asks for,
+and nothing once the last one is removed. Subscriptions add up, and an event is delivered when any of them
+matches: a `Subscribe` adds one per named queue (its `job_id` is combined with each queue), and queue `*`
+is every queue. A `Subscribe` that names nothing asks for every event, but counts only while there is no
+other subscription. An `Unsubscribe` removes the subscriptions whose named fields all match; one that names
+nothing takes back only a `Subscribe` that named nothing.
 
 ### Server-Sent Events (SSE)
 
@@ -1572,8 +1643,8 @@ curl -N http://localhost:8080/api/v1/events/queues/{queue_name} \
   -H "Authorization: Bearer <token>"
 ```
 
-The SSE streams end when the access token expires or the session is logged out, and after 30
-minutes; reconnect to continue. An organization can have 100 open streams of each kind (`/events`,
+The SSE streams end when the access token expires or the session is logged out, after 30
+minutes, and when the server stops; reconnect to continue. An organization can have 100 open streams of each kind (`/events`,
 `/events/jobs/{id}`, `/events/queues/{name}`); the next one answers `429`. A job stream also ends
 when the job reaches a final status. A job stream for an unknown job, another organization's job or a
 job in a queue outside the key's scope answers the `404` of `GET /jobs/{id}`, and a queue stream for a
@@ -1585,10 +1656,10 @@ of `/events` cannot be opened or is lost, the stream sends an `error` event and 
 **Event Format:**
 ```
 event: job.completed
-data: {"id":"job_xxx","status":"completed","result":{...}}
+data: {"type":"JobCompleted","data":{"job_id":"job_xxx","queue_name":"emails","duration_ms":412,"timestamp":"2026-12-24T10:00:00Z","result":{...}}}
 
 event: queue.stats
-data: {"queue_name":"emails","pending":150,"processing":25}
+data: {"type":"QueueStats","data":{"queue_name":"emails","pending":150,"processing":25,"completed":9120,"failed":3,"timestamp":"2026-12-24T10:00:05Z"}}
 ```
 
 ---
@@ -1698,6 +1769,21 @@ grpcurl -plaintext \
     "extension_secs": 300
   }' \
   localhost:50051 spooled.v1.QueueService/RenewLease
+```
+
+#### Release
+
+Give a claimed job back; no retry is counted.
+
+```bash
+grpcurl -plaintext \
+  -H "x-api-key: sp_live_xxxx" \
+  -d '{
+    "job_id": "job_550e8400e29b41d4",
+    "worker_id": "worker-1",
+    "lease_id": "lease_from_dequeue"
+  }' \
+  localhost:50051 spooled.v1.QueueService/Release
 ```
 
 #### GetJob
@@ -1983,17 +2069,19 @@ Response:
 | Active jobs | 10 | 500 | 5,000 | Unlimited |
 | Queues | 2 | 10 | 50 | Unlimited |
 | Workers | 1 | 5 | 25 | Unlimited |
-| API keys | 2 | 10 | 50 | Unlimited |
-| Schedules | 1 | 25 | 100 | Unlimited |
-| Workflows | ❌ | 5 | 50 | Unlimited |
-| Webhooks | 1 | 10 | 50 | Unlimited |
+| API keys | 2 | 5 | 25 | Unlimited |
+| Schedules | 1 | 10 | 50 | Unlimited |
+| Workflows | ❌ | 5 | 25 | Unlimited |
+| Webhooks | 1 | 5 | 20 | Unlimited |
 | Payload size | 64KB | 256KB | 1MB | 1MB |
 | Job retention | 3 days | 14 days | 30 days | 90 days |
 | History retention | 1 day | 7 days | 30 days | 90 days |
 
 `Workflows` counts workflows that are pending or running; finished runs do not hold a slot.
 `API keys` counts the keys you created: the key Spooled makes for your dashboard session when you
-sign in by email (`is_system: true` in `GET /api-keys`) is not counted. Re-activating a revoked
+sign in by email (`is_system: true` in `GET /api-keys`) is not counted. That key can be renamed and
+switched off, which ends the sessions signed in by email; its queues, limit and expiry cannot be
+changed (`400 BAD_REQUEST`), and the next sign-in makes a new one. Re-activating a revoked
 key or a paused schedule with `PUT` ... `{"is_active": true}` is checked against the limit like a
 new one (`429 QUOTA_EXCEEDED`).
 

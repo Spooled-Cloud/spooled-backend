@@ -15,6 +15,8 @@
 #   0 2 * * * /usr/local/bin/spooled-backup-database.sh >> /var/log/spooled/backup.log 2>&1
 
 set -euo pipefail
+# A dump holds e-mail addresses, key hashes and webhook secrets.
+umask 077
 
 # Configuration
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/spooled}"
@@ -87,7 +89,7 @@ log "Deleted $DELETED_COUNT old backup(s)"
 
 # List current backups
 log "Current backups:"
-ls -lh "$BACKUP_DIR"/*.dump 2>/dev/null | tail -10 || true
+find "$BACKUP_DIR" -name 'spooled_*.dump' | sort | tail -10
 
 log "Backup process completed successfully"
 

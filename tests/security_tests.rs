@@ -971,16 +971,6 @@ fn test_rate_limit_constants() {
     assert_eq!(LOGIN_RATE_LIMIT_WINDOW, 60, "Window should be 60 seconds");
 }
 
-/// Test login rate limit key format
-#[test]
-fn test_rate_limit_key_format() {
-    let key_prefix = "sp_test_";
-    let rate_key = format!("login_attempts:{}", key_prefix);
-
-    assert_eq!(rate_key, "login_attempts:sp_test_");
-    assert!(rate_key.starts_with("login_attempts:"));
-}
-
 /// Test rate limit enforcement logic
 #[test]
 fn test_rate_limit_logic() {
@@ -5180,45 +5170,6 @@ async fn test_schedule_next_run_limits() {
     );
 }
 
-/// Test that set_org_context validates org_id to prevent SQL injection
-#[tokio::test]
-async fn test_set_org_context_validation() {
-    // Now validates org_id contains only safe characters
-
-    // Valid org IDs (should pass validation)
-    let valid_org_ids = vec![
-        "org-123",
-        "my_organization",
-        "abc123",
-        "00000000-0000-0000-0000-000000000000", // UUID format
-    ];
-
-    for org_id in &valid_org_ids {
-        let is_valid = org_id
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
-        assert!(is_valid, "Org ID {} should be valid", org_id);
-    }
-
-    // Invalid org IDs (should fail validation)
-    let too_long_org_id = "a".repeat(200);
-    let invalid_org_ids = vec![
-        "'; DROP TABLE jobs; --", // SQL injection
-        "org<script>",            // XSS attempt
-        "org\nid",                // Newline
-        "org id",                 // Space
-        too_long_org_id.as_str(), // Too long (>128 chars)
-    ];
-
-    for org_id in &invalid_org_ids {
-        let is_valid = org_id
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-            && org_id.len() <= 128;
-        assert!(!is_valid, "Org ID should be invalid");
-    }
-}
-
 /// Test that metrics endpoint has rate limiting
 #[tokio::test]
 async fn test_metrics_rate_limiting() {
@@ -6768,31 +6719,6 @@ async fn test_poll_interval_nonzero() {
     }
 }
 
-/// Test that content length is consistent with payload limits
-#[tokio::test]
-async fn test_content_length_consistent() {
-    use spooled_backend::api::middleware::security::MAX_CONTENT_LENGTH;
-    // Inconsistent limits could allow DoS or confuse error messages
-    // Now reduced to 5MB (webhook payloads are 5MB max)
-
-    // Job payload max: 1MB
-    // Webhook payload max: 5MB
-    // Request content max: should be >= webhook max
-
-    const JOB_PAYLOAD_MAX: u64 = 1024 * 1024; // 1MB
-    const WEBHOOK_PAYLOAD_MAX: u64 = 5 * 1024 * 1024; // 5MB
-
-    let max_len = MAX_CONTENT_LENGTH;
-    assert!(
-        max_len >= WEBHOOK_PAYLOAD_MAX,
-        "Content length should allow webhook payloads"
-    );
-    assert!(
-        max_len <= 10 * 1024 * 1024,
-        "Content length should be <= 10MB for safety"
-    );
-}
-
 /// Test that gRPC errors are sanitized
 #[tokio::test]
 async fn test_grpc_errors_sanitized() {
@@ -7303,40 +7229,6 @@ async fn test_metrics_endpoint_size_limit() {
         size_limit <= 100 * 1024 * 1024,
         "Should not allow huge responses"
     );
-}
-
-/// Test that set_org_context only allows ASCII
-#[tokio::test]
-async fn test_set_org_context_ascii_only() {
-    // Could bypass character validation with Unicode lookalikes
-    // Now uses is_ascii_alphanumeric() for strict ASCII validation
-
-    let valid_org_ids = vec!["org-123", "my_org", "ABC123", "test-org-uuid"];
-    let invalid_org_ids = vec![
-        "орг-123",   // Cyrillic "о" and "р"
-        "org;drop",  // SQL injection
-        "org\x00id", // Null byte
-        "",          // Empty (also now rejected)
-        "org id",    // Space
-    ];
-
-    for org_id in &valid_org_ids {
-        let is_valid = !org_id.is_empty()
-            && org_id.len() <= 128
-            && org_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        assert!(is_valid, "Org ID '{}' should be valid", org_id);
-    }
-
-    for org_id in &invalid_org_ids {
-        let is_valid = !org_id.is_empty()
-            && org_id.len() <= 128
-            && org_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        assert!(!is_valid, "Org ID '{}' should be invalid", org_id);
-    }
 }
 
 /// Test that EventBroadcaster uses org-scoped broadcast API

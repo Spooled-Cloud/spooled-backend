@@ -25,7 +25,7 @@ use crate::api::middleware::limits::{check_resource_limit_conn, lock_resource};
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    validate_webhook_format, ApiKeyContext, CreateOutgoingWebhookRequest, OutgoingWebhook,
+    columns, validate_webhook_format, ApiKeyContext, CreateOutgoingWebhookRequest, OutgoingWebhook,
     OutgoingWebhookDelivery, OutgoingWebhookSummary, TestWebhookResponse,
     UpdateOutgoingWebhookRequest, WebhookFormat, VALID_WEBHOOK_EVENTS,
 };
@@ -55,15 +55,11 @@ pub async fn list(
 ) -> AppResult<Json<Vec<OutgoingWebhookSummary>>> {
     require_unrestricted_key(&ctx, "manage outgoing webhooks")?;
 
-    let webhooks: Vec<OutgoingWebhook> = sqlx::query_as(
-        r#"
-        SELECT id, organization_id, name, url, secret, events, format, enabled,
-               failure_count, last_triggered_at, last_status, created_at, updated_at
-        FROM outgoing_webhooks
-        WHERE organization_id = $1
-        ORDER BY created_at DESC
-        "#,
-    )
+    let webhooks: Vec<OutgoingWebhook> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(outgoing_webhooks),
+        " FROM outgoing_webhooks WHERE organization_id = $1 ORDER BY created_at DESC, id DESC"
+    ))
     .bind(&ctx.organization_id)
     .fetch_all(state.db.pool())
     .await?;
@@ -127,17 +123,16 @@ pub async fn create(
         return Err(AppError::LimitExceeded(Box::new(response)));
     }
 
-    let webhook: OutgoingWebhook = sqlx::query_as(
+    let webhook: OutgoingWebhook = sqlx::query_as(concat!(
         r#"
         INSERT INTO outgoing_webhooks (
             id, organization_id, name, url, secret, events, enabled,
             failure_count, created_at, updated_at, format
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $8, $9)
-        RETURNING id, organization_id, name, url, secret, events, format, enabled,
-                  failure_count, last_triggered_at, last_status, created_at, updated_at
-        "#,
-    )
+        RETURNING "#,
+        columns!(outgoing_webhooks)
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .bind(&request.name)
@@ -173,14 +168,11 @@ pub async fn get(
 ) -> AppResult<Json<OutgoingWebhook>> {
     require_unrestricted_key(&ctx, "manage outgoing webhooks")?;
 
-    let webhook: Option<OutgoingWebhook> = sqlx::query_as(
-        r#"
-        SELECT id, organization_id, name, url, secret, events, format, enabled,
-               failure_count, last_triggered_at, last_status, created_at, updated_at
-        FROM outgoing_webhooks
-        WHERE id = $1 AND organization_id = $2
-        "#,
-    )
+    let webhook: Option<OutgoingWebhook> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(outgoing_webhooks),
+        " FROM outgoing_webhooks WHERE id = $1 AND organization_id = $2"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -237,18 +229,17 @@ pub async fn update(
             })?;
     }
 
-    // Check if webhook exists
-    let existing: Option<OutgoingWebhook> = sqlx::query_as(
-        r#"
-        SELECT id, organization_id, name, url, secret, events, format, enabled,
-               failure_count, last_triggered_at, last_status, created_at, updated_at
-        FROM outgoing_webhooks
-        WHERE id = $1 AND organization_id = $2
-        "#,
-    )
+    // Read under the row's lock: two changes at the same time, or a change and the
+    // server switching the webhook off, must not undo each other.
+    let mut tx = state.db.pool().begin().await?;
+    let existing: Option<OutgoingWebhook> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(outgoing_webhooks),
+        " FROM outgoing_webhooks WHERE id = $1 AND organization_id = $2 FOR UPDATE"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
-    .fetch_optional(state.db.pool())
+    .fetch_optional(&mut *tx)
     .await?;
 
     let existing =
@@ -281,7 +272,6 @@ pub async fn update(
     // `auto_disabled` there as "re-enabled" until the next delivery.
     let reset_failures = is_enabling || url_changed;
 
-    let mut tx = state.db.pool().begin().await?;
     if is_enabling {
         lock_resource(&mut tx, &ctx.organization_id, "webhooks").await?;
         if let Err(response) =
@@ -291,7 +281,14 @@ pub async fn update(
         }
     }
 
-    let webhook: OutgoingWebhook = sqlx::query_as(
+    if reset_failures {
+        sqlx::query("DELETE FROM outgoing_webhook_health WHERE webhook_id = $1")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let webhook: OutgoingWebhook = sqlx::query_as(concat!(
         r#"
         UPDATE outgoing_webhooks
         SET name = $1, url = $2, events = $3, secret = $4, enabled = $5,
@@ -299,10 +296,9 @@ pub async fn update(
             format = $9,
             updated_at = NOW()
         WHERE id = $6 AND organization_id = $7
-        RETURNING id, organization_id, name, url, secret, events, format, enabled,
-                  failure_count, last_triggered_at, last_status, created_at, updated_at
-        "#,
-    )
+        RETURNING "#,
+        columns!(outgoing_webhooks)
+    ))
     .bind(&name)
     .bind(&url)
     .bind(&events)
@@ -376,14 +372,11 @@ pub async fn test(
     require_unrestricted_key(&ctx, "manage outgoing webhooks")?;
 
     // Get the webhook
-    let webhook: Option<OutgoingWebhook> = sqlx::query_as(
-        r#"
-        SELECT id, organization_id, name, url, secret, events, format, enabled,
-               failure_count, last_triggered_at, last_status, created_at, updated_at
-        FROM outgoing_webhooks
-        WHERE id = $1 AND organization_id = $2
-        "#,
-    )
+    let webhook: Option<OutgoingWebhook> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(outgoing_webhooks),
+        " FROM outgoing_webhooks WHERE id = $1 AND organization_id = $2"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -406,15 +399,33 @@ pub async fn test(
             AppError::Validation(format!("Webhook URL no longer valid: {}", e))
         })?;
 
-    // Create test payload
+    // The envelope of a real delivery. The fields beside it are what the test sent
+    // before it had one; receivers may look at them.
+    let now = Utc::now();
+    let message = "This is a test webhook from Spooled Cloud";
     let test_payload = serde_json::json!({
+        "id": Uuid::new_v4(),
         "event": "webhook.test",
+        "created_at": now,
+        "data": {
+            "webhook_id": webhook.id,
+            "organization_id": ctx.organization_id,
+            "test": true,
+            "message": message,
+        },
         "webhook_id": webhook.id,
         "organization_id": ctx.organization_id,
-        "timestamp": Utc::now().to_rfc3339(),
+        "timestamp": now.to_rfc3339(),
         "test": true,
-        "message": "This is a test webhook from Spooled Cloud"
+        "message": message,
     });
+
+    // It counts among the requests in flight like any other.
+    let _slot = state
+        .outgoing_webhooks
+        .request_slot()
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
 
     // Send test request
     // SECURITY: Use hardened outbound client to prevent SSRF via redirects.
@@ -426,9 +437,8 @@ pub async fn test(
 
     let start = std::time::Instant::now();
 
-    // Generate signature if secret is configured. A chat-format webhook gets
-    // the test as a chat message too: Slack and Discord reject the raw JSON
-    // (400), so the test would always fail for them.
+    // A chat-format webhook gets the test as a chat message too: Slack and
+    // Discord reject the raw JSON (400), so the test would always fail for them.
     let timestamp = Utc::now().timestamp();
     let payload_json = crate::outgoing_webhooks::format::body_for(
         WebhookFormat::from_stored(&webhook.format),
@@ -442,17 +452,15 @@ pub async fn test(
         .header("X-Spooled-Timestamp", timestamp.to_string())
         .header("X-Spooled-Delivery-Attempt", "1");
 
-    // Add signature if secret is configured
-    if let Some(ref secret) = webhook.secret {
-        use hmac::{Hmac, KeyInit, Mac};
-        use sha2::Sha256;
-        type HmacSha256 = Hmac<Sha256>;
-
-        let message = format!("{}.{}", timestamp, payload_json);
-        let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-            .map_err(|_| AppError::Internal("Invalid HMAC key".to_string()))?;
-        mac.update(message.as_bytes());
-        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+    // Signed like a delivery: an empty secret signs nothing.
+    if let Some(secret) = webhook
+        .secret
+        .as_deref()
+        .filter(|secret| !secret.is_empty())
+    {
+        let signature =
+            crate::outgoing_webhooks::service::sign_payload(secret, timestamp, &payload_json)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
         request_builder = request_builder.header("X-Spooled-Signature", signature);
     }
 
@@ -526,10 +534,10 @@ pub async fn deliveries(
     let deliveries: Vec<OutgoingWebhookDelivery> = sqlx::query_as(
         r#"
         SELECT id, webhook_id, event, payload, status, status_code,
-               response_body, error, attempts, created_at, delivered_at
+               response_body, error, attempts, next_attempt_at, created_at, delivered_at
         FROM outgoing_webhook_deliveries
         WHERE webhook_id = $1
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, id DESC
         LIMIT 100
         "#,
     )
@@ -575,21 +583,26 @@ pub async fn retry_delivery(
         .map_err(|_| AppError::Validation("Invalid delivery ID format".to_string()))?;
 
     // Verify webhook belongs to organization
-    let webhook: Option<OutgoingWebhook> =
-        sqlx::query_as("SELECT * FROM outgoing_webhooks WHERE id = $1 AND organization_id = $2")
-            .bind(&webhook_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?;
+    let webhook: Option<OutgoingWebhook> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(outgoing_webhooks),
+        " FROM outgoing_webhooks WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&webhook_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?;
 
     if webhook.is_none() {
         return Err(AppError::NotFound("Webhook not found".to_string()));
     }
 
     // Verify delivery exists and belongs to webhook
-    let delivery: Option<OutgoingWebhookDelivery> = sqlx::query_as(
-        "SELECT * FROM outgoing_webhook_deliveries WHERE id = $1 AND webhook_id = $2",
-    )
+    let delivery: Option<OutgoingWebhookDelivery> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(outgoing_webhook_deliveries),
+        " FROM outgoing_webhook_deliveries WHERE id = $1 AND webhook_id = $2"
+    ))
     .bind(&delivery_id)
     .bind(&webhook_id)
     .fetch_optional(state.db.pool())

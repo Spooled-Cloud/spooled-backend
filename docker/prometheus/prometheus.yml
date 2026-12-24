@@ -13,12 +13,6 @@ global:
 rule_files:
   - 'spooled-rules.yml'
 
-# Alertmanager configuration
-alerting:
-  alertmanagers:
-    - static_configs:
-        - targets: ['alertmanager:9093']
-
 scrape_configs:
   # Spooled Backend metrics
   - job_name: 'spooled-backend'

@@ -66,6 +66,10 @@ Response:
 }
 ```
 
+The server makes the token, and `POST /organizations/webhook-token/regenerate` replaces it. A
+`webhook_token` in the `settings` of `PUT /organizations/{id}` is ignored, so settings that were read
+before a rotation can be written back without bringing the old token back.
+
 ### Send Webhooks to Spooled
 
 ```bash
@@ -203,12 +207,13 @@ When job completes, Spooled POSTs to your URL. With `completion_webhook_secret` 
 `id` is the delivery id included in the signed bytes. A failed or dead-lettered job uses event
 `job.failed` and `data.error` (a string) instead of `data.result`. There is no `data.completed_at`.
 
-A completion webhook is a single attempt with no delivery history. It shares the outgoing-webhook
-HTTP client but has its own limits: an organization gets a quarter of the request slots and of the
-pending queue, so one slow or unreachable callback URL does not hold up other callbacks or other
-organizations' webhooks. When the queue is full the callback is dropped (and counted in
-`spooled_completion_webhooks_dropped_total` on a self-hosted deployment) instead of waiting
-without limit. A job that is dead-lettered also sends its completion webhook, with event
+A completion webhook is stored and repeated like the organization's webhooks: up to five attempts in
+about half an hour, at least once, always with the same `id` (see [Retry Behavior](#retry-behavior)).
+It has no delivery history and cannot be retried by hand. The jobs of one organization get at most a
+quarter of the requests that may be in flight, so one slow callback URL does not hold up other
+organizations. With 10,000 callbacks of an organization waiting, further ones are dropped (counted in
+`spooled_completion_webhooks_dropped_total` on a self-hosted deployment).
+A job that is dead-lettered also sends its completion webhook, with event
 `job.failed` and `data.status` `deadletter`, however it got there (a failure the worker reported,
 a lease that expired on the last retry, or a worker that went offline).
 
@@ -308,9 +313,13 @@ curl -X POST https://api.spooled.cloud/api/v1/outgoing-webhooks/{id}/retry/{deli
 ```
 
 > **Note:** You cannot retry successful deliveries, and each delivery has a maximum of 10 total delivery attempts across automatic and manual retries.
-> Only one retry of a delivery sends at a time: a manual retry made while the automatic retry of
-> the same delivery is waiting out its backoff (or a second click) answers `409` ("A retry of this
-> delivery is already in progress") and sends nothing.
+> A manual retry sends at once, also while the next automatic attempt is still waiting. If it fails, the
+> planned attempts stay as they were. While an attempt of the same delivery is on its way (or after a
+> second click) the answer is `409` ("A retry of this delivery is already in progress") and nothing is sent.
+
+`status` is `pending` until the first attempt has ended, then `success` or `failed`. `next_attempt_at` is
+when Spooled sends a delivery (again) by itself; when it is `null`, no attempt is planned. A `failed`
+delivery with a `next_attempt_at` is not lost yet. `delivered_at` is set by a success only.
 
 Each delivery record explains a failure: `error` holds the reason (`HTTP 503`, a transport error such
 as a refused connection or a timeout, or `Invalid webhook URL: ...`), `response_body` the first 1 KiB
@@ -339,42 +348,34 @@ deliveries per webhook are returned in any case — export anything you need to 
 | `job.started` | Job claimed by worker |
 | `job.completed` | Job completed successfully |
 | `job.failed` | Job failed; `data.status` may be `failed` or `deadletter`. A job dead-lettered because its lease expired or its worker went offline sends it too (`data.status` `deadletter`, `data.error` the reason) |
-| `job.cancelled` | Job cancelled |
+| `job.cancelled` | Job cancelled: by a request, with its workflow, or by the server because a job it waited for cannot complete any more. `data.old_status` is the status it left; `data.reason` is absent for a single cancel, else `workflow_cancelled`, `parent_failed`, `dependency_failed`, `parent_expired`, `dependency_expired` or `dependency_deleted` |
 | `job.deadlettered` | Job moved to the dead-letter queue. Sent next to every `job.failed` whose `data.status` is `deadletter`, with the same `data` |
 | `job.retried` | A `failed`, `deadletter` or `cancelled` job put back to `pending` by `POST /api/v1/jobs/{id}/retry`, `POST /api/v1/jobs/dlq/retry` or `POST /api/v1/workflows/{id}/retry`; `data.old_status` is the status it left, `data.source` the endpoint (`job_retry`, `dlq_retry`, `workflow_retry`) |
-| `workflow.completed` | Workflow finished with no failed or dead-lettered job. Sent **at most once**, see below |
-| `workflow.failed` | Workflow finished with at least one failed or dead-lettered job (a cancelled workflow sends neither). Sent **at most once**, see below |
+| `workflow.completed` | Workflow finished with no failed or dead-lettered job. See below |
+| `workflow.failed` | Workflow finished with at least one failed or dead-lettered job (a cancelled workflow sends neither). See below |
 | `queue.paused` | Queue paused |
 | `queue.resumed` | Queue resumed |
 | `worker.registered` | New worker connected |
 | `worker.deregistered` | Worker disconnected |
 | `schedule.triggered` | Schedule created jobs |
 
-#### Workflow outcomes are announced at most once
+#### When workflow outcomes are announced
 
-`workflow.completed` and `workflow.failed` are not sent by the request that settles the
-workflow's last job: that happens inside a database trigger, where no webhook can be sent.
-Instead a scheduler pass, every 10 seconds, claims the workflows that ended since the last
-pass. The claim marks each outcome as announced and commits, and only then are the events
-handed to the in-memory delivery queue. So:
+`workflow.completed` and `workflow.failed` are not sent by the request that settles the workflow's last
+job. A scheduler pass, every 10 seconds, announces the workflows that ended since the last one, and stores
+the deliveries together with the mark that the outcome was announced. So:
 
-- **No outcome is announced twice**, even with several Spooled instances running the pass.
-- **An outcome can be lost.** If the process stops between that commit and the delivery being
-  recorded (a restart or deploy at that instant), if the delivery queue is full at that moment
-  (the drop is counted in `spooled_outgoing_webhook_deliveries_dropped_total`), or if recording
-  the delivery fails, the outcome is marked announced but never sent, and no later pass sends
-  it. Once recorded, the delivery is retried like any other event (see
-  [Retry Behavior](#retry-behavior)).
+- **Each outcome is announced once,** also with several Spooled instances and over a restart. Its
+  delivery is repeated like any other (see [Retry Behavior](#retry-behavior)).
 - **A pass sees only the workflow's state at that moment.** A failed workflow that is retried
   with `POST /api/v1/workflows/{id}/retry` before the next pass, so within about 10 seconds of
   failing, never announces that `workflow.failed`; the outcome it reaches after the retry is
   announced.
 - **Only outcomes less than an hour old are sent.** An outcome reached while no scheduler ran
-  for over an hour, or before 0.1.122, is never sent.
+  for over an hour is never sent.
 
 If you act on workflow outcomes, treat the event as a prompt and confirm with
-`GET /api/v1/workflows/{id}`, and reconcile periodically with `GET /api/v1/workflows` instead of
-relying on the event alone.
+`GET /api/v1/workflows/{id}`.
 
 #### Data of the newer events
 
@@ -398,10 +399,9 @@ Every event uses the envelope below; only `data` differs.
 - `job.deadlettered` is sent once per dead-lettering, whichever path did it (a failure the worker
   reported over REST or gRPC, a lease that expired on the last retry, a worker that went offline,
   a job too large for a gRPC message), right after the matching `job.failed`. Subscribe to only
-  one of the two unless you want both. Under heavy overload the second can be dropped while the
-  first is delivered.
-- `job.retried`: `old_status` is `failed`, `deadletter` or `cancelled` (a step a workflow retry
-  re-opens); `source` is `job_retry`, `dlq_retry` or `workflow_retry`; `workflow_id` is present
+  one of the two unless you want both.
+- `job.retried`: `old_status` is `failed`, `deadletter` or `cancelled` (a dependent that comes back
+  with the job it waits for; its `status` is `scheduled` when it is planned for later); `source` is `job_retry`, `dlq_retry` or `workflow_retry`; `workflow_id` is present
   only for a workflow job. One event per job, sent after the retry committed.
 - `workflow_id` in `workflow.completed` / `workflow.failed` is the id to pass to
   `GET /api/v1/workflows/{id}`.
@@ -434,7 +434,8 @@ X-Spooled-Timestamp: 1705315800
 X-Spooled-Delivery-Attempt: 1
 ```
 
-The delivery ID is the top-level `id` field in the JSON body. With a chat `format` the body is
+The delivery ID is the top-level `id` field in the JSON body. It is the same on every attempt, so use it
+to recognize a delivery you have already handled. With a chat `format` the body is
 the chat message, which has no `id`; read the delivery ID from the delivery history instead.
 
 ### Verify Outgoing Webhook Signature
@@ -456,20 +457,28 @@ def verify_spooled_signature(payload: bytes, signature: str, timestamp: str, sec
 
 ### Retry Behavior
 
-Outgoing webhooks use best-effort in-process retry with short exponential backoff:
+A delivery is stored in the database before it is sent, and sent until your URL accepts it or five
+attempts have failed:
 
-| Attempt | Delay |
-|---------|-------|
-| 1 | Immediate |
-| 2 | 1 second |
-| 3 | 2 seconds |
-| 4 | 4 seconds |
-| 5 | 8 seconds |
+| Attempt | Sent |
+|---------|------|
+| 1 | At once |
+| 2 | 10 seconds after the first has failed |
+| 3 | 1 minute later |
+| 4 | 5 minutes later |
+| 5 | 25 minutes later |
 
-Five attempts is the default; on a self-hosted deployment the limit is
-`OUTGOING_WEBHOOK_MAX_ATTEMPTS`. After the attempt limit, the delivery remains failed.
-You can also use the manual retry endpoint above; manual retry sends immediately and
-records the new result.
+- **A restart or a deploy of Spooled loses no stored delivery.** The next server goes on where the last
+  one stopped.
+- **Delivery is at least once, so the same delivery can arrive twice:** when your answer is lost on its way, or a
+  server stops before it has noted your answer. The `id` in the body stays the same on every attempt.
+- An event is stored a moment after the change it reports. Only a server that is killed in that moment, or
+  that cannot store it because of a longer outage of the database or too many events at once, loses it.
+  Reconcile with the API where a missing event would hurt.
+
+Five attempts is the default; on a self-hosted deployment the limit is `OUTGOING_WEBHOOK_MAX_ATTEMPTS`
+(attempts beyond the fifth follow an hour apart). After the last one the delivery stays `failed`, and you
+can send it again with the manual retry endpoint above.
 
 A delivery is successful only when your URL itself answers 2xx. **Redirects are not followed**
 (organization webhooks, `POST /outgoing-webhooks/{id}/test` and per-job completion callbacks): a
@@ -479,43 +488,39 @@ address as a GET with no body, or, for `307` and `308`, would send the signed bo
 a host you did not configure, so set the webhook URL to the final address (including a trailing
 slash if your server redirects without one).
 
-Deliveries go through a bounded queue worked by a fixed number of senders
-(`OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES`, default 64, which also sets the queue size:
-16 deliveries per sender). One webhook may have at most a quarter of the senders in flight (16 at
-the default) and a quarter of the queue (256), so a slow endpoint cannot hold up other webhooks.
-A delivery that is waiting for a retry holds no sender. Before every attempt Spooled re-reads the
-webhook: if it was disabled, deleted or unsubscribed from the event in the meantime, the queued
-delivery is dropped, and the current URL and secret are used.
+One webhook may have at most a quarter of the requests in flight
+(`OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES`, default 64 per server, so 16), and webhooks take turns, so a
+slow endpoint cannot hold up others. A delivery that waits for a retry holds no place. Every attempt uses
+the webhook's current URL, secret and format. When the webhook is disabled, or no longer subscribes to the
+event, its waiting deliveries are closed as `failed`; you can retry them by hand. Deleting a webhook deletes
+its deliveries.
 
-Under sustained overload new events are **dropped** rather than kept in memory without limit; on a
-self-hosted deployment `spooled_outgoing_webhook_deliveries_dropped_total` counts them (see the
-operations guide). Raise `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` if a busy, healthy endpoint
-needs more than a quarter of the senders. Delivery order is not guaranteed — use the event
-`created_at` if you need ordering.
+With 10,000 deliveries of one webhook waiting, further events are **not stored for it**. On a self-hosted
+deployment `spooled_outgoing_webhook_deliveries_dropped_total` counts them (see the operations guide).
+Raise `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` if a busy, healthy endpoint needs more than a quarter of
+the requests. Delivery order is not guaranteed — use the event `created_at` if you need ordering.
 
 ### Automatic Disabling
 
-**After 20 consecutive failed deliveries, Spooled disables the webhook.** It is set to
-`enabled: false` with `last_status: "auto_disabled"` and stops receiving events entirely
-— no further deliveries, no further retries, and nothing queued up for later. An endpoint
-that stays down through a long outage will therefore go quiet rather than being retried
-forever.
+**When at least 20 deliveries in a row have failed over at least 24 hours, Spooled disables the webhook.** An
+outage of minutes or hours does not. The webhook is then set to `enabled: false` with
+`last_status: "auto_disabled"`, and `disabled_reason` says since when it failed and with what error. It
+receives no events until you switch it on again.
 
-`last_status` is one of `success`, `failed` or `auto_disabled`. Poll the webhook, or watch
-for `failure_count` climbing, to notice before the threshold is reached:
+`last_status` is `success` or `failed` (the last attempt), or `auto_disabled`. Poll the webhook, or watch
+for `failure_count` climbing, to notice early:
 
 ```bash
 curl https://api.spooled.cloud/api/v1/outgoing-webhooks/{id} \
   -H "Authorization: Bearer sp_live_YOUR_API_KEY"
 ```
 
-`failure_count` counts **consecutive failed deliveries**, one per delivery rather than one
-per retry attempt, and any successful delivery — including a successful manual retry —
-resets it to 0.
+`failure_count` counts **consecutive failed deliveries**: those that were given up after their last attempt,
+not single attempts. Any successful delivery, including a successful manual retry, resets it to 0.
 
-A webhook whose stored URL is rejected by the SSRF check (for example it now resolves to a private
-address) counts each event as a failed delivery, without retries, and is disabled after 20 of them
-like any other.
+A stored URL that the SSRF check rejects (a private address or an internal hostname) is a failed
+delivery without retries. A hostname that resolves to a private address is an ordinary failed attempt and
+is repeated. Both count towards the 20.
 
 To turn the webhook back on once your endpoint is healthy:
 
@@ -526,7 +531,8 @@ curl -X PUT https://api.spooled.cloud/api/v1/outgoing-webhooks/{id} \
 ```
 
 Turning a webhook back on, or changing its `url`, starts a fresh failure count (`failure_count`
-back to 0), so the first failed delivery after you fix the endpoint does not disable it again.
+back to 0) and clears `disabled_reason`, so the first failed delivery after you fix the endpoint does not
+disable it again.
 
 > **Note:** Re-enabling counts against your plan's webhook limit. If you created other
 > webhooks while this one was disabled you may already be at the cap, and the request
@@ -642,8 +648,8 @@ This ensures webhooks can only target legitimate external services.
 
 ### Webhook Not Received
 
-1. Check the webhook is still enabled — a run of 20 consecutive failed deliveries sets
-   `enabled: false` and `last_status: "auto_disabled"` (see [Automatic Disabling](#automatic-disabling))
+1. Check the webhook is still enabled. When all its deliveries fail for a day, it is set to
+   `enabled: false` with `last_status: "auto_disabled"` and a `disabled_reason` (see [Automatic Disabling](#automatic-disabling))
 2. Check endpoint is publicly accessible
 3. Verify HTTPS certificate is valid
 4. Check firewall allows incoming connections
@@ -657,7 +663,7 @@ This ensures webhooks can only target legitimate external services.
 
 ### Duplicate Events
 
-1. Implement idempotency using event IDs
+1. Deliveries arrive **at least once**: skip an `id` you have handled already
 2. Use database unique constraints
 3. Check for retry scenarios
 

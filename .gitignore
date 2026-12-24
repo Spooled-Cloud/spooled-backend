@@ -48,3 +48,6 @@ criterion/
 
 # Local gRPC TLS experiments (certs/README.md); never commit key material
 certs/*.pem
+
+# Filled-in copy of k8s/base/secrets.yaml.template
+k8s/**/secrets.yaml

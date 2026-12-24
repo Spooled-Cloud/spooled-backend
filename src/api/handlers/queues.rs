@@ -2,90 +2,129 @@
 
 use axum::{
     extract::{Extension, Path, Query, State},
-    http::StatusCode,
+    response::IntoResponse,
     Json,
 };
 use chrono::Utc;
 use serde::Deserialize;
+use validator::Validate;
 
+use crate::api::handlers::jobs::{paged, split_page};
 use crate::api::handlers::require_queue_access;
 use crate::api::middleware::limits::{check_resource_limit_conn, lock_resource};
 use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
+use crate::deletions::Deleted;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ApiKeyContext, PauseQueueRequest, PauseQueueResponse, QueueConfig, QueueConfigSummary,
+    columns, ApiKeyContext, PauseQueueRequest, PauseQueueResponse, QueueConfig, QueueConfigSummary,
     QueueStats, ResumeQueueResponse, UpsertQueueConfigRequest,
 };
+use crate::queue::claim::{ready_jobs, ready_since};
 
 /// Maximum queues per page
 const MAX_QUEUES_PER_PAGE: i64 = 100;
 
-/// List all queues with their configurations.
+/// `job_queues`: the names of the queues that hold jobs of organization `$1`, one
+/// index probe per name and a NULL at the end. DISTINCT read every job. The same
+/// walk as in the database's `get_org_queue_count`.
+macro_rules! job_queues_cte {
+    () => {
+        r#"
+        WITH RECURSIVE job_queues AS (
+            (
+                SELECT queue_name FROM jobs
+                WHERE organization_id = $1
+                ORDER BY queue_name
+                LIMIT 1
+            )
+            UNION ALL
+            SELECT (
+                SELECT j.queue_name FROM jobs j
+                WHERE j.organization_id = $1
+                  AND j.queue_name > q.queue_name
+                ORDER BY j.queue_name
+                LIMIT 1
+            )
+            FROM job_queues q
+            WHERE q.queue_name IS NOT NULL
+        )
+        "#
+    };
+}
+pub(crate) use job_queues_cte;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListQueuesQuery {
+    /// At most, and by default, 100.
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// List the queues the key may use, by name. The `X-Has-More` header says whether
+/// another page follows.
 ///
-/// Returns the union of:
-/// 1. Explicitly configured queues from `queue_config` (authoritative settings).
-/// 2. "Implicit" queues that have jobs but no `queue_config` row (e.g. created on
-///    the fly by webhook ingestion or `POST /jobs`). Implicit queues are reported
-///    with the org's default config so they aren't invisible to operators.
+/// A queue exists when it is configured, holds jobs (one created by the first
+/// job or webhook) or is the target of an active schedule; the same three count
+/// against the plan's queue limit. One without a configuration is listed with the
+/// server's defaults.
 pub async fn list(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
-) -> AppResult<Json<Vec<QueueConfigSummary>>> {
-    let configs = sqlx::query_as::<_, QueueConfig>(
-        "SELECT * FROM queue_config WHERE organization_id = $1 ORDER BY queue_name ASC LIMIT $2",
-    )
-    .bind(&ctx.organization_id)
-    .bind(MAX_QUEUES_PER_PAGE)
-    .fetch_all(state.db.pool())
-    .await?;
-
-    let mut seen: std::collections::HashSet<String> =
-        configs.iter().map(|c| c.queue_name.clone()).collect();
-    let mut summaries: Vec<QueueConfigSummary> = configs.into_iter().map(Into::into).collect();
-
-    // Backfill implicit queues (jobs exist but no queue_config row).
-    let implicit: Vec<(String,)> = sqlx::query_as(
+    Query(query): Query<ListQueuesQuery>,
+) -> AppResult<impl IntoResponse> {
+    let limit = query
+        .limit
+        .unwrap_or(MAX_QUEUES_PER_PAGE)
+        .clamp(1, MAX_QUEUES_PER_PAGE);
+    type Row = (String, Option<i32>, Option<i32>, Option<i32>, Option<bool>);
+    let queues: Vec<Row> = sqlx::query_as(concat!(
+        job_queues_cte!(),
         r#"
-        SELECT DISTINCT queue_name
-        FROM jobs
-        WHERE organization_id = $1
-          AND queue_name NOT IN (
-              SELECT queue_name FROM queue_config WHERE organization_id = $1
-          )
-        ORDER BY queue_name ASC
-        LIMIT $2
-        "#,
-    )
+        , names AS (
+            SELECT queue_name FROM job_queues WHERE queue_name IS NOT NULL
+            UNION
+            SELECT queue_name FROM queue_config WHERE organization_id = $1
+            UNION
+            SELECT queue_name FROM schedules WHERE organization_id = $1 AND is_active = TRUE
+        )
+        SELECT n.queue_name, c.max_retries, c.default_timeout, c.rate_limit, c.enabled
+        FROM names n
+        LEFT JOIN queue_config c ON c.organization_id = $1 AND c.queue_name = n.queue_name
+        WHERE queue_in_key_scope(n.queue_name, $2::TEXT[])
+        ORDER BY n.queue_name COLLATE "C"
+        LIMIT $3 OFFSET $4
+        "#
+    ))
     .bind(&ctx.organization_id)
-    .bind(MAX_QUEUES_PER_PAGE)
+    .bind(ctx.queue_scope_filter())
+    .bind(limit + 1)
+    .bind(query.offset.unwrap_or(0).max(0))
     .fetch_all(state.db.pool())
     .await?;
+    let (queues, has_more) = split_page(queues, limit);
 
-    for (name,) in implicit {
-        if seen.insert(name.clone()) {
-            summaries.push(QueueConfigSummary {
-                queue_name: name,
-                max_retries: state.settings.queue.default_max_retries,
-                default_timeout: state.settings.queue.default_timeout_secs,
-                rate_limit: None,
-                enabled: true,
-            });
-        }
-    }
-
-    // Queue scope: a restricted key only sees its own queues.
-    summaries.retain(|s| ctx.can_access_queue(&s.queue_name));
-
-    summaries.sort_by(|a, b| a.queue_name.cmp(&b.queue_name));
-    summaries.truncate(MAX_QUEUES_PER_PAGE as usize);
-
-    Ok(Json(summaries))
+    let defaults = &state.settings.queue;
+    let summaries: Vec<QueueConfigSummary> = queues
+        .into_iter()
+        .map(
+            |(queue_name, retries, timeout, rate_limit, enabled)| QueueConfigSummary {
+                queue_name,
+                max_retries: retries.unwrap_or(defaults.default_max_retries),
+                default_timeout: timeout.unwrap_or(defaults.default_timeout_secs),
+                rate_limit,
+                enabled: enabled.unwrap_or(true),
+            },
+        )
+        .collect();
+    Ok(paged(summaries, has_more))
 }
 
 /// Validate queue name for safe characters
 fn validate_queue_name_param(name: &str) -> Result<(), AppError> {
-    if name.is_empty() || name.len() > 100 {
+    // Characters, as where a job names its queue: 60 letters that take two bytes
+    // each were a queue that took jobs and could not be paused.
+    if name.is_empty() || name.chars().count() > 100 {
         return Err(AppError::BadRequest(
             "Invalid queue name length".to_string(),
         ));
@@ -119,7 +158,7 @@ fn validate_configurable_queue_name(name: &str) -> Result<(), AppError> {
 /// Get queue configuration by name.
 ///
 /// Falls back to a synthesized default config if the queue exists implicitly
-/// (jobs are present but no `queue_config` row has been written yet). This
+/// (it has jobs or an active schedule, but no `queue_config` row yet). This
 /// keeps `GET /queues/{name}` consistent with `GET /queues/{name}/stats` and
 /// the dashboard view, both of which already see implicit queues.
 pub async fn get(
@@ -130,9 +169,11 @@ pub async fn get(
     validate_queue_name_param(&name)?;
     require_queue_access(&ctx, &name)?;
 
-    if let Some(config) = sqlx::query_as::<_, QueueConfig>(
-        "SELECT * FROM queue_config WHERE queue_name = $1 AND organization_id = $2",
-    )
+    if let Some(config) = sqlx::query_as::<_, QueueConfig>(concat!(
+        "SELECT ",
+        columns!(queue_config),
+        " FROM queue_config WHERE queue_name = $1 AND organization_id = $2"
+    ))
     .bind(&name)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -141,15 +182,9 @@ pub async fn get(
         return Ok(Json(config));
     }
 
-    // No explicit config row: check whether this queue exists implicitly via jobs.
-    let (exists,): (bool,) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE organization_id = $1 AND queue_name = $2)",
-    )
-    .bind(&ctx.organization_id)
-    .bind(&name)
-    .fetch_one(state.db.pool())
-    .await?;
-
+    let mut conn = state.db.pool().acquire().await?;
+    let exists = queue_exists_implicitly(&mut conn, &ctx.organization_id, &name).await?;
+    drop(conn);
     if !exists {
         return Err(AppError::NotFound("Queue not found".to_string()));
     }
@@ -195,12 +230,15 @@ pub async fn update_config(
     // Check if queue already exists (to distinguish create vs update).
     // Load the row so omitted upsert fields keep current values — unwrap_or(default)
     // would re-enable a paused queue and replace settings with {}.
-    let existing: Option<QueueConfig> =
-        sqlx::query_as("SELECT * FROM queue_config WHERE queue_name = $1 AND organization_id = $2")
-            .bind(&name)
-            .bind(&ctx.organization_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing: Option<QueueConfig> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(queue_config),
+        " FROM queue_config WHERE queue_name = $1 AND organization_id = $2"
+    ))
+    .bind(&name)
+    .bind(&ctx.organization_id)
+    .fetch_optional(&mut *tx)
+    .await?;
 
     // Only check the limit when this creates a NEW queue. A queue that already
     // exists implicitly (it holds jobs, or an active schedule targets it) is
@@ -225,21 +263,37 @@ pub async fn update_config(
             .map(|e| e.default_timeout)
             .unwrap_or(state.settings.queue.default_timeout_secs)
     });
-    let enabled = request
-        .enabled
-        .unwrap_or_else(|| existing.as_ref().map(|e| e.enabled).unwrap_or(true));
+    let was_enabled = existing.as_ref().is_none_or(|e| e.enabled);
+    let enabled = request.enabled.unwrap_or(was_enabled);
+    if enabled {
+        refuse_during_deletion(&mut tx, &ctx.organization_id, &name).await?;
+    }
 
-    // rate_limit is range-checked by the validator; omit keeps the existing override.
+    // rate_limit is range-checked by the validator; omit keeps the existing
+    // override, null removes it.
     let rate_limit = request
         .rate_limit
-        .or_else(|| existing.as_ref().and_then(|e| e.rate_limit));
+        .unwrap_or_else(|| existing.as_ref().and_then(|e| e.rate_limit));
 
-    let settings = merge_queue_settings(
+    let mut settings = merge_queue_settings(
         existing.as_ref().map(|e| &e.settings),
         request.settings.as_ref(),
     );
+    // The switch is a pause or a resume, so it leaves the same settings behind.
+    let paused_secs = paused_for(&settings);
+    if enabled != was_enabled {
+        if let Some(settings) = settings.as_object_mut() {
+            for key in ["paused", "paused_at", "paused_reason"] {
+                settings.remove(key);
+            }
+            if !enabled {
+                settings.insert("paused".to_string(), true.into());
+                settings.insert("paused_at".to_string(), Utc::now().to_rfc3339().into());
+            }
+        }
+    }
 
-    let config = sqlx::query_as::<_, QueueConfig>(
+    let config = sqlx::query_as::<_, QueueConfig>(concat!(
         r#"
         INSERT INTO queue_config (
             id, organization_id, queue_name, max_retries, default_timeout,
@@ -254,9 +308,9 @@ pub async fn update_config(
             enabled = EXCLUDED.enabled,
             settings = COALESCE(EXCLUDED.settings, queue_config.settings),
             updated_at = NOW()
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(queue_config)
+    ))
     .bind(&ctx.organization_id) // Use authenticated org context
     .bind(&name)
     .bind(max_retries)
@@ -268,6 +322,11 @@ pub async fn update_config(
     .await?;
 
     tx.commit().await?;
+    if enabled && !was_enabled {
+        announce_resumed(&state, &ctx.organization_id, &name, paused_secs);
+    } else if !enabled && was_enabled {
+        announce_paused(&state, &ctx.organization_id, &name, None);
+    }
 
     Ok(Json(config))
 }
@@ -308,7 +367,7 @@ pub async fn stats(
     // Jobs that fail for good are dead-lettered (no job is ever 'failed', so the
     // old count was always 0) and dead-lettering sets no completed_at: a
     // dead-lettered row's updated_at is when it was dead-lettered.
-    let stats = sqlx::query_as::<_, (i64, i64, i64, i64, i64, Option<f64>, Option<i64>, i64)>(
+    let stats = sqlx::query_as::<_, (i64, i64, i64, i64, i64, Option<f64>, Option<i64>, i64, i64)>(concat!(
         r#"
         SELECT 
             COUNT(*) FILTER (WHERE status = 'pending') as pending_jobs,
@@ -317,12 +376,17 @@ pub async fn stats(
             COUNT(*) FILTER (WHERE status IN ('failed', 'deadletter') AND updated_at > NOW() - INTERVAL '24 hours') as failed_24h,
             COUNT(*) FILTER (WHERE status = 'deadletter') as deadletter_jobs,
             AVG(EXTRACT(EPOCH FROM (completed_at - started_at))::FLOAT8 * 1000) FILTER (WHERE status = 'completed' AND completed_at IS NOT NULL AND started_at IS NOT NULL) as avg_processing_time_ms,
-            EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status IN ('pending', 'scheduled'))))::BIGINT as max_job_age_seconds,
-            (SELECT COUNT(*) FROM workers WHERE (queue_name = $1 OR $1 = ANY(queue_names)) AND organization_id = $2 AND status = 'healthy') as active_workers
+            EXTRACT(EPOCH FROM (NOW() - MIN("#,
+        ready_since!(),
+        ") FILTER (WHERE ",
+        ready_jobs!(),
+        r#")))::BIGINT as max_job_age_seconds,
+            (SELECT COUNT(*) FROM workers WHERE (queue_name = $1 OR $1 = ANY(queue_names)) AND organization_id = $2 AND status = 'healthy') as active_workers,
+            COUNT(*) FILTER (WHERE status = 'scheduled') as scheduled_jobs
         FROM jobs
         WHERE queue_name = $1 AND organization_id = $2
-        "#,
-    )
+        "#
+    ))
     .bind(&name)
     .bind(&ctx.organization_id)
     .fetch_one(state.db.pool())
@@ -331,6 +395,7 @@ pub async fn stats(
     Ok(Json(QueueStats {
         queue_name: name,
         pending_jobs: stats.0,
+        scheduled_jobs: stats.8,
         processing_jobs: stats.1,
         completed_jobs_24h: stats.2,
         failed_jobs_24h: stats.3,
@@ -339,6 +404,50 @@ pub async fn stats(
         max_job_age_seconds: stats.6,
         active_workers: stats.7,
     }))
+}
+
+/// 409 for a change that would let workers back into a queue whose jobs are being
+/// deleted. The caller holds the `queues` lock.
+async fn refuse_during_deletion(
+    conn: &mut sqlx::PgConnection,
+    org_id: &str,
+    queue: &str,
+) -> AppResult<()> {
+    if crate::deletions::is_being_deleted(conn, org_id, Some(queue)).await? {
+        return Err(AppError::Conflict(
+            "The queue is being deleted; it can be used again when the deletion is done"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// How many seconds ago the queue with these settings was paused; 0 when it is
+/// not known.
+fn paused_for(settings: &serde_json::Value) -> i64 {
+    settings
+        .get("paused_at")
+        .and_then(|at| at.as_str())
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map_or(0, |at| (Utc::now() - at.with_timezone(&Utc)).num_seconds())
+}
+
+fn announce_paused(state: &AppState, org_id: &str, queue: &str, reason: Option<&str>) {
+    state.outgoing_webhooks.spawn_dispatch(
+        org_id.to_string(),
+        "queue.paused".to_string(),
+        queue.to_string(),
+        serde_json::json!({ "queue_name": queue, "reason": reason }),
+    );
+}
+
+fn announce_resumed(state: &AppState, org_id: &str, queue: &str, paused_duration_secs: i64) {
+    state.outgoing_webhooks.spawn_dispatch(
+        org_id.to_string(),
+        "queue.resumed".to_string(),
+        queue.to_string(),
+        serde_json::json!({ "queue_name": queue, "paused_duration_secs": paused_duration_secs }),
+    );
 }
 
 /// Pause a queue (stops job processing)
@@ -354,7 +463,14 @@ pub async fn pause(
     require_queue_access(&ctx, &name)?;
     validate_queue_name_param(&name)?;
     let now = Utc::now();
-    let reason = body.and_then(|Json(r)| r.reason);
+    // `ValidatedJson` needs a body, so the rules are applied here.
+    let request = body.map(|Json(request)| request);
+    if let Some(request) = &request {
+        request
+            .validate()
+            .map_err(|e| AppError::Validation(e.to_string()))?;
+    }
+    let reason = request.and_then(|request| request.reason);
 
     // Pausing a queue that does not exist would silently create it (and a config
     // row that dodges the plan's queue cap). Create-and-pause is
@@ -408,26 +524,7 @@ pub async fn pause(
         return Err(AppError::Internal("Failed to pause queue".to_string()));
     }
 
-    // Publish pause notification with org context to prevent cross-tenant leakage
-    // Previously published to queue:<name>:control which could be read by any org with same queue name
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:queue:{}:control", ctx.organization_id, name),
-                "paused",
-            )
-            .await;
-    }
-
-    state.outgoing_webhooks.spawn_dispatch(
-        ctx.organization_id.clone(),
-        "queue.paused".to_string(),
-        name.clone(),
-        serde_json::json!({
-            "queue_name": name,
-            "reason": reason,
-        }),
-    );
+    announce_paused(&state, &ctx.organization_id, &name, reason.as_deref());
 
     Ok(Json(PauseQueueResponse {
         queue_name: name,
@@ -445,31 +542,27 @@ pub async fn resume(
     Path(name): Path<String>,
 ) -> AppResult<Json<ResumeQueueResponse>> {
     require_queue_access(&ctx, &name)?;
-    // Get current pause state
-    let config: Option<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT settings FROM queue_config WHERE queue_name = $1 AND organization_id = $2",
+    let mut tx = state.db.pool().begin().await?;
+    lock_resource(&mut tx, &ctx.organization_id, "queues").await?;
+    let config: Option<(bool, serde_json::Value)> = sqlx::query_as(
+        "SELECT enabled, settings FROM queue_config \
+         WHERE queue_name = $1 AND organization_id = $2 FOR UPDATE",
     )
     .bind(&name)
     .bind(&ctx.organization_id)
-    .fetch_optional(state.db.pool())
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some((enabled, settings)) = config else {
+        // Don't expose queue name in error
+        return Err(AppError::NotFound("Queue not found".to_string()));
+    };
+    refuse_during_deletion(&mut tx, &ctx.organization_id, &name).await?;
+    let paused_duration_secs = paused_for(&settings);
 
-    let paused_at = config
-        .as_ref()
-        .and_then(|(settings,)| settings.get("paused_at"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc));
-
-    let paused_duration_secs = paused_at
-        .map(|at| (Utc::now() - at).num_seconds())
-        .unwrap_or(0);
-
-    // Resume queue
-    let result = sqlx::query(
+    sqlx::query(
         r#"
         UPDATE queue_config
-        SET 
+        SET
             enabled = true,
             settings = settings - 'paused' - 'paused_at' - 'paused_reason',
             updated_at = NOW()
@@ -478,33 +571,14 @@ pub async fn resume(
     )
     .bind(&name)
     .bind(&ctx.organization_id)
-    .execute(state.db.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
-    if result.rows_affected() == 0 {
-        // Don't expose queue name in error
-        return Err(AppError::NotFound("Queue not found".to_string()));
+    // Only a queue that was paused has been resumed.
+    if !enabled {
+        announce_resumed(&state, &ctx.organization_id, &name, paused_duration_secs);
     }
-
-    // Publish resume notification with org context to prevent cross-tenant leakage
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:queue:{}:control", ctx.organization_id, name),
-                "resumed",
-            )
-            .await;
-    }
-
-    state.outgoing_webhooks.spawn_dispatch(
-        ctx.organization_id.clone(),
-        "queue.resumed".to_string(),
-        name.clone(),
-        serde_json::json!({
-            "queue_name": name,
-            "paused_duration_secs": paused_duration_secs,
-        }),
-    );
 
     Ok(Json(ResumeQueueResponse {
         queue_name: name,
@@ -521,45 +595,30 @@ pub struct DeleteQueueQuery {
     pub delete_jobs: Option<bool>,
 }
 
-/// Delete queue configuration
-///
+/// Delete a queue's configuration, or with `delete_jobs` the queue and its jobs:
+/// `204`, or `202` when that takes longer than a request should.
 pub async fn delete(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     Path(name): Path<String>,
     Query(query): Query<DeleteQueueQuery>,
-) -> AppResult<StatusCode> {
+) -> AppResult<Deleted> {
     require_queue_access(&ctx, &name)?;
+    let mut deleted = Deleted::Done;
 
     if query.delete_jobs.unwrap_or(false) {
-        let mut tx = state.db.pool().begin().await?;
-        lock_resource(&mut tx, &ctx.organization_id, "queues").await?;
-
-        let jobs = sqlx::query("DELETE FROM jobs WHERE queue_name = $1 AND organization_id = $2")
-            .bind(&name)
-            .bind(&ctx.organization_id)
-            .execute(&mut *tx)
-            .await?;
-
-        // No FK from dead_letter_queue.job_id → jobs, so those rows would linger.
-        sqlx::query("DELETE FROM dead_letter_queue WHERE queue_name = $1 AND organization_id = $2")
-            .bind(&name)
-            .bind(&ctx.organization_id)
-            .execute(&mut *tx)
-            .await?;
-
-        let config =
-            sqlx::query("DELETE FROM queue_config WHERE queue_name = $1 AND organization_id = $2")
-                .bind(&name)
-                .bind(&ctx.organization_id)
-                .execute(&mut *tx)
-                .await?;
-
-        if jobs.rows_affected() == 0 && config.rows_affected() == 0 {
-            return Err(AppError::NotFound("Queue not found".to_string()));
-        }
-
-        tx.commit().await?;
+        deleted = crate::deletions::delete_queue(
+            &state.db.pool_arc(),
+            &state.announcer(),
+            &ctx.organization_id,
+            &name,
+            (
+                state.settings.queue.default_max_retries,
+                state.settings.queue.default_timeout_secs,
+            ),
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound("Queue not found".to_string()))?;
     } else {
         // Refuse while the queue still has work: pending, processing, or
         // scheduled (a delayed job, or a retry waiting out its backoff since
@@ -612,7 +671,7 @@ pub async fn delete(
         }
     }
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(deleted)
 }
 
 fn merge_queue_settings(
@@ -645,6 +704,7 @@ mod tests {
         let stats = QueueStats {
             queue_name: "default".to_string(),
             pending_jobs: 10,
+            scheduled_jobs: 1,
             processing_jobs: 5,
             completed_jobs_24h: 100,
             failed_jobs_24h: 2,

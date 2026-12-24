@@ -349,6 +349,7 @@ struct CheckoutOrg {
     stripe_subscription_status: Option<String>,
     billing_email: Option<String>,
     billing_email_verified_at: Option<DateTime<Utc>>,
+    plan_set_by_operator: bool,
 }
 
 /// The plan named in a checkout request body: "starter" or "pro".
@@ -455,7 +456,9 @@ pub async fn create_checkout(
     let org: Option<CheckoutOrg> = sqlx::query_as(
         r#"
         SELECT plan_tier, stripe_customer_id, stripe_subscription_id,
-               stripe_subscription_status, billing_email, billing_email_verified_at
+               stripe_subscription_status, billing_email, billing_email_verified_at,
+               EXISTS (SELECT 1 FROM operator_plans WHERE organization_id = organizations.id)
+                   AS plan_set_by_operator
         FROM organizations
         WHERE id = $1 AND plan_tier <> 'deleted'
         "#,
@@ -467,9 +470,9 @@ pub async fn create_checkout(
         return Err(AppError::NotFound("Organization not found".to_string()).into());
     };
 
-    // An operator-set paid tier has no Stripe subscription to manage. Starting
-    // checkout would create a second, unlinked subscription for a plan the org
-    // already has. Support has to change that tier.
+    // Stripe does not manage a paid tier an operator set: there is no
+    // subscription, or one for another plan. Starting checkout would charge for
+    // a plan the org already has. Support has to change that tier.
     let paid_tier = matches!(
         org.plan_tier.to_ascii_lowercase().as_str(),
         "starter" | "pro" | "enterprise"
@@ -482,6 +485,14 @@ pub async fn create_checkout(
         return Err(AppError::Conflict(
             "This organization is on a paid plan set by an operator and has no Stripe \
              subscription. Contact support to change plans."
+                .to_string(),
+        )
+        .into());
+    }
+    if paid_tier && org.plan_set_by_operator {
+        return Err(AppError::Conflict(
+            "This organization is on a paid plan set by an operator. Contact support to \
+             change plans."
                 .to_string(),
         )
         .into());
@@ -539,6 +550,21 @@ pub async fn create_checkout(
         error!(org_id = %org_id, session_id = %session.id, "Stripe checkout session has no url");
         return Err(unavailable());
     };
+
+    // Only the newest page can be paid: two paid pages are two subscriptions, one
+    // of which would be cancelled without a refund.
+    expire_open_checkouts(&state, org_id, Some(&session.id)).await?;
+
+    // Written down before the customer gets the link: a session that is paid
+    // after its organization was deleted is recognized by this row.
+    sqlx::query(
+        "INSERT INTO stripe_checkout_sessions (session_id, organization_id) VALUES ($1, $2) \
+         ON CONFLICT (session_id) DO NOTHING",
+    )
+    .bind(&session.id)
+    .bind(org_id)
+    .execute(state.db.pool())
+    .await?;
 
     info!(org_id = %org_id, session_id = %session.id, plan = %plan, "Created Stripe checkout session");
 
@@ -615,7 +641,7 @@ pub async fn webhook(
     // 'processing' and fresh enough to be a genuinely concurrent attempt. A
     // 'processing' row older than the stale window is a crashed attempt and is
     // re-claimed. Reprocessing is safe because the handlers are idempotent and
-    // ordering-guarded (see `stripe_event_applies`).
+    // ordering-guarded (see `decide_subscription_event`).
     // Timestamp of OUR claim, used to release only our own claim later.
     let mut claim_token: Option<DateTime<Utc>> = None;
 
@@ -754,6 +780,14 @@ pub async fn webhook(
         {
             warn!(error = %e, "Failed to prune processed_stripe_events");
         }
+        if let Err(e) = sqlx::query(
+            "DELETE FROM stripe_checkout_sessions WHERE created_at < NOW() - INTERVAL '30 days'",
+        )
+        .execute(state.db.pool())
+        .await
+        {
+            warn!(error = %e, "Failed to prune stripe_checkout_sessions");
+        }
     }
 
     Ok(StatusCode::OK)
@@ -780,15 +814,374 @@ fn event_created_at(event: &StripeEvent) -> DateTime<Utc> {
     }
 }
 
-/// Whether an event should mutate org billing state given the org's last applied
-/// Stripe event time. Mirrors the SQL guard
-/// `stripe_last_event_at IS NULL OR stripe_last_event_at <= $event_time`
-/// (second-granularity; equal timestamps both apply — known residual).
-fn stripe_event_applies(last_event_at: Option<DateTime<Utc>>, event_time: DateTime<Utc>) -> bool {
-    match last_event_at {
-        None => true,
-        Some(last) => last <= event_time,
+/// Billing fields of one organization, read under a row lock.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct StoredBilling {
+    id: String,
+    plan_tier: String,
+    stripe_subscription_id: Option<String>,
+    stripe_subscription_status: Option<String>,
+    stripe_current_period_end: Option<DateTime<Utc>>,
+    stripe_cancel_at_period_end: Option<bool>,
+    stripe_last_event_at: Option<DateTime<Utc>>,
+    stripe_superseded_subscription_ids: Vec<String>,
+}
+
+/// Columns of [`StoredBilling`]. Every reader that writes the row afterwards
+/// adds `FOR NO KEY UPDATE`: it makes such writers wait for each other and does
+/// not hold up inserts that reference the organization.
+const STORED_BILLING: &str = "SELECT id, plan_tier, stripe_subscription_id, \
+     stripe_subscription_status, stripe_current_period_end, stripe_cancel_at_period_end, \
+     stripe_last_event_at, stripe_superseded_subscription_ids FROM organizations";
+
+impl StoredBilling {
+    /// The subscription the organization is on, unless it has ended.
+    fn current_subscription(&self) -> Option<&str> {
+        self.stripe_subscription_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .filter(|_| !subscription_has_ended(self.status()))
     }
+
+    fn status(&self) -> &str {
+        self.stripe_subscription_status.as_deref().unwrap_or("")
+    }
+
+    /// Whether a subscription ended without its first payment. The organization
+    /// got no plan from it, so its end takes none away: the plan it has came from
+    /// an operator, or from a subscription before.
+    fn never_paid(&self, subscription_id: &str, status: &str) -> bool {
+        let stored = self.stripe_subscription_id.as_deref() == Some(subscription_id);
+        if stored {
+            subscription_has_ended(status) && self.status() == "incomplete"
+        } else {
+            status == "incomplete_expired"
+        }
+    }
+}
+
+/// What Stripe says about one subscription: the object of an event, or the
+/// answer of `GET /v1/subscriptions/{id}`.
+#[derive(Debug, Clone)]
+struct SubscriptionState {
+    id: String,
+    status: String,
+    current_period_end: Option<DateTime<Utc>>,
+    cancel_at_period_end: Option<bool>,
+    /// The plan it gives (see [`resolve_plan_tier`]); None keeps the stored one.
+    plan_tier: Option<String>,
+}
+
+impl SubscriptionState {
+    fn from_stripe(subscription: &serde_json::Value, state: &AppState) -> Option<Self> {
+        Some(Self {
+            id: non_empty_str(&subscription["id"])?.to_string(),
+            status: non_empty_str(&subscription["status"])?.to_string(),
+            current_period_end: subscription_period_end(subscription)
+                .and_then(|ts| DateTime::from_timestamp(ts, 0)),
+            cancel_at_period_end: subscription["cancel_at_period_end"].as_bool(),
+            plan_tier: resolve_plan_tier(subscription, state),
+        })
+    }
+
+    fn has_ended(&self) -> bool {
+        subscription_has_ended(&self.status)
+    }
+
+    /// Whether writing this state would change the row. `paid_plan` is the plan
+    /// the stored subscription pays for.
+    fn differs_from(&self, org: &StoredBilling, paid_plan: &str) -> bool {
+        self.status != org.status()
+            || self.current_period_end != org.stripe_current_period_end
+            || self.cancel_at_period_end.unwrap_or(false)
+                != org.stripe_cancel_at_period_end.unwrap_or(false)
+            || self.plan_tier.as_deref().is_some_and(|t| t != paid_plan)
+    }
+}
+
+/// What to do with a subscription event for one organization.
+#[derive(Debug, PartialEq, Eq)]
+enum EventDecision {
+    Apply,
+    /// Older than what is stored, or about another subscription.
+    Ignore,
+    /// Created in the same second as the last applied event and saying something
+    /// else: only Stripe knows which of the two is the later one.
+    ReadAgain,
+}
+
+/// Stripe delivers events in any order, repeats them for days, and dates them in
+/// whole seconds. These rules bring every order to the same end.
+fn decide_subscription_event(
+    org: &StoredBilling,
+    paid_plan: &str,
+    incoming: &SubscriptionState,
+    known_to_have_ended: bool,
+    event_time: DateTime<Utc>,
+) -> EventDecision {
+    // Final: nothing Stripe sent before the end may bring it back.
+    if known_to_have_ended && !incoming.has_ended() {
+        return EventDecision::Ignore;
+    }
+    if org
+        .stripe_last_event_at
+        .is_some_and(|last| last > event_time)
+    {
+        return EventDecision::Ignore;
+    }
+    let same_second = org.stripe_last_event_at == Some(event_time);
+
+    if org.stripe_subscription_id.as_deref() == Some(incoming.id.as_str()) {
+        if incoming.has_ended() {
+            return EventDecision::Apply;
+        }
+        // A subscription starts `incomplete` and never returns to it.
+        if incoming.status == "incomplete" && !matches!(org.status(), "" | "incomplete") {
+            return EventDecision::Ignore;
+        }
+        return if same_second && incoming.differs_from(org, paid_plan) {
+            EventDecision::ReadAgain
+        } else {
+            EventDecision::Apply
+        };
+    }
+
+    // A checkout reuses the org's customer, so one customer can hold the current
+    // subscription and the one replacing it. An event for the other one must not
+    // take over the org: before checkout.session.completed it would hide the
+    // subscription that checkout has to cancel.
+    if org.current_subscription().is_some() || is_terminal_subscription_status(&incoming.status) {
+        return EventDecision::Ignore;
+    }
+    if same_second {
+        EventDecision::ReadAgain
+    } else {
+        EventDecision::Apply
+    }
+}
+
+/// The plan the organization's subscription pays for, when an operator set its
+/// plan by hand (table `operator_plans`); None when Stripe owns the plan.
+///
+/// Read after the row lock, in a statement of its own: only then does it see
+/// what the transaction that held the lock before has written.
+async fn operator_paid_plan(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT paid_plan_tier FROM operator_plans WHERE organization_id = $1")
+            .bind(org_id)
+            .fetch_optional(&mut **tx)
+            .await?,
+    )
+}
+
+/// The plan to store when Stripe says the subscription now gives `paid`.
+///
+/// A plan an operator set stays. It is Stripe's again as soon as the
+/// subscription pays for exactly that plan.
+async fn plan_after_stripe(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: &StoredBilling,
+    paid: Option<&str>,
+) -> AppResult<String> {
+    let Some(paid) = paid else {
+        return Ok(org.plan_tier.clone());
+    };
+    if operator_paid_plan(tx, &org.id).await?.is_none() {
+        return Ok(paid.to_string());
+    }
+    if paid == org.plan_tier {
+        forget_operator_plan(tx, &org.id).await?;
+    } else {
+        sqlx::query("UPDATE operator_plans SET paid_plan_tier = $2 WHERE organization_id = $1")
+            .bind(&org.id)
+            .bind(paid)
+            .execute(&mut **tx)
+            .await?;
+        info!(org_id = %org.id, plan_tier = %org.plan_tier, paid_plan_tier = %paid,
+            "Keeping the plan an operator set");
+    }
+    Ok(org.plan_tier.clone())
+}
+
+/// Hand the organization's plan back to Stripe.
+pub(crate) async fn forget_operator_plan(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+) -> AppResult<()> {
+    sqlx::query("DELETE FROM operator_plans WHERE organization_id = $1")
+        .bind(org_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// The live subscription of an organization, and the plan its price stands for.
+pub(crate) struct PaidPlan {
+    subscription_id: String,
+    /// None: the price is not one of this server's.
+    plan_tier: Option<String>,
+}
+
+/// The subscription an organization pays with, unless it has none.
+fn paying_subscription(org: &crate::models::Organization) -> Option<&str> {
+    let status = org.stripe_subscription_status.as_deref().unwrap_or("");
+    org.stripe_subscription_id
+        .as_deref()
+        .filter(|_| !is_terminal_subscription_status(status) && status != "incomplete")
+}
+
+/// Ask Stripe what the organization pays for, before an operator's plan is stored
+/// over it. The stored plan cannot tell: an operator may have set that one too.
+/// None when there is no live subscription, or no key to ask with.
+pub(crate) async fn read_paid_plan(state: &AppState, org_id: &str) -> AppResult<Option<PaidPlan>> {
+    let org: Option<crate::models::Organization> = sqlx::query_as(concat!(
+        "SELECT ",
+        crate::models::columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(org_id)
+    .fetch_optional(state.db.pool())
+    .await?;
+    let Some(subscription_id) = org.as_ref().and_then(paying_subscription) else {
+        return Ok(None);
+    };
+    if state.stripe.secret_key.is_none() {
+        return Ok(None);
+    }
+    let plan_tier = match fetch_subscription(state, subscription_id).await {
+        Ok(Some(subscription)) => resolve_plan_tier(&subscription, state),
+        Ok(None) => Some("free".to_string()),
+        Err(e) => {
+            error!(org_id = %org_id, subscription_id = %subscription_id, error = %e,
+                "Could not read what an organization pays for; its plan was not changed");
+            return Err(AppError::Busy {
+                message: "Stripe could not be asked what this organization pays for, so its plan \
+                          was not changed. Please try again shortly."
+                    .to_string(),
+                retry_after_secs: 10,
+            });
+        }
+    };
+    Ok(Some(PaidPlan {
+        subscription_id: subscription_id.to_string(),
+        plan_tier,
+    }))
+}
+
+/// Note that an operator set the organization's plan, so that Stripe events
+/// leave it alone. `org` is the row before the change, read under its lock, and
+/// `at_stripe` what [`read_paid_plan`] found before that.
+pub(crate) async fn remember_operator_plan(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: &crate::models::Organization,
+    plan_tier: &str,
+    at_stripe: Option<PaidPlan>,
+) -> AppResult<()> {
+    let paying = paying_subscription(org);
+    let pays = paying.is_some();
+    let at_stripe = match at_stripe {
+        Some(read) if paying == Some(read.subscription_id.as_str()) => read.plan_tier,
+        Some(_) => {
+            return Err(AppError::Conflict(
+                "The organization's billing changed at the same moment. Please try again."
+                    .to_string(),
+            ))
+        }
+        None => None,
+    };
+    let stored = operator_paid_plan(tx, &org.id).await?;
+    let paid = match at_stripe.or(stored) {
+        Some(paid) => paid,
+        // No price stands for `enterprise`, so that one was set by hand before.
+        None if pays && org.plan_tier != "enterprise" => org.plan_tier.clone(),
+        None => "free".to_string(),
+    };
+    if paid == plan_tier {
+        return forget_operator_plan(tx, &org.id).await;
+    }
+    sqlx::query(
+        "INSERT INTO operator_plans (organization_id, paid_plan_tier) VALUES ($1, $2) \
+         ON CONFLICT (organization_id) DO UPDATE \
+             SET paid_plan_tier = EXCLUDED.paid_plan_tier, set_at = NOW()",
+    )
+    .bind(&org.id)
+    .bind(&paid)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Write what Stripe says about the organization's subscription.
+///
+/// An ended subscription leaves the row: the website reads any stored id as a
+/// subscription that can be managed. An `unpaid` one stays, although it gives no
+/// paid plan: it still exists at Stripe, the customer can pay it in the portal,
+/// and a new checkout or a delete has to cancel it.
+async fn write_subscription_state(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: &StoredBilling,
+    subscription: &SubscriptionState,
+    event_time: Option<DateTime<Utc>>,
+) -> AppResult<()> {
+    let paid = subscription
+        .plan_tier
+        .as_deref()
+        .filter(|_| !org.never_paid(&subscription.id, &subscription.status));
+    let plan_tier = plan_after_stripe(tx, org, paid).await?;
+    let id = (!subscription.has_ended()).then_some(subscription.id.as_str());
+    sqlx::query(
+        r#"
+        UPDATE organizations
+        SET stripe_subscription_id = $2,
+            stripe_subscription_status = $3,
+            stripe_current_period_end = $4,
+            stripe_cancel_at_period_end = $5,
+            plan_tier = $6,
+            stripe_last_event_at = COALESCE($7, stripe_last_event_at),
+            updated_at = NOW()
+        WHERE id = $1
+        "#,
+    )
+    .bind(&org.id)
+    .bind(id)
+    .bind(&subscription.status)
+    .bind(subscription.current_period_end)
+    .bind(subscription.cancel_at_period_end)
+    .bind(&plan_tier)
+    .bind(event_time)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn remember_ended_subscription(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    subscription_id: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO stripe_ended_subscriptions (subscription_id) VALUES ($1) \
+         ON CONFLICT (subscription_id) DO NOTHING",
+    )
+    .bind(subscription_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn subscription_known_to_have_ended(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    subscription_id: &str,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM stripe_ended_subscriptions WHERE subscription_id = $1)",
+    )
+    .bind(subscription_id)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 #[derive(Debug, Deserialize)]
@@ -865,130 +1258,350 @@ async fn handle_checkout_completed(state: &AppState, event: &StripeEvent) -> App
     };
     let subscription_id = session["subscription"].as_str();
 
-    // The stripe_last_event_at guard rejects stale re-deliveries: an old
-    // checkout event from a previous session must never relink the org after a
-    // newer billing event has been applied.
+    match org_ref {
+        CheckoutOrgRef::Trusted(org_id) => {
+            let session_id = session["id"].as_str().unwrap_or("");
+            link_own_checkout(
+                state,
+                event,
+                org_id,
+                session_id,
+                customer_id,
+                subscription_id,
+            )
+            .await
+        }
+        CheckoutOrgRef::Unverified(org_id) => {
+            link_payment_link_checkout(state, event, org_id, customer_id, subscription_id).await
+        }
+    }
+}
+
+/// What a paid checkout found when it came to link its subscription.
+enum CheckoutLink {
+    Linked,
+    /// The organization was deleted, or never existed here.
+    NoOrganization,
+    /// The checkout is older than the last billing event applied to the
+    /// organization, which is on `current` (None: on no live subscription).
+    Late {
+        current: Option<String>,
+    },
+    /// A later checkout replaced this one, or its subscription has ended.
+    Outdated,
+}
+
+/// Link a paid checkout that `POST /billing/checkout` created.
+///
+/// The customer has paid, so every way out of here either gives the
+/// organization the subscription or stops it from charging again.
+async fn link_own_checkout(
+    state: &AppState,
+    event: &StripeEvent,
+    org_id: &str,
+    session_id: &str,
+    customer_id: &str,
+    subscription_id: Option<&str>,
+) -> AppResult<()> {
+    let Some(subscription_id) = subscription_id else {
+        warn!(org_id = %org_id, event_id = %event.id, "Ignoring checkout session without a subscription");
+        return Ok(());
+    };
     let event_time = event_created_at(event);
-    let (org_id, trusted) = match org_ref {
-        CheckoutOrgRef::Trusted(org_id) => (org_id, true),
-        CheckoutOrgRef::Unverified(org_id) => (org_id, false),
+    let link = |allow_late| CheckoutToLink {
+        org_id,
+        customer_id,
+        subscription_id,
+        event_time,
+        allow_late,
     };
 
-    let relinked = if trusted {
-        // The subscription this checkout replaces is recorded in the same
-        // statement that forgets it, and dropped from the list only once Stripe
-        // confirms the cancel: a failed or interrupted cancel is retried with
-        // the event instead of leaving the customer billed twice.
-        sqlx::query(
-            r#"
-            UPDATE organizations
-            SET stripe_customer_id = $1,
-                stripe_subscription_id = COALESCE($2, stripe_subscription_id),
-                stripe_superseded_subscription_ids = CASE
-                    WHEN $2::TEXT IS NOT NULL
-                     AND stripe_subscription_id IS NOT NULL
-                     AND stripe_subscription_id <> $2
-                     AND COALESCE(stripe_subscription_status, '')
-                         NOT IN ('canceled', 'cancelled', 'incomplete_expired')
-                     AND NOT (stripe_subscription_id = ANY(stripe_superseded_subscription_ids))
-                    THEN array_append(stripe_superseded_subscription_ids, stripe_subscription_id)
-                    ELSE stripe_superseded_subscription_ids
-                END,
-                stripe_last_event_at = $3,
-                updated_at = NOW()
-            WHERE id = $4
-              AND plan_tier <> 'deleted'
-              AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $3)
-            "#,
-        )
-        .bind(customer_id)
-        .bind(subscription_id)
-        .bind(event_time)
-        .bind(org_id)
-        .execute(state.db.pool())
-        .await?
-    } else {
-        sqlx::query(
-            r#"
-            UPDATE organizations
-            SET stripe_customer_id = $1,
-                stripe_subscription_id = COALESCE($2, stripe_subscription_id),
-                stripe_last_event_at = $3,
-                updated_at = NOW()
-            WHERE id = $4
-              AND plan_tier <> 'deleted'
-              AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $3)
-              -- The payer gave the organization's verified billing email ...
-              AND billing_email_verified_at IS NOT NULL
-              AND lower(btrim(billing_email)) = lower(btrim($5))
-              -- ... and the organization pays for no live subscription (a
-              -- retry of this same checkout is not a takeover).
-              AND (stripe_subscription_id IS NULL
-                   OR stripe_subscription_id = $2
-                   OR COALESCE(stripe_subscription_status, '')
-                      IN ('canceled', 'cancelled', 'incomplete_expired', 'unpaid'))
-            "#,
-        )
-        .bind(customer_id)
-        .bind(subscription_id)
-        .bind(event_time)
-        .bind(org_id)
-        .bind(checkout_customer_email(session))
-        .execute(state.db.pool())
-        .await?
+    let mut outcome = link_checkout(state, link(None)).await?;
+    if let CheckoutLink::Late { current } = outcome {
+        // The clock of the last event cannot tell which of two subscriptions the
+        // customer bought last: the event that moved it may belong to the older
+        // one (a renewal, or a change in the portal). Stripe knows.
+        let bought = require_subscription(state, subscription_id).await?;
+        let replaces_current = match current.as_deref() {
+            None => true,
+            Some(current) => match fetch_subscription(state, current).await? {
+                None => true,
+                // Only one that pays can win against this checkout, which is paid. A
+                // newer one can also be an attempt whose first payment failed.
+                Some(other) => {
+                    !matches!(
+                        other["status"].as_str(),
+                        Some("active" | "trialing" | "past_due")
+                    ) || other["created"].as_i64() < bought["created"].as_i64()
+                }
+            },
+        };
+        outcome = if subscription_has_ended(bought["status"].as_str().unwrap_or("")) {
+            CheckoutLink::Outdated
+        } else if replaces_current {
+            link_checkout(state, link(Some(current))).await?
+        } else {
+            supersede_subscription(state, org_id, subscription_id).await?;
+            CheckoutLink::Outdated
+        };
     }
+
+    match outcome {
+        CheckoutLink::Linked => {
+            info!(org_id = %org_id, customer_id = %customer_id, subscription_id = %subscription_id,
+                "Linked a paid checkout to its organization");
+            // Event order is not guaranteed: customer.subscription.created often arrives
+            // before the checkout links its customer and cannot be applied then. Read the
+            // subscription from Stripe now, so the plan is right as soon as it is paid.
+            if let Err(e) = reconcile_org_from_subscription_id(state, org_id, subscription_id).await
+            {
+                // An error answer makes Stripe send the event again: the customer has paid,
+                // and swallowing this could leave them on the free tier.
+                warn!(org_id = %org_id, subscription_id = %subscription_id, error = %e,
+                    "Failed to read the subscription of a paid checkout; requesting Stripe retry");
+                return Err(e);
+            }
+            // The other open pages of this organization would sell it a second plan.
+            expire_open_checkouts(state, org_id, Some(session_id)).await?;
+        }
+        CheckoutLink::Outdated => {
+            info!(org_id = %org_id, subscription_id = %subscription_id, event_id = %event.id,
+                "Not linking a checkout: a later one replaced it, or its subscription has ended");
+        }
+        CheckoutLink::NoOrganization => {
+            return stop_checkout_without_organization(
+                state,
+                event,
+                org_id,
+                session_id,
+                subscription_id,
+            )
+            .await;
+        }
+        CheckoutLink::Late { .. } => {
+            return Err(AppError::Conflict(
+                "The organization's billing changed while the checkout was linked; retry shortly"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // Also when nothing was linked, so that a repeated event finishes a cancel
+    // an earlier attempt recorded but could not complete.
+    cancel_superseded_subscriptions(state, org_id).await
+}
+
+struct CheckoutToLink<'a> {
+    org_id: &'a str,
+    customer_id: &'a str,
+    subscription_id: &'a str,
+    event_time: DateTime<Utc>,
+    /// Link although a later event was applied, if the organization is still on
+    /// this subscription (the one the checkout was compared with).
+    allow_late: Option<Option<String>>,
+}
+
+async fn link_checkout(state: &AppState, checkout: CheckoutToLink<'_>) -> AppResult<CheckoutLink> {
+    let subscription_id = checkout.subscription_id;
+    let mut tx = state.db.pool().begin().await?;
+    let org: Option<StoredBilling> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{STORED_BILLING} WHERE id = $1 AND plan_tier <> 'deleted' FOR NO KEY UPDATE"
+    )))
+    .bind(checkout.org_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(org) = org else {
+        return Ok(CheckoutLink::NoOrganization);
+    };
+    let is_current = org.stripe_subscription_id.as_deref() == Some(subscription_id);
+    let was_replaced = org
+        .stripe_superseded_subscription_ids
+        .iter()
+        .any(|id| id == subscription_id);
+    if (was_replaced && !is_current)
+        || subscription_known_to_have_ended(&mut tx, subscription_id).await?
+    {
+        return Ok(CheckoutLink::Outdated);
+    }
+    let current = org.current_subscription().map(str::to_string);
+    let late = org
+        .stripe_last_event_at
+        .is_some_and(|last| last > checkout.event_time);
+    if late && !is_current && checkout.allow_late.as_ref() != Some(&current) {
+        return Ok(CheckoutLink::Late { current });
+    }
+
+    // The subscription this checkout replaces is written down in the statement
+    // that forgets it, and dropped from the list only once Stripe confirms the
+    // cancel: a failed or interrupted cancel is repeated with the event instead
+    // of leaving the customer billed twice.
+    let replaced = current
+        .filter(|id| id != subscription_id && !org.stripe_superseded_subscription_ids.contains(id));
+    sqlx::query(
+        r#"
+        UPDATE organizations
+        SET stripe_customer_id = $2,
+            stripe_subscription_id = $3,
+            -- The status of the subscription before this one says nothing about it.
+            stripe_subscription_status = CASE
+                WHEN stripe_subscription_id = $3 THEN stripe_subscription_status
+            END,
+            stripe_superseded_subscription_ids = CASE
+                WHEN $4::TEXT IS NULL THEN stripe_superseded_subscription_ids
+                ELSE array_append(stripe_superseded_subscription_ids, $4)
+            END,
+            stripe_last_event_at = GREATEST(stripe_last_event_at, $5),
+            updated_at = NOW()
+        WHERE id = $1
+        "#,
+    )
+    .bind(&org.id)
+    .bind(checkout.customer_id)
+    .bind(subscription_id)
+    .bind(replaced)
+    .bind(checkout.event_time)
+    .execute(&mut *tx)
+    .await?;
+    if !is_current {
+        // The organization bought a plan: from here on it has what it pays for.
+        forget_operator_plan(&mut tx, &org.id).await?;
+    }
+    tx.commit().await?;
+    Ok(CheckoutLink::Linked)
+}
+
+/// Put a subscription on the organization's list of subscriptions to cancel.
+async fn supersede_subscription(
+    state: &AppState,
+    org_id: &str,
+    subscription_id: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE organizations \
+         SET stripe_superseded_subscription_ids = \
+                 array_append(stripe_superseded_subscription_ids, $2), \
+             updated_at = NOW() \
+         WHERE id = $1 \
+           AND stripe_subscription_id IS DISTINCT FROM $2 \
+           AND NOT ($2 = ANY(stripe_superseded_subscription_ids))",
+    )
+    .bind(org_id)
+    .bind(subscription_id)
+    .execute(state.db.pool())
+    .await?;
+    Ok(())
+}
+
+/// A checkout was paid for an organization that is deleted: end its subscription,
+/// which would otherwise charge the customer every period for nothing.
+///
+/// Only for a session this server created (see `stripe_checkout_sessions`):
+/// another install on the same Stripe account receives the same events, and its
+/// organizations do not exist here either. The payment already taken is not
+/// refunded here; the error log names what an operator needs for that.
+async fn stop_checkout_without_organization(
+    state: &AppState,
+    event: &StripeEvent,
+    org_id: &str,
+    session_id: &str,
+    subscription_id: &str,
+) -> AppResult<()> {
+    let ours: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM stripe_checkout_sessions \
+         WHERE session_id = $1 AND organization_id = $2)",
+    )
+    .bind(session_id)
+    .bind(org_id)
+    .fetch_one(state.db.pool())
+    .await?;
+    if !ours {
+        error!(org_id = %org_id, session_id = %session_id, subscription_id = %subscription_id,
+            event_id = %event.id,
+            "A checkout was paid for an organization that does not exist here, and this server did \
+             not create the session. Nothing was canceled; check the subscription in Stripe");
+        return Ok(());
+    }
+    cancel_stripe_subscription(state, subscription_id).await?;
+    error!(org_id = %org_id, session_id = %session_id, subscription_id = %subscription_id,
+        event_id = %event.id,
+        "A checkout was paid for a deleted organization. Its subscription was canceled; refund \
+         the payment in Stripe");
+    Ok(())
+}
+
+/// Link a paid checkout of a legacy Payment Link, if the payer gave the
+/// organization's verified billing email.
+///
+/// Stripe does not check that address, and the organization is named by a URL
+/// parameter anyone can edit. So this never replaces anything: not a live or
+/// unpaid subscription, and not a paid plan an operator set.
+async fn link_payment_link_checkout(
+    state: &AppState,
+    event: &StripeEvent,
+    org_id: &str,
+    customer_id: &str,
+    subscription_id: Option<&str>,
+) -> AppResult<()> {
+    let linked = sqlx::query(
+        r#"
+        UPDATE organizations
+        SET stripe_customer_id = $1,
+            stripe_subscription_id = COALESCE($2, stripe_subscription_id),
+            stripe_subscription_status = CASE
+                WHEN stripe_subscription_id = COALESCE($2, stripe_subscription_id)
+                THEN stripe_subscription_status
+            END,
+            stripe_last_event_at = $3,
+            updated_at = NOW()
+        WHERE id = $4
+          AND plan_tier <> 'deleted'
+          AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $3)
+          -- The payer gave the organization's verified billing email ...
+          AND billing_email_verified_at IS NOT NULL
+          AND lower(btrim(billing_email)) = lower(btrim($5))
+          -- ... and the organization pays for nothing and was given nothing (a
+          -- retry of this same checkout is not a takeover).
+          AND (stripe_subscription_id = $2
+               OR ((stripe_subscription_id IS NULL
+                    OR COALESCE(stripe_subscription_status, '')
+                       IN ('canceled', 'cancelled', 'incomplete_expired'))
+                   AND plan_tier = 'free'
+                   AND NOT EXISTS (SELECT 1 FROM operator_plans
+                                   WHERE organization_id = organizations.id)))
+        "#,
+    )
+    .bind(customer_id)
+    .bind(subscription_id)
+    .bind(event_created_at(event))
+    .bind(org_id)
+    .bind(checkout_customer_email(&event.data.object))
+    .execute(state.db.pool())
+    .await?
     .rows_affected()
         > 0;
 
-    if relinked {
-        info!(org_id = %org_id, customer_id = %customer_id, trusted, "Linked Stripe customer to organization");
-
-        // Important: webhook event order is not guaranteed. In practice we often see
-        // customer.subscription.created arrive before checkout.session.completed, which means
-        // subscription updates can't be applied yet (org has no stripe_customer_id at that time).
-        // To ensure the org tier is correct immediately after checkout completes, reconcile from Stripe now.
-        if let Some(subscription_id) = subscription_id {
-            if let Err(e) = reconcile_org_from_subscription_id(state, org_id, subscription_id).await
-            {
-                // Propagate as 5xx so Stripe retries the event: the customer has paid,
-                // and swallowing this error could leave them on the free tier. The event
-                // is only marked processed after success, so the retry is applied
-                // (re-linking is idempotent).
-                warn!(
-                    org_id = %org_id,
-                    subscription_id = %subscription_id,
-                    error = %e,
-                    "Failed to reconcile org plan tier from subscription after checkout; requesting Stripe retry"
-                );
-                return Err(e);
-            }
-        }
-    } else if trusted {
-        warn!(
-            org_id = %org_id,
-            customer_id = %customer_id,
-            event_id = %event.id,
-            "Skipping checkout.session.completed: org missing or a newer billing event was already applied"
-        );
-    } else {
-        warn!(
+    if !linked {
+        // Somebody pays for this and gets nothing: an operator has to look at it.
+        error!(
             org_id = %org_id,
             customer_id = %customer_id,
             subscription_id = ?subscription_id,
             event_id = %event.id,
-            "Not linking a Payment Link checkout: the org has a live subscription, the payer's email \
-             is not its verified billing email, the org is missing, or a newer billing event was applied"
+            "Not linking a Payment Link checkout: the payer's email is not the org's verified \
+             billing email, the org has a subscription or a plan set by an operator, the org is \
+             missing, or a newer billing event was applied. Link it by hand, or cancel and refund it \
+             in Stripe"
         );
+        return Ok(());
     }
 
-    // Only a checkout this server created may retire a subscription. Runs even
-    // when the relink above was skipped, so a retry finishes a cancel that an
-    // earlier attempt recorded but could not complete.
-    if trusted {
-        cancel_superseded_subscriptions(state, org_id).await?;
+    info!(org_id = %org_id, customer_id = %customer_id, "Linked a Payment Link checkout to its organization");
+    match subscription_id {
+        Some(subscription_id) => {
+            reconcile_org_from_subscription_id(state, org_id, subscription_id).await
+        }
+        None => Ok(()),
     }
-
-    Ok(())
 }
 
 /// Cancel the subscriptions that server-created checkouts replaced for this
@@ -1053,152 +1666,125 @@ async fn forget_superseded_subscription(state: &AppState, subscription_id: &str)
 
 /// Handle subscription created/updated events
 async fn handle_subscription_updated(state: &AppState, event: &StripeEvent) -> AppResult<()> {
-    let subscription = &event.data.object;
+    let object = &event.data.object;
+    let Some(customer_id) = object["customer"].as_str() else {
+        return Ok(());
+    };
+    let Some(incoming) = SubscriptionState::from_stripe(object, state) else {
+        return Ok(());
+    };
+    let event_time = event_created_at(event);
 
-    let subscription_id = subscription["id"].as_str();
-    let customer_id = subscription["customer"].as_str();
-    let status = subscription["status"].as_str();
-    let current_period_end = subscription_period_end(subscription);
-    let cancel_at_period_end = subscription["cancel_at_period_end"].as_bool();
-
-    // Tier from status + price. Terminal statuses must force free — otherwise a
-    // `subscription.updated` (status=canceled) that arrives at/after
-    // `subscription.deleted` re-applies the price-mapped paid tier via COALESCE
-    // and restores paid entitlements on a canceled org.
-    let plan_tier = resolve_plan_tier(subscription, state);
-
-    if let (Some(customer_id), Some(status)) = (customer_id, status) {
-        let period_end = current_period_end.and_then(|ts| DateTime::from_timestamp(ts, 0));
-        let event_time = event_created_at(event);
-
-        // Update organization. The stripe_last_event_at guard ignores stale
-        // re-deliveries — Stripe does not guarantee ordering, and an old
-        // subscription.updated replayed after cancellation used to restore paid
-        // state on a canceled org.
-        let result = sqlx::query(
-            r#"
-            UPDATE organizations
-            SET
-                -- A terminal status must not write the id back. subscription.deleted
-                -- nulls it; a same-second subscription.updated (status=canceled)
-                -- used to match the NULL id and restore it, and the site treats
-                -- any id as a live subscription.
-                stripe_subscription_id = CASE
-                    WHEN $2 IN ('canceled', 'cancelled', 'unpaid', 'incomplete_expired') THEN NULL
-                    ELSE $1
-                END,
-                stripe_subscription_status = $2,
-                stripe_current_period_end = $3,
-                stripe_cancel_at_period_end = $4,
-                -- `incomplete` has not been paid. Mapping the price here granted
-                -- the paid tier before checkout succeeded. Keep the current tier
-                -- (a canceled org stays free; past_due grace keeps its tier).
-                plan_tier = CASE
-                    WHEN $2 = 'incomplete' THEN plan_tier
-                    ELSE COALESCE($5, plan_tier)
-                END,
-                stripe_last_event_at = $7,
-                updated_at = NOW()
-            WHERE stripe_customer_id = $6
-              -- Never resurrect a soft-deleted org (plan_tier is its tombstone).
-              AND plan_tier <> 'deleted'
-              AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $7)
-              -- A checkout reuses the org's customer, so one customer can hold
-              -- the live subscription and the one replacing it. An event for
-              -- the other one must not take over the org: before
-              -- checkout.session.completed it would hide the subscription that
-              -- checkout has to cancel, and afterwards an update of the
-              -- canceled one would switch the org back to it.
-              -- A terminal event matches only the subscription the org is on.
-              -- Matching a NULL id let the canceled update above resurrect it.
-              AND (
-                    stripe_subscription_id = $1
-                    OR (
-                        $2 NOT IN ('canceled', 'cancelled', 'unpaid', 'incomplete_expired')
-                        AND (
-                            stripe_subscription_id IS NULL
-                            OR COALESCE(stripe_subscription_status, '')
-                               IN ('canceled', 'cancelled', 'incomplete_expired', 'unpaid')
-                        )
-                    )
-                  )
-            RETURNING id
-            "#,
-        )
-        .bind(subscription_id)
-        .bind(status)
-        .bind(period_end)
-        .bind(cancel_at_period_end)
-        .bind(&plan_tier)
-        .bind(customer_id)
-        .bind(event_time)
-        .fetch_all(state.db.pool())
-        .await?;
-
-        // plan_tier feeds the 60s-cached rate-limit bucket; drop it so a
-        // downgrade takes effect now rather than up to a minute later.
-        for row in &result {
-            use sqlx::Row;
-            let org_id: String = row.get("id");
-            invalidate_org_rate_limits(state.cache.as_ref(), &org_id).await;
-        }
-
-        if result.is_empty() {
-            // No org linked to this customer yet (event arrived before
-            // checkout.session.completed): ask Stripe to retry until the
-            // linkage exists. Without the retry this event is dropped forever and a
-            // paying customer can be stuck on the free tier. Orphaned customers
-            // (superseded > 24h ago) are ACKed to stop pointless retries.
-            if !org_linked_to_customer(state, customer_id).await?
-                && should_request_retry_for_unlinked(event_time)
-            {
-                return Err(retry_until_linked(event, customer_id));
+    let mut applied = Vec::new();
+    let mut read_again = Vec::new();
+    let mut tx = state.db.pool().begin().await?;
+    let orgs: Vec<StoredBilling> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        // Never resurrect a soft-deleted org (plan_tier is its tombstone).
+        "{STORED_BILLING} WHERE stripe_customer_id = $1 AND plan_tier <> 'deleted' \
+         ORDER BY id FOR NO KEY UPDATE"
+    )))
+    .bind(customer_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let ended = if incoming.has_ended() {
+        remember_ended_subscription(&mut tx, &incoming.id).await?;
+        true
+    } else {
+        subscription_known_to_have_ended(&mut tx, &incoming.id).await?
+    };
+    for org in orgs {
+        let paid = operator_paid_plan(&mut tx, &org.id)
+            .await?
+            .unwrap_or_else(|| org.plan_tier.clone());
+        match decide_subscription_event(&org, &paid, &incoming, ended, event_time) {
+            EventDecision::Ignore => {}
+            // Without a key Stripe cannot be asked: the later delivery wins.
+            EventDecision::ReadAgain if state.stripe.secret_key.is_some() => {
+                read_again.push(org.id)
             }
-
-            // Org exists but the ordering guard rejected the event (stale
-            // re-delivery), the event is for a subscription the org is not on,
-            // or the customer is orphaned: ACK.
-            info!(
-                customer_id = %customer_id,
-                subscription_id = ?subscription_id,
-                status = %status,
-                plan_tier = ?plan_tier,
-                event_id = %event.id,
-                "Ignoring stale subscription event or one for a subscription the org is not on"
-            );
-        } else {
-            info!(
-                customer_id = %customer_id,
-                status = %status,
-                plan_tier = ?plan_tier,
-                "Updated subscription status"
-            );
+            EventDecision::Apply | EventDecision::ReadAgain => {
+                write_subscription_state(&mut tx, &org, &incoming, Some(event_time)).await?;
+                applied.push(org.id);
+            }
         }
+    }
+    tx.commit().await?;
+
+    // plan_tier feeds the 60s-cached rate-limit bucket; drop it so a
+    // downgrade takes effect now rather than up to a minute later.
+    for org_id in &applied {
+        invalidate_org_rate_limits(state.cache.as_ref(), org_id).await;
+    }
+    for org_id in &read_again {
+        info!(org_id = %org_id, subscription_id = %incoming.id, event_id = %event.id,
+            "Two different subscription events of the same second; reading the subscription from Stripe");
+        reconcile_org_from_subscription_id(state, org_id, &incoming.id).await?;
+    }
+
+    if applied.is_empty() && read_again.is_empty() {
+        // No org linked to this customer yet (event arrived before
+        // checkout.session.completed): ask Stripe to retry until the
+        // linkage exists. Without the retry this event is dropped forever and a
+        // paying customer can be stuck on the free tier. Orphaned customers
+        // (superseded > 24h ago) are ACKed to stop pointless retries.
+        if !org_linked_to_customer(state, customer_id).await?
+            && should_request_retry_for_unlinked(event_time)
+        {
+            return Err(retry_until_linked(event, customer_id));
+        }
+
+        // Org exists but the event is an old one or for a subscription the org
+        // is not on, or the customer is orphaned: ACK.
+        info!(
+            customer_id = %customer_id,
+            subscription_id = %incoming.id,
+            status = %incoming.status,
+            plan_tier = ?incoming.plan_tier,
+            event_id = %event.id,
+            "Ignoring stale subscription event or one for a subscription the org is not on"
+        );
+    } else {
+        info!(
+            customer_id = %customer_id,
+            status = %incoming.status,
+            plan_tier = ?incoming.plan_tier,
+            "Updated subscription status"
+        );
     }
 
     Ok(())
 }
 
-/// Fetch the Stripe subscription object and use it to update the organization's billing fields.
-///
-/// This is used to repair the common webhook ordering issue where subscription events arrive
-/// before checkout.session.completed links stripe_customer_id to the org.
-pub(crate) async fn reconcile_org_from_subscription_id(
+/// Read one subscription from Stripe that has to exist there.
+async fn require_subscription(
     state: &AppState,
-    org_id: &str,
     subscription_id: &str,
-) -> AppResult<()> {
+) -> AppResult<serde_json::Value> {
+    fetch_subscription(state, subscription_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::Internal(format!(
+                "Stripe does not know subscription {subscription_id}"
+            ))
+        })
+}
+
+/// Read one subscription from Stripe; None when Stripe does not know it.
+async fn fetch_subscription(
+    state: &AppState,
+    subscription_id: &str,
+) -> AppResult<Option<serde_json::Value>> {
     let stripe_secret = state
         .stripe
         .secret_key
         .as_ref()
         .ok_or_else(|| AppError::Internal("Stripe is not configured".to_string()))?;
 
-    let client = stripe_http_client()?;
-    let url = stripe_api_url(&format!("/v1/subscriptions/{}", subscription_id));
-
-    let response = client
-        .get(url)
+    let response = stripe_http_client()?
+        .get(stripe_api_url(&format!(
+            "/v1/subscriptions/{}",
+            subscription_id
+        )))
         .header("Authorization", format!("Bearer {}", stripe_secret))
         .send()
         .await
@@ -1206,6 +1792,9 @@ pub(crate) async fn reconcile_org_from_subscription_id(
             AppError::Internal(format!("Failed to fetch subscription from Stripe: {}", e))
         })?;
 
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !response.status().is_success() {
         let error_text = response.text().await.unwrap_or_default();
         return Err(AppError::Internal(format!(
@@ -1213,59 +1802,100 @@ pub(crate) async fn reconcile_org_from_subscription_id(
             error_text
         )));
     }
+    response
+        .json()
+        .await
+        .map(Some)
+        .map_err(|e| AppError::Internal(format!("Failed to parse Stripe subscription JSON: {}", e)))
+}
 
-    let subscription: serde_json::Value = response.json().await.map_err(|e| {
-        AppError::Internal(format!("Failed to parse Stripe subscription JSON: {}", e))
-    })?;
+/// How often a subscription is read again because the organization's row changed
+/// while Stripe was answering.
+const RECONCILE_ATTEMPTS: usize = 3;
 
-    let customer_id = subscription["customer"].as_str();
-    let status = subscription["status"].as_str();
-    let current_period_end = subscription_period_end(&subscription);
-    let cancel_at_period_end = subscription["cancel_at_period_end"].as_bool();
-    let plan_tier = resolve_plan_tier(&subscription, state);
-    let period_end = current_period_end.and_then(|ts| DateTime::from_timestamp(ts, 0));
+/// Fetch the Stripe subscription object and use it to update the organization's billing fields.
+///
+/// This is used to repair the common webhook ordering issue where subscription events arrive
+/// before checkout.session.completed links stripe_customer_id to the org, and to settle two
+/// events of the same second.
+///
+/// An event can be applied while Stripe answers, and the answer may be older than that event.
+/// So the answer is written only onto the row as it was before the question.
+pub(crate) async fn reconcile_org_from_subscription_id(
+    state: &AppState,
+    org_id: &str,
+    subscription_id: &str,
+) -> AppResult<()> {
+    for _ in 0..RECONCILE_ATTEMPTS {
+        let before: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT updated_at FROM organizations WHERE id = $1 AND plan_tier <> 'deleted'",
+        )
+        .bind(org_id)
+        .fetch_optional(state.db.pool())
+        .await?;
+        let Some(before) = before else {
+            return Ok(());
+        };
+        let subscription = require_subscription(state, subscription_id).await?;
+        let Some(incoming) = SubscriptionState::from_stripe(&subscription, state) else {
+            return Err(AppError::Internal(
+                "Stripe answered a subscription without id or status".to_string(),
+            ));
+        };
 
-    sqlx::query(
-        r#"
-        UPDATE organizations
-        SET
-            stripe_customer_id = COALESCE($1, stripe_customer_id),
-            stripe_subscription_id = $2,
-            stripe_subscription_status = $3,
-            stripe_current_period_end = $4,
-            stripe_cancel_at_period_end = $5,
-            plan_tier = COALESCE($6, plan_tier),
-            updated_at = NOW()
-        WHERE id = $7
-          AND plan_tier <> 'deleted'
-        "#,
-    )
-    .bind(customer_id)
-    .bind(subscription_id)
-    .bind(status)
-    .bind(period_end)
-    .bind(cancel_at_period_end)
-    .bind(&plan_tier)
-    .bind(org_id)
-    .execute(state.db.pool())
-    .await?;
+        let mut tx = state.db.pool().begin().await?;
+        let org: Option<StoredBilling> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{STORED_BILLING} WHERE id = $1 AND plan_tier <> 'deleted' AND updated_at = $2 \
+             FOR NO KEY UPDATE"
+        )))
+        .bind(org_id)
+        .bind(before)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(org) = org else {
+            continue;
+        };
+        if org
+            .current_subscription()
+            .is_some_and(|current| current != subscription_id)
+        {
+            info!(org_id = %org_id, subscription_id = %subscription_id,
+                "The organization is on another subscription now; not applying this one");
+            return Ok(());
+        }
+        if incoming.has_ended() {
+            remember_ended_subscription(&mut tx, subscription_id).await?;
+        } else if subscription_known_to_have_ended(&mut tx, subscription_id).await? {
+            return Ok(());
+        }
+        if let Some(customer_id) = subscription["customer"].as_str() {
+            sqlx::query("UPDATE organizations SET stripe_customer_id = $2 WHERE id = $1")
+                .bind(org_id)
+                .bind(customer_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        write_subscription_state(&mut tx, &org, &incoming, None).await?;
+        tx.commit().await?;
 
-    // plan_tier drives the org's rate-limit bucket, which is cached for 60s.
-    // Without this, a downgrade (or a cancellation) leaves the paid rps/burst in
-    // force for up to a minute — the admin path already invalidates, and the
-    // Stripe path is the one real customers actually take.
-    invalidate_org_rate_limits(state.cache.as_ref(), org_id).await;
+        // plan_tier drives the org's rate-limit bucket, which is cached for 60s.
+        // Without this, a downgrade (or a cancellation) leaves the paid rps/burst in
+        // force for up to a minute.
+        invalidate_org_rate_limits(state.cache.as_ref(), org_id).await;
 
-    info!(
-        org_id = %org_id,
-        subscription_id = %subscription_id,
-        customer_id = ?customer_id,
-        status = ?status,
-        plan_tier = ?plan_tier,
-        "Reconciled org billing from Stripe subscription"
-    );
-
-    Ok(())
+        info!(
+            org_id = %org_id,
+            subscription_id = %subscription_id,
+            status = %incoming.status,
+            plan_tier = ?incoming.plan_tier,
+            "Reconciled org billing from Stripe subscription"
+        );
+        return Ok(());
+    }
+    Err(AppError::Conflict(
+        "The organization's billing keeps changing while it is read from Stripe; retry shortly"
+            .to_string(),
+    ))
 }
 
 /// Cancel a Stripe subscription immediately.
@@ -1357,37 +1987,38 @@ async fn stripe_subscription_has_ended(stripe_secret: &str, subscription_id: &st
 /// Canceling only the current id left that replaced subscription billing, and
 /// the checkout webhook then ACKed because the row was already gone. Callers
 /// must abort the delete when this returns an error.
+///
+/// Returns the subscriptions that were stopped, or None when there is no such
+/// organization. A checkout can link another one while Stripe answers, so the
+/// transaction that deletes compares them with the row under its lock
+/// ([`crate::deletions::still_charged`]).
 pub(crate) async fn cancel_subscription_before_org_delete(
     state: &AppState,
-    org: &crate::models::Organization,
-) -> AppResult<()> {
-    let superseded: Vec<String> = sqlx::query_as(
-        "SELECT stripe_superseded_subscription_ids FROM organizations WHERE id = $1",
-    )
-    .bind(&org.id)
+    org_id: &str,
+) -> AppResult<Option<Vec<String>>> {
+    let org: Option<StoredBilling> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{STORED_BILLING} WHERE id = $1"
+    )))
+    .bind(org_id)
     .fetch_optional(state.db.pool())
-    .await?
-    .map(|(ids,): (Vec<String>,)| ids)
-    .unwrap_or_default();
+    .await?;
+    let Some(org) = org else {
+        return Ok(None);
+    };
 
-    let current = org.stripe_subscription_id.as_deref();
-    let status = org.stripe_subscription_status.as_deref().unwrap_or("");
-    let current_already_ended = matches!(status, "canceled" | "cancelled" | "incomplete_expired");
-
-    let mut to_cancel: Vec<&str> = Vec::new();
-    if let Some(subscription_id) = current {
-        if !current_already_ended {
-            to_cancel.push(subscription_id);
-        }
-    }
-    for id in &superseded {
-        if current != Some(id.as_str()) {
-            to_cancel.push(id.as_str());
+    let current = org.current_subscription();
+    let mut to_cancel: Vec<String> = current.map(str::to_string).into_iter().collect();
+    for id in &org.stripe_superseded_subscription_ids {
+        if org.stripe_subscription_id.as_ref() != Some(id) {
+            to_cancel.push(id.clone());
         }
     }
 
+    if state.stripe.secret_key.is_some() {
+        expire_open_checkouts(state, &org.id, None).await?;
+    }
     if to_cancel.is_empty() {
-        return Ok(());
+        return Ok(Some(to_cancel));
     }
     if state.stripe.secret_key.is_none() {
         warn!(
@@ -1395,7 +2026,7 @@ pub(crate) async fn cancel_subscription_before_org_delete(
             subscriptions = ?to_cancel,
             "Organization has Stripe subscriptions but Stripe is not configured; not canceling them"
         );
-        return Ok(());
+        return Ok(Some(to_cancel));
     }
 
     // Every Stripe cancel first. A failure here leaves the row in place so the
@@ -1418,19 +2049,93 @@ pub(crate) async fn cancel_subscription_before_org_delete(
     // soft-deleted org no longer receives billing webhooks (its tombstone is
     // protected), so without this a later hard delete would try to cancel the
     // same subscription again. Superseded ids are not the current one.
-    if current.is_some() && !current_already_ended {
+    if let Some(current) = current {
         // Drop the id along with the status. Leaving it set made a later
         // plan-only admin update reconcile the canceled subscription and
         // overwrite the tier the operator just chose.
         sqlx::query(
             "UPDATE organizations SET stripe_subscription_id = NULL, \
              stripe_subscription_status = 'canceled', \
-             stripe_cancel_at_period_end = FALSE, updated_at = NOW() WHERE id = $1",
+             stripe_cancel_at_period_end = FALSE, updated_at = NOW() \
+             WHERE id = $1 AND stripe_subscription_id = $2",
         )
         .bind(&org.id)
+        .bind(current)
         .execute(state.db.pool())
         .await?;
     }
+    Ok(Some(to_cancel))
+}
+
+/// How often a delete starts over because a checkout was linked meanwhile.
+pub(crate) const DELETE_ATTEMPTS: usize = 3;
+
+/// Why an organization was not deleted: there is none, or its billing changed
+/// each time.
+pub(crate) async fn not_deleted(state: &AppState, org_id: &str) -> AppResult<AppError> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM organizations WHERE id = $1)")
+            .bind(org_id)
+            .fetch_one(state.db.pool())
+            .await?;
+    Ok(if exists {
+        AppError::Conflict(
+            "The organization's billing changed while it was being deleted, so nothing was \
+             deleted. Please try again."
+                .to_string(),
+        )
+    } else {
+        AppError::NotFound(format!("Organization {org_id} not found"))
+    })
+}
+
+/// Close the organization's checkout pages that can still be paid (Stripe keeps
+/// a session open for up to 24 hours), but for the session `except`.
+///
+/// A page that cannot be closed stops nothing. If it is paid after a delete,
+/// [`stop_checkout_without_organization`] ends that subscription.
+async fn expire_open_checkouts(
+    state: &AppState,
+    org_id: &str,
+    except: Option<&str>,
+) -> AppResult<()> {
+    let Some(stripe_secret) = state.stripe.secret_key.as_deref() else {
+        return Ok(());
+    };
+    let sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT session_id FROM stripe_checkout_sessions \
+         WHERE organization_id = $1 AND created_at > NOW() - INTERVAL '25 hours' \
+           AND session_id IS DISTINCT FROM $2 \
+         ORDER BY created_at DESC LIMIT 20",
+    )
+    .bind(org_id)
+    .bind(except)
+    .fetch_all(state.db.pool())
+    .await?;
+    let client = stripe_http_client()?;
+    let requests = sessions.iter().map(|session_id| {
+        let request = client
+            .post(stripe_api_url(&format!(
+                "/v1/checkout/sessions/{session_id}/expire"
+            )))
+            .header("Authorization", format!("Bearer {stripe_secret}"))
+            .send();
+        async move {
+            match request.await {
+                // 4xx: paid or expired already, there is nothing to close.
+                Ok(response) if !response.status().is_server_error() => {}
+                Ok(response) => {
+                    warn!(org_id = %org_id, session_id = %session_id, status = %response.status(),
+                        "Could not close an open checkout page");
+                }
+                Err(e) => {
+                    warn!(org_id = %org_id, session_id = %session_id, error = %e,
+                        "Could not close an open checkout page");
+                }
+            }
+        }
+    });
+    futures::future::join_all(requests).await;
     Ok(())
 }
 
@@ -1450,27 +2155,31 @@ async fn handle_async_payment_failed(state: &AppState, event: &StripeEvent) -> A
         return Ok(());
     };
 
-    let cleared = sqlx::query(
-        r#"
-        UPDATE organizations
-        SET stripe_subscription_id = NULL,
-            stripe_subscription_status = 'incomplete_expired',
-            plan_tier = 'free',
-            updated_at = NOW()
-        WHERE stripe_subscription_id = $1
-          AND stripe_subscription_status = 'incomplete'
-          AND plan_tier <> 'deleted'
-        RETURNING id
-        "#,
-    )
+    let mut tx = state.db.pool().begin().await?;
+    let cleared: Vec<StoredBilling> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{STORED_BILLING} WHERE stripe_subscription_id = $1 \
+           AND stripe_subscription_status = 'incomplete' AND plan_tier <> 'deleted' \
+         ORDER BY id FOR NO KEY UPDATE"
+    )))
     .bind(subscription_id)
-    .fetch_all(state.db.pool())
+    .fetch_all(&mut *tx)
     .await?;
+    for org in &cleared {
+        // The plan stays: this subscription was never paid and gave none.
+        sqlx::query(
+            "UPDATE organizations \
+             SET stripe_subscription_id = NULL, \
+                 stripe_subscription_status = 'incomplete_expired', updated_at = NOW() \
+             WHERE id = $1",
+        )
+        .bind(&org.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
 
-    for row in &cleared {
-        use sqlx::Row;
-        let org_id: String = row.get("id");
-        invalidate_org_rate_limits(state.cache.as_ref(), &org_id).await;
+    for org in &cleared {
+        invalidate_org_rate_limits(state.cache.as_ref(), &org.id).await;
     }
 
     if cleared.is_empty() {
@@ -1492,57 +2201,75 @@ async fn handle_async_payment_failed(state: &AppState, event: &StripeEvent) -> A
 /// Handle subscription deleted event
 async fn handle_subscription_deleted(state: &AppState, event: &StripeEvent) -> AppResult<()> {
     let subscription = &event.data.object;
+    let Some(customer_id) = subscription["customer"].as_str() else {
+        return Ok(());
+    };
+    let subscription_id = non_empty_str(&subscription["id"]);
+    let event_time = event_created_at(event);
 
-    let customer_id = subscription["customer"].as_str();
-    let subscription_id = subscription["id"].as_str();
-
-    if let Some(customer_id) = customer_id {
-        // Downgrade to free tier. Scoped to the org's *current* subscription id so a
-        // deletion event for a superseded subscription (e.g. one we auto-canceled after a
-        // duplicate checkout) can never downgrade an org that already moved to a newer
-        // subscription. NULL id is matched for legacy rows linked by customer only.
-        // The stripe_last_event_at guard additionally ignores stale re-deliveries.
-        let event_time = event_created_at(event);
-        let downgraded = sqlx::query(
-            r#"
-            UPDATE organizations
-            SET
-                stripe_subscription_id = NULL,
-                stripe_subscription_status = 'canceled',
-                stripe_cancel_at_period_end = FALSE,
-                plan_tier = 'free',
-                stripe_last_event_at = $3,
-                updated_at = NOW()
-            WHERE stripe_customer_id = $1
-              AND plan_tier <> 'deleted'
-              AND (stripe_subscription_id IS NULL OR stripe_subscription_id = $2)
-              AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $3)
-            RETURNING id
-            "#,
+    let mut tx = state.db.pool().begin().await?;
+    // Scoped to the org's *current* subscription id so a deletion event for a superseded
+    // subscription (e.g. one we auto-canceled after a duplicate checkout) can never downgrade
+    // an org that already moved to a newer subscription. A NULL id is matched for legacy rows
+    // linked by customer only, unless the org's last subscription is known to have ended: a
+    // late event of that one must not take away a plan an operator set since. The
+    // stripe_last_event_at guard ignores stale re-deliveries.
+    let orgs: Vec<StoredBilling> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{STORED_BILLING} WHERE stripe_customer_id = $1 AND plan_tier <> 'deleted' \
+           AND (stripe_subscription_id = $2 \
+                OR (stripe_subscription_id IS NULL \
+                    AND COALESCE(stripe_subscription_status, '') \
+                        NOT IN ('canceled', 'cancelled', 'incomplete_expired'))) \
+           AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $3) \
+         ORDER BY id FOR NO KEY UPDATE"
+    )))
+    .bind(customer_id)
+    .bind(subscription_id)
+    .bind(event_time)
+    .fetch_all(&mut *tx)
+    .await?;
+    if let Some(subscription_id) = subscription_id {
+        remember_ended_subscription(&mut tx, subscription_id).await?;
+    }
+    let ended_plan = determine_plan_tier(subscription, state);
+    for org in &orgs {
+        // A row without a subscription id is on this one only if it has the plan
+        // that this one paid for. And an attempt that was never paid gave no plan.
+        let another_plan = org.stripe_subscription_id.is_none()
+            && ended_plan
+                .as_ref()
+                .is_some_and(|plan| *plan != org.plan_tier);
+        let never_paid = org.never_paid(subscription_id.unwrap_or(""), "canceled");
+        let paid = (!another_plan && !never_paid).then_some("free");
+        let plan_tier = plan_after_stripe(&mut tx, org, paid).await?;
+        sqlx::query(
+            "UPDATE organizations \
+             SET stripe_subscription_id = NULL, stripe_subscription_status = 'canceled', \
+                 stripe_cancel_at_period_end = FALSE, plan_tier = $2, \
+                 stripe_last_event_at = $3, updated_at = NOW() \
+             WHERE id = $1",
         )
-        .bind(customer_id)
-        .bind(subscription_id)
+        .bind(&org.id)
+        .bind(&plan_tier)
         .bind(event_time)
-        .fetch_all(state.db.pool())
+        .execute(&mut *tx)
         .await?;
+    }
+    tx.commit().await?;
 
-        // A cancellation is the sharpest case for stale limits: without this the
-        // org keeps its paid rps/burst for up to the 60s cache TTL.
-        for row in &downgraded {
-            use sqlx::Row;
-            let org_id: String = row.get("id");
-            invalidate_org_rate_limits(state.cache.as_ref(), &org_id).await;
-        }
-
-        // Stripe confirms the subscription is gone: if a checkout had replaced
-        // it, there is nothing left to cancel.
-        if let Some(subscription_id) = subscription_id {
-            forget_superseded_subscription(state, subscription_id).await?;
-        }
-
-        info!(customer_id = %customer_id, subscription_id = ?subscription_id, "Subscription canceled, downgraded to free tier");
+    // A cancellation is the sharpest case for stale limits: without this the
+    // org keeps its paid rps/burst for up to the 60s cache TTL.
+    for org in &orgs {
+        invalidate_org_rate_limits(state.cache.as_ref(), &org.id).await;
     }
 
+    // Stripe confirms the subscription is gone: if a checkout had replaced
+    // it, there is nothing left to cancel.
+    if let Some(subscription_id) = subscription_id {
+        forget_superseded_subscription(state, subscription_id).await?;
+    }
+
+    info!(customer_id = %customer_id, subscription_id = ?subscription_id, organizations = orgs.len(), "Subscription ended");
     Ok(())
 }
 
@@ -1591,11 +2318,12 @@ fn retry_until_linked(event: &StripeEvent, customer_id: &str) -> AppError {
 /// Whether an event for a not-yet-linked customer should be answered with a
 /// retry request (see [`retry_until_linked`]). Linkage races
 /// (subscription/invoice events arriving before
-/// checkout.session.completed) resolve within minutes; after 24h the customer is
-/// almost certainly orphaned (e.g. superseded by a newer checkout), and retrying
-/// forever would only pollute webhook health.
+/// checkout.session.completed) resolve within minutes, and a checkout that is
+/// linked later reads its subscription from Stripe. After an hour the customer is
+/// one of another product on the same Stripe account, or orphaned (e.g. superseded
+/// by a newer checkout), and retrying would only pollute webhook health.
 fn should_request_retry_for_unlinked(event_time: DateTime<Utc>) -> bool {
-    Utc::now() - event_time < chrono::Duration::hours(24)
+    Utc::now() - event_time < chrono::Duration::hours(1)
 }
 
 /// Handle invoice.paid event
@@ -1669,6 +2397,30 @@ async fn handle_payment_failed(state: &AppState, event: &StripeEvent) -> AppResu
     };
 
     if let Some(customer_id) = customer_id {
+        // Invoice events do not move the clock. So a failure that arrives after the
+        // customer has paid cannot be told from a new one, and Stripe is asked.
+        if state.stripe.secret_key.is_some() {
+            let orgs: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM organizations \
+                 WHERE stripe_customer_id = $1 AND stripe_subscription_id = $2 \
+                   AND plan_tier <> 'deleted' \
+                   AND COALESCE(stripe_subscription_status, '') = 'active' \
+                   AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $3) \
+                 ORDER BY id",
+            )
+            .bind(customer_id)
+            .bind(subscription_id)
+            .bind(event_created_at(event))
+            .fetch_all(state.db.pool())
+            .await?;
+            for org_id in &orgs {
+                reconcile_org_from_subscription_id(state, org_id, subscription_id).await?;
+            }
+            if !orgs.is_empty() {
+                warn!(customer_id = %customer_id, "Payment failed; read the subscription from Stripe");
+                return Ok(());
+            }
+        }
         // Mark past_due without advancing stripe_last_event_at (see invoice.paid).
         // Only the invoice's own subscription, and only when this invoice is not
         // older than the last subscription event. A customer-wide update used to
@@ -1683,7 +2435,10 @@ async fn handle_payment_failed(state: &AppState, event: &StripeEvent) -> AppResu
             WHERE stripe_customer_id = $1
               AND stripe_subscription_id = $2
               AND plan_tier <> 'deleted'
-              AND COALESCE(stripe_subscription_status, '') NOT IN ('canceled', 'cancelled')
+              -- A failed payment changes nothing about a subscription that was never
+              -- paid (`incomplete`) or that Stripe has given up on (`unpaid`).
+              AND COALESCE(stripe_subscription_status, '')
+                  NOT IN ('canceled', 'cancelled', 'incomplete', 'unpaid')
               AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $3)
             "#,
         )
@@ -1727,13 +2482,19 @@ fn subscription_period_end(subscription: &serde_json::Value) -> Option<i64> {
 /// Stripe emits both `customer.subscription.updated` (status → canceled) and
 /// `customer.subscription.deleted` on cancel. The deleted handler sets
 /// `plan_tier = free`; if an updated(canceled) with the same-or-later
-/// `created` is applied afterward and we only map from price, COALESCE
-/// restores the paid tier. `unpaid` / `incomplete_expired` are terminal the
+/// `created` is applied afterward and we only map from price, that would
+/// restore the paid tier. `unpaid` / `incomplete_expired` give no plan the
 /// same way. `past_due`, `trialing`, and `active` keep the price-mapped tier
 /// (grace and paid). `incomplete` is not terminal, but payment has not been
 /// collected: [`resolve_plan_tier`] leaves the current tier unchanged.
 fn is_terminal_subscription_status(status: &str) -> bool {
-    matches!(status, "canceled" | "unpaid" | "incomplete_expired")
+    subscription_has_ended(status) || status == "unpaid"
+}
+
+/// Statuses Stripe never changes again. `unpaid` is not one of them: the
+/// customer can still pay the open invoice.
+fn subscription_has_ended(status: &str) -> bool {
+    matches!(status, "canceled" | "cancelled" | "incomplete_expired")
 }
 
 /// Resolve plan tier from subscription status + price.
@@ -2143,15 +2904,68 @@ mod tests {
         assert!(verify_stripe_signature(secret, body, &header).is_err());
     }
 
-    #[test]
-    fn test_stripe_event_applies_ordering_guard() {
-        let older = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let newer = DateTime::from_timestamp(1_700_000_100, 0).unwrap();
+    fn stored(subscription: Option<&str>, status: &str, last: Option<i64>) -> StoredBilling {
+        StoredBilling {
+            id: "org".to_string(),
+            plan_tier: "starter".to_string(),
+            stripe_subscription_id: subscription.map(str::to_string),
+            stripe_subscription_status: Some(status.to_string()),
+            stripe_current_period_end: None,
+            stripe_cancel_at_period_end: None,
+            stripe_last_event_at: last.map(at),
+            stripe_superseded_subscription_ids: Vec::new(),
+        }
+    }
 
-        assert!(stripe_event_applies(None, older));
-        assert!(stripe_event_applies(Some(older), newer));
-        assert!(stripe_event_applies(Some(newer), newer)); // equal → apply (SQL `<=`)
-        assert!(!stripe_event_applies(Some(newer), older));
+    fn incoming(id: &str, status: &str, plan: Option<&str>) -> SubscriptionState {
+        SubscriptionState {
+            id: id.to_string(),
+            status: status.to_string(),
+            current_period_end: None,
+            cancel_at_period_end: Some(false),
+            plan_tier: plan.map(str::to_string),
+        }
+    }
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    #[test]
+    fn subscription_events_end_alike_in_any_order() {
+        use EventDecision::{Apply, Ignore, ReadAgain};
+        let active = stored(Some("sub_a"), "active", Some(100));
+        let past_due = incoming("sub_a", "past_due", Some("starter"));
+        let decide = |org: &StoredBilling, event: &SubscriptionState, ended, time| {
+            decide_subscription_event(org, &org.plan_tier, event, ended, at(time))
+        };
+
+        assert_eq!(decide(&active, &past_due, false, 101), Apply);
+        assert_eq!(decide(&active, &past_due, false, 99), Ignore);
+        assert_eq!(decide(&active, &past_due, false, 100), ReadAgain);
+        // The same second, but nothing new in it.
+        let same = incoming("sub_a", "active", Some("starter"));
+        assert_eq!(decide(&active, &same, false, 100), Apply);
+        // An end is final, whatever else happened in that second.
+        let canceled = incoming("sub_a", "canceled", Some("free"));
+        assert_eq!(decide(&active, &canceled, true, 100), Apply);
+        // A paid subscription never becomes `incomplete` again.
+        let incomplete = incoming("sub_a", "incomplete", None);
+        assert_eq!(decide(&active, &incomplete, false, 101), Ignore);
+
+        // No subscription: a new one attaches, an ended or terminal one does not.
+        let none = stored(None, "canceled", Some(100));
+        assert_eq!(decide(&none, &past_due, false, 101), Apply);
+        assert_eq!(decide(&none, &past_due, false, 100), ReadAgain);
+        assert_eq!(decide(&none, &past_due, true, 101), Ignore);
+        assert_eq!(decide(&none, &canceled, true, 101), Ignore);
+
+        // Another subscription of the same customer never takes over, not even
+        // from one that is unpaid.
+        let other = incoming("sub_b", "active", Some("pro"));
+        assert_eq!(decide(&active, &other, false, 101), Ignore);
+        let unpaid = stored(Some("sub_a"), "unpaid", Some(100));
+        assert_eq!(decide(&unpaid, &other, false, 101), Ignore);
     }
 
     #[test]

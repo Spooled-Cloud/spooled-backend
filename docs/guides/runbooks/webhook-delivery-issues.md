@@ -13,19 +13,17 @@
 - Increasing retry attempts for webhook deliveries
 - Customer complaints about missing notifications
 - Logs showing `webhook delivery failed: connection refused/timeout`
-- A webhook that has gone completely silent: 20 consecutive failed deliveries auto-disable
-  it (`enabled = FALSE`, `last_status = 'auto_disabled'`)
+- A webhook that has gone completely silent: at least 20 failed deliveries in a row over at least
+  24 hours disable it (`enabled = FALSE`, `last_status = 'auto_disabled'`, `disabled_reason`)
 - A Slack, Discord or Teams URL answering `400` to every delivery: the webhook's `format` is still
   `json` (the default), and those services reject the raw event envelope. `PUT` it with
   `"format": "slack"`, `"discord"` or `"teams"` (a Teams *Workflows* / Power Automate URL expects an
   Adaptive Card and rejects the `teams` MessageCard too). Check with
   `SELECT id, url, format FROM outgoing_webhooks WHERE id = '<webhook id>';`
-- A `workflow.completed` / `workflow.failed` that never arrived: these are announced at most once by
-  a scheduler pass (see the [webhooks guide](../webhooks.md#workflow-outcomes-are-announced-at-most-once)).
-  A restart at that moment, a full delivery queue (`spooled_outgoing_webhook_deliveries_dropped_total`),
-  a scheduler that was down for over an hour, or a workflow retried within about 10 seconds of
-  failing loses the event, and nothing re-sends it. Read the state with `GET /api/v1/workflows/{id}`
-  instead.
+- A `workflow.completed` / `workflow.failed` that never arrived: a scheduler pass announces them (see the
+  [webhooks guide](../webhooks.md#when-workflow-outcomes-are-announced)). A scheduler that was down for
+  over an hour, or a workflow retried within about 10 seconds of failing, loses the event, and nothing
+  re-sends it. Read the state with `GET /api/v1/workflows/{id}` instead.
 
 ---
 
@@ -37,32 +35,32 @@ List webhook configs and recent health indicators:
 
 ```sql
 SELECT
-  id,
+  w.id,
   organization_id,
   name,
   url,
   enabled,
   failure_count,
+  failing_since,
   last_status,
+  disabled_reason,
   last_triggered_at,
   created_at,
   updated_at
-FROM outgoing_webhooks
+FROM outgoing_webhooks w
+LEFT JOIN outgoing_webhook_health h ON h.webhook_id = w.id
 ORDER BY failure_count DESC, last_triggered_at DESC NULLS LAST
 LIMIT 50;
 ```
 
 How to read those three columns:
 
-- `enabled` — may already be `FALSE` without anyone touching it. The platform disables a
-  webhook automatically after 20 consecutive failed deliveries.
+- `enabled` — may already be `FALSE` without anyone touching it. The platform disables a webhook
+  when at least 20 deliveries in a row have failed over at least 24 hours; `disabled_reason` says why.
 - `last_status` — one of `success`, `failed` or `auto_disabled`. `auto_disabled` means the
   breaker tripped and the webhook is receiving no events at all.
-- `failure_count` — consecutive failed **deliveries**, incremented once per delivery rather
-  than once per retry attempt, and reset to 0 by any successful delivery (including a
-  successful manual retry). The same outage therefore produces a number roughly 5x smaller
-  than it used to: `failure_count = 20` is the auto-disable threshold, not a mild warning,
-  and any older `failure_count > N` alert threshold needs rescaling.
+- `failure_count` — consecutive failed **deliveries**, incremented when a delivery is given up after its
+  last attempt, and reset to 0 by any successful delivery (including a successful manual retry).
 
 ### 2. Check recent delivery failures
 
@@ -78,6 +76,7 @@ SELECT
   d.error,
   left(d.response_body, 200) AS response_start,
   d.attempts,
+  d.next_attempt_at, -- NULL: given up
   d.created_at,
   d.delivered_at
 FROM outgoing_webhook_deliveries d
@@ -100,21 +99,30 @@ organization's "yesterday" is expected, not evidence that nothing was sent.
 
 ### 2b. Check whether events were dropped
 
-Delivery goes through a bounded queue. When it (or one webhook's share of it) is full, new events are
-**dropped, not delivered late**, and no delivery row exists for them. Look at the metrics:
+Events are stored before they are sent. No delivery row exists for an event that could not be stored: too
+many at once, 10,000 deliveries of the webhook waiting already, or a database that did not answer for
+over 20 seconds. Look at the metrics:
 
 ```
 increase(spooled_outgoing_webhook_deliveries_dropped_total[15m])  # org webhooks
 increase(spooled_completion_webhooks_dropped_total[15m])          # per-job completion webhooks
-spooled_outgoing_webhook_queue_depth                              # queued now (capacity 16 x slots)
+spooled_outgoing_webhook_queue_depth                              # events not stored yet (capacity 16 x slots)
 spooled_outgoing_webhook_deliveries_in_flight                     # requests in flight (cap = slots)
 ```
 
-and the warn-level logs `Outgoing webhook delivery dropped` / `completion_webhook dropped` (written for the first drop and every 100th; the reason says whether the whole queue or one webhook's share was full).
-One webhook can use at most a quarter of the slots (16 at the default 64) and of the queue (256), so a
-busy healthy endpoint can drop events while the totals look low: raise
-`OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES`, or reduce that webhook's event subscriptions. A slow or
-black-holing endpoint fills only its own share.
+and the warn-level log `Outgoing webhook event dropped` (written for the first one and every 100th, with the
+reason). What waits to be sent, and for whom:
+
+```sql
+SELECT COALESCE(webhook_id, organization_id) AS webhook_or_org, COUNT(*), MIN(next_attempt_at) AS next
+FROM outgoing_webhook_deliveries
+WHERE next_attempt_at IS NOT NULL
+GROUP BY 1 ORDER BY 2 DESC LIMIT 20;
+```
+
+A `next` that lies minutes in the past means more deliveries than requests. One webhook uses at most a
+quarter of them (16 at the default 64): raise `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES`, or reduce that
+webhook's event subscriptions.
 
 ### 3. Identify failure patterns (status codes + error messages)
 
@@ -194,24 +202,21 @@ docker exec spooled-backend nslookup customer-endpoint.com
 #### Actions:
 
 1. **Adjust the attempt budget**:
-   Deliveries already retry with exponential backoff (immediate, 1s, 2s, 4s, 8s). The
+   Deliveries already retry 10 seconds, 1, 5 and 25 minutes after the attempt before. The
    number of attempts per delivery is the only retry knob:
    ```bash
    # Attempts per delivery before it is given up on (requires restart)
    OUTGOING_WEBHOOK_MAX_ATTEMPTS=5
    ```
-   Lowering it makes Spooled give up on a rate-limiting endpoint sooner. Note that fewer
-   attempts do not mean fewer *deliveries* recorded as failed, so it does not slow down
-   the march toward auto-disable.
+   Lowering it makes Spooled give up on a rate-limiting endpoint sooner.
 
 2. **Reduce pressure on the endpoint**:
    ```bash
    # Hard ceiling on deliveries in flight process-wide (requires restart)
    OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES=64
    ```
-   Lowering this reduces the senders and shrinks the queue (16 deliveries per sender), which
-   spreads the load a rate-limited endpoint sees but also makes the process drop events sooner
-   under a burst. It is a process-wide setting, so it affects every organization on the
+   Lowering this spreads the load a rate-limited endpoint sees; the deliveries wait in the
+   database meanwhile. It is a process-wide setting, so it affects every organization on the
    deployment — do not tune it for one noisy customer. One webhook already gets at most a quarter
    of the senders.
 
@@ -317,14 +322,15 @@ and rows already removed by the plan retention sweep are gone for good.
 
 ### Automatic disable
 
-The platform stops a hopeless webhook on its own: after **20 consecutive failed
-deliveries** it sets `enabled = FALSE` and `last_status = 'auto_disabled'`, and the webhook
-receives no further events. In most incidents you do not need to disable anything by hand
+The platform stops a hopeless webhook on its own: after **at least 20 failed deliveries in a
+row over at least 24 hours** it sets `enabled = FALSE`, `last_status = 'auto_disabled'` and
+`disabled_reason`, and the webhook receives no further events. In most incidents you do not need to disable anything by hand
 — check whether the breaker has already tripped:
 
 ```sql
-SELECT id, name, url, enabled, failure_count, last_status, last_triggered_at
-FROM outgoing_webhooks
+SELECT w.id, name, url, enabled, failure_count, disabled_reason, last_triggered_at
+FROM outgoing_webhooks w
+LEFT JOIN outgoing_webhook_health h ON h.webhook_id = w.id
 WHERE last_status = 'auto_disabled'
 ORDER BY last_triggered_at DESC NULLS LAST
 LIMIT 50;
@@ -353,7 +359,7 @@ curl -X PUT \
 > only runs on the API path. The customer may have created replacement webhooks while this
 > one was disabled, so a direct SQL update silently puts them over their plan limit; the
 > API returns `429 QUOTA_EXCEEDED` instead, which is the answer you want. Fix the endpoint
-> first — re-enabling into a still-broken endpoint just burns another 20 deliveries.
+> first.
 
 ---
 
@@ -367,15 +373,14 @@ curl -X PUT \
 
 2. **Configure the retry policy** — the two knobs that exist:
    ```bash
-   # Attempts per delivery, with exponential backoff between them
+   # Attempts per delivery
    OUTGOING_WEBHOOK_MAX_ATTEMPTS=5
 
-   # Hard ceiling on deliveries in flight process-wide; over this, deliveries queue
+   # Requests in flight per server; the rest waits in the database
    OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES=64
    ```
    Leave the concurrency ceiling alone unless you have the memory and socket headroom for
-   a higher one: every in-flight delivery holds a copy of the payload for up to the request
-   timeout plus backoff.
+   a higher one: every request in flight holds a copy of the payload.
 
 3. **Run production as production**: HTTPS-only webhook targets and the SSRF blocklist are
    enforced when `RUST_ENV=production`. There is no per-webhook override.
@@ -387,8 +392,7 @@ Add to your monitoring checklist:
 - [ ] Alert on specific endpoint consistently failing
 - [ ] Alert on `last_status = 'auto_disabled'` — that webhook is now dark until someone
       re-enables it through the API
-- [ ] Alert on `failure_count` approaching 20 (consecutive failed deliveries), which is
-      the auto-disable threshold
+- [ ] Alert on `failure_count` above 20: the webhook is disabled when that lasts for 24 hours
 - [ ] Dashboard panel for webhook delivery success rate
 - [ ] Track average webhook delivery latency
 

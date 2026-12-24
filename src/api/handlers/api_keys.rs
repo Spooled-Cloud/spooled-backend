@@ -10,12 +10,14 @@ use chrono::Utc;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::middleware::limits::{check_resource_limit_conn, lock_resource};
+use crate::api::middleware::limits::{
+    check_resource_limit, check_resource_limit_conn, lock_resource,
+};
 use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ApiKey, ApiKeyContext, ApiKeySummary, CreateApiKeyRequest, CreateApiKeyResponse,
+    columns, ApiKey, ApiKeyContext, ApiKeySummary, CreateApiKeyRequest, CreateApiKeyResponse,
     UpdateApiKeyRequest,
 };
 
@@ -69,10 +71,12 @@ pub async fn list(
         "Listing API keys for organization"
     );
 
-    let keys = sqlx::query_as::<_, ApiKey>(
-        "SELECT * FROM api_keys WHERE organization_id = $1 \
-         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
-    )
+    let keys = sqlx::query_as::<_, ApiKey>(concat!(
+        "SELECT ",
+        columns!(api_keys),
+        " FROM api_keys WHERE organization_id = $1 \
+         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"
+    ))
     .bind(&ctx.organization_id)
     .bind(limit + 1)
     .bind(offset)
@@ -112,6 +116,12 @@ pub async fn create(
         ));
     }
 
+    // Asked again under the lock below. An organization at its limit must not cost
+    // a hash per request.
+    check_resource_limit(state.db.pool(), &ctx.organization_id, "api_keys", 1)
+        .await
+        .map_err(|response| AppError::LimitExceeded(Box::new(response)))?;
+
     let key_id = Uuid::new_v4().to_string();
     let now = Utc::now();
 
@@ -132,9 +142,7 @@ pub async fn create(
 
     // Hash the key using bcrypt (verification happens in Rust, NOT in database).
     // Done BEFORE the transaction so the advisory lock below is held minimally.
-    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key, bcrypt::DEFAULT_COST)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to hash API key: {}", e)))?;
+    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key).await?;
     // Fast-lookup hash so authentication resolves this key by a unique index instead
     // of bcrypt-scanning every key sharing the `sp_live_`/`sp_test_` prefix.
     let lookup_hash = crate::models::api_key_lookup_hash(&raw_key);
@@ -197,9 +205,11 @@ pub async fn get(
 ) -> AppResult<Json<ApiKeySummary>> {
     require_unrestricted_key(&ctx)?;
 
-    let key = sqlx::query_as::<_, ApiKey>(
-        "SELECT * FROM api_keys WHERE id = $1 AND organization_id = $2",
-    )
+    let key = sqlx::query_as::<_, ApiKey>(concat!(
+        "SELECT ",
+        columns!(api_keys),
+        " FROM api_keys WHERE id = $1 AND organization_id = $2"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -207,6 +217,32 @@ pub async fn get(
     .ok_or_else(|| AppError::NotFound(format!("API key {} not found", id)))?;
 
     Ok(Json(key.into()))
+}
+
+/// The key behind email sign-in can be renamed and switched off. Its scope, limit
+/// and expiry are those of every dashboard session: one narrowed to a queue could
+/// not undo that again, and one switched back on would revive the sessions of a
+/// former login address. A value that is already the stored one is no change.
+fn check_system_key_change(existing: &ApiKey, request: &UpdateApiKeyRequest) -> AppResult<()> {
+    let changes = request
+        .queues
+        .as_ref()
+        .is_some_and(|queues| *queues != existing.queues)
+        || request
+            .rate_limit
+            .is_some_and(|limit| limit != existing.rate_limit)
+        || request
+            .expires_at
+            .is_some_and(|at| at != existing.expires_at)
+        || (request.is_active == Some(true) && !existing.is_active);
+    if changes {
+        return Err(AppError::BadRequest(
+            "This key belongs to email sign-in. Only its name can be changed, and it can be \
+             switched off, which ends the sessions signed in by email"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Update an API key
@@ -218,14 +254,30 @@ pub async fn update(
     ValidatedJson(request): ValidatedJson<UpdateApiKeyRequest>,
 ) -> AppResult<Json<ApiKeySummary>> {
     require_unrestricted_key(&ctx)?;
+    request.check_clearable_fields().map_err(|e| {
+        AppError::Validation(
+            e.message
+                .map(|m| m.into_owned())
+                .unwrap_or_else(|| "Invalid value".to_string()),
+        )
+    })?;
 
-    // Check if key exists (with org check)
-    let existing = sqlx::query_as::<_, ApiKey>(
-        "SELECT * FROM api_keys WHERE id = $1 AND organization_id = $2",
-    )
+    // The row is read under a lock, and only what the request names is written.
+    // A rename used to write back the whole row as it had been read, so a key
+    // that was revoked meanwhile was active again.
+    let mut tx = state.db.pool().begin().await?;
+    let may_take_a_slot = request.is_active == Some(true) || request.expires_at.is_some();
+    if may_take_a_slot {
+        lock_resource(&mut tx, &ctx.organization_id, "api_keys").await?;
+    }
+    let existing = sqlx::query_as::<_, ApiKey>(concat!(
+        "SELECT ",
+        columns!(api_keys),
+        " FROM api_keys WHERE id = $1 AND organization_id = $2 FOR NO KEY UPDATE"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
-    .fetch_optional(state.db.pool())
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound(format!("API key {} not found", id)))?;
 
@@ -239,28 +291,24 @@ pub async fn update(
         ));
     }
 
-    let name = request.name.unwrap_or(existing.name);
-    let queues = request.queues.unwrap_or(existing.queues);
-    let is_active = request.is_active.unwrap_or(existing.is_active);
+    if existing.is_system {
+        check_system_key_change(&existing, &request)?;
+    }
 
-    // The api_keys cap counts ACTIVE customer keys, so re-activating a revoked key
-    // takes a slot just like create does and pays for it here, under the same
-    // advisory lock (revoke A -> create C -> re-activate A used to overshoot).
-    // The active flag is re-read under the lock: two concurrent re-activations of
-    // one key must charge once. System keys do not count, and turning a key OFF
-    // never fails on quota.
-    let mut tx = state.db.pool().begin().await?;
-    if request.is_active == Some(true) && !existing.is_system {
-        lock_resource(&mut tx, &ctx.organization_id, "api_keys").await?;
-        let active_now: bool = sqlx::query_scalar(
-            "SELECT is_active FROM api_keys WHERE id = $1 AND organization_id = $2 FOR UPDATE",
-        )
-        .bind(&id)
-        .bind(&ctx.organization_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("API key {} not found", id)))?;
-        if !active_now {
+    // The api_keys cap counts ACTIVE customer keys that have not expired, so
+    // re-activating a revoked key or extending an expired one takes a slot just
+    // like create does and pays for it here, under the same advisory lock
+    // (revoke A -> create C -> re-activate A used to overshoot).
+    // System keys do not count, and turning a key OFF never fails on quota.
+    if may_take_a_slot && !existing.is_system {
+        let counts = |active: bool, expires_at: Option<chrono::DateTime<Utc>>| {
+            active && expires_at.is_none_or(|at| at > Utc::now())
+        };
+        let counts_then = counts(
+            request.is_active.unwrap_or(existing.is_active),
+            request.expires_at.unwrap_or(existing.expires_at),
+        );
+        if counts_then && !counts(existing.is_active, existing.expires_at) {
             if let Err(response) =
                 check_resource_limit_conn(&mut tx, &ctx.organization_id, "api_keys", 1).await
             {
@@ -269,20 +317,27 @@ pub async fn update(
         }
     }
 
-    let key = sqlx::query_as::<_, ApiKey>(
+    let key = sqlx::query_as::<_, ApiKey>(concat!(
         r#"
         UPDATE api_keys
-        SET name = $1, queues = $2, rate_limit = $3, is_active = $4
+        SET name = COALESCE($1, name),
+            queues = COALESCE($2, queues),
+            is_active = COALESCE($4, is_active),
+            rate_limit = CASE WHEN $7 THEN $3 ELSE rate_limit END,
+            expires_at = CASE WHEN $8 THEN $9 ELSE expires_at END
         WHERE id = $5 AND organization_id = $6
-        RETURNING *
-        "#,
-    )
-    .bind(&name)
-    .bind(&queues)
-    .bind(request.rate_limit.or(existing.rate_limit))
-    .bind(is_active)
+        RETURNING "#,
+        columns!(api_keys)
+    ))
+    .bind(&request.name)
+    .bind(&request.queues)
+    .bind(request.rate_limit.flatten())
+    .bind(request.is_active)
     .bind(&id)
     .bind(&ctx.organization_id)
+    .bind(request.rate_limit.is_some())
+    .bind(request.expires_at.is_some())
+    .bind(request.expires_at.flatten())
     .fetch_one(&mut *tx)
     .await?;
 
@@ -307,9 +362,11 @@ pub async fn revoke(
     require_unrestricted_key(&ctx)?;
 
     // Get the key first to get its hash for cache invalidation (with org check)
-    let existing = sqlx::query_as::<_, ApiKey>(
-        "SELECT * FROM api_keys WHERE id = $1 AND organization_id = $2",
-    )
+    let existing = sqlx::query_as::<_, ApiKey>(concat!(
+        "SELECT ",
+        columns!(api_keys),
+        " FROM api_keys WHERE id = $1 AND organization_id = $2"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())

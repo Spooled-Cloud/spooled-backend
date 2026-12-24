@@ -45,10 +45,39 @@ jobs:
             runner: ubuntu-24.04-arm
             suffix: arm64
     permissions:
+      actions: read
       contents: read
       packages: write
 
     steps:
+      # A tag, a published release or a manual run does not come from CI, so ask
+      # for CI's verdict on exactly this commit. Push the commit to main, wait for
+      # CI, then push the tag (a run that came too early can be run again).
+      - name: Require a passing CI run for this commit
+        if: github.event_name != 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --event push --status success --json databaseId --jq length)
+          if [[ "$passed" == "0" ]]; then
+            echo "::error::CI has not passed on $GITHUB_SHA, nothing is published"
+            exit 1
+          fi
+
+      # Re-running an old CI run must not move `:latest` back to its commit.
+      - name: Refuse a re-run for a commit that main has left
+        if: github.event_name == 'workflow_run' && github.event.workflow_run.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ "$head" != "$TESTED_SHA" ]]; then
+            echo "::error::main is at $head, not $TESTED_SHA: :latest stays as it is"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v7
         with:

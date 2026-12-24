@@ -664,15 +664,15 @@ ws.onopen = () => {
 };
 
 ws.onmessage = (event) => {
-  const data = JSON.parse(event.data);
-  console.log('Event:', data.type, data.payload);
-  // { type: 'job.completed', payload: { id: 'job_...', status: 'completed' } }
+  const { type, data } = JSON.parse(event.data);
+  console.log('Event:', type, data);
+  // { type: 'JobCompleted', data: { job_id: 'job_...', queue_name: 'emails', result: {...}, ... } }
 };
 ```
 
 The server closes the socket with code `1008` when the token expires or the session is logged out
-(log in again, then reconnect), and with `1000` after 1 hour or `1011` when its event channel was
-lost (reconnect). See the [API usage guide](./api-usage.md#real-time-events).
+(log in again, then reconnect), and with `1000` after 1 hour, `1001` when the server restarts or `1011`
+when its event channel was lost (reconnect). See the [API usage guide](./api-usage.md#real-time-events).
 
 ### Server-Sent Events (SSE)
 
@@ -695,12 +695,15 @@ curl -N http://localhost:8080/api/v1/events/queues/emails \
 | Event | Description |
 |-------|-------------|
 | `job.created` | New job enqueued |
-| `job.started` | Job claimed by worker |
-| `job.completed` | Job finished successfully |
-| `job.failed` | Job failed; `data.status` may be `failed` or `deadletter` |
-| `job.cancelled` | Job was cancelled |
-| `queue.paused` | Queue processing paused |
-| `queue.resumed` | Queue processing resumed |
+| `job.status` | A job's status changed: claimed, completed, failed, cancelled, retried |
+| `job.completed` | Job finished successfully, with its result |
+| `job.failed` | An attempt failed; the `job.status` before it says whether it is retried |
+| `worker.registered`, `worker.deregistered` | A worker came or went |
+| `worker.heartbeat` | A worker's status changed, for example to `offline` |
+
+`?events=job.completed,job.failed` keeps only these. On a WebSocket `type` is the name of the variant
+(`JobCompleted`); all events and their fields are in the
+[API usage guide](./api-usage.md#events).
 
 ---
 

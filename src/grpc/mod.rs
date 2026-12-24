@@ -27,6 +27,25 @@ pub mod proto {
 
 // Re-exports
 
+/// RESOURCE_EXHAUSTED for a refusal that passes by itself, with the seconds to
+/// wait in `retry-after`, as in the header of the REST answer. A client that does
+/// not find it there guesses (the Python SDK waits a minute).
+pub(crate) fn refused_for(message: impl Into<String>, retry_after_secs: u64) -> tonic::Status {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert("retry-after", retry_after_secs.into());
+    tonic::Status::with_metadata(tonic::Code::ResourceExhausted, message, metadata)
+}
+
+pub(crate) fn rate_limited(retry_after_ms: u64) -> tonic::Status {
+    refused_for("Rate limit exceeded", retry_after_ms.div_ceil(1000).max(1))
+}
+
+/// [`rate_limited`] for a window that ends at `reset_at`.
+pub(crate) fn rate_limited_until(reset_at: chrono::DateTime<chrono::Utc>) -> tonic::Status {
+    let wait = (reset_at - chrono::Utc::now()).num_milliseconds();
+    rate_limited(u64::try_from(wait).unwrap_or(0))
+}
+
 /// Constants for gRPC validation (re-exported for testing)
 pub mod constants {
     /// Maximum payload size in bytes (1MB)

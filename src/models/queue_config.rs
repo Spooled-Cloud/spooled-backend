@@ -77,12 +77,14 @@ pub struct UpsertQueueConfigRequest {
 
     /// Rate limit (jobs per second). Stored and returned; not enforced yet.
     /// Out-of-range values are a 400 (they used to be clamped silently).
+    /// Omitted keeps the stored value, `null` removes it.
+    #[serde(default, deserialize_with = "crate::models::double_option")]
     #[validate(range(
         min = 1,
         max = 100000,
         message = "Rate limit must be between 1 and 100000"
     ))]
-    pub rate_limit: Option<i32>,
+    pub rate_limit: Option<Option<i32>>,
 
     /// Whether the queue is enabled
     pub enabled: Option<bool>,
@@ -138,6 +140,9 @@ impl From<QueueConfig> for QueueConfigSummary {
 pub struct QueueStats {
     pub queue_name: String,
     pub pending_jobs: i64,
+    /// Delayed jobs and retries that wait out their backoff. They are not in
+    /// `pending_jobs`.
+    pub scheduled_jobs: i64,
     pub processing_jobs: i64,
     pub completed_jobs_24h: i64,
     /// Jobs that failed for good (dead-lettered) in the last 24 hours. It

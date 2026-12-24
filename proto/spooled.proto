@@ -22,6 +22,9 @@ service QueueService {
     
     // Renew job lease
     rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+
+    // Give a claimed job back, for a worker that stops. No retry is counted.
+    rpc Release(ReleaseRequest) returns (ReleaseResponse);
     
     // Get job status
     rpc GetJob(GetJobRequest) returns (GetJobResponse);
@@ -175,6 +178,19 @@ message RenewLeaseResponse {
     google.protobuf.Timestamp new_expires_at = 2;
 }
 
+// Release Request
+message ReleaseRequest {
+    string job_id = 1;
+    string worker_id = 2;
+    // Fencing token of the claim (required)
+    string lease_id = 3;
+}
+
+// Release Response
+message ReleaseResponse {
+    bool success = 1;
+}
+
 // Get Job Request
 message GetJobRequest {
     string job_id = 1;
@@ -253,7 +269,7 @@ message RegisterWorkerRequest {
     // server updates that worker instead of adding one, so a restarting worker
     // does not count twice against the plan's worker limit. Omitted or empty:
     // the server assigns a new id. 1-128 characters: letters, digits, `-`,
-    // `_`, `.`. An id another organization already uses returns ALREADY_EXISTS.
+    // `_`, `.`. Unique within your organization.
     optional string worker_id = 7;
 }
 

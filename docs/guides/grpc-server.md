@@ -38,7 +38,6 @@ REDIS_URL="redis://localhost:6379" \
 JWT_SECRET="local-dev-secret" \
 REGISTRATION_MODE="open" \
 RUST_ENV="development" \
-GRPC_PORT=50052 \
 cargo run --bin spooled-backend
 
 # Production (with TLS)
@@ -100,6 +99,7 @@ Job queue operations for enqueueing, processing, and managing jobs.
 | `Complete` | `CompleteRequest` | `CompleteResponse` | Mark a job as completed |
 | `Fail` | `FailRequest` | `FailResponse` | Mark a job as failed (with retry option) |
 | `RenewLease` | `RenewLeaseRequest` | `RenewLeaseResponse` | Extend job lease duration |
+| `Release` | `ReleaseRequest` | `ReleaseResponse` | Give a claimed job back, for a worker that stops: it is `pending` again and no retry is counted |
 | `GetJob` | `GetJobRequest` | `GetJobResponse` | Get job details by ID |
 | `GetQueueStats` | `GetQueueStatsRequest` | `GetQueueStatsResponse` | Get queue statistics |
 | `StreamJobs` | `StreamJobsRequest` | `stream Job` | Server-side streaming of jobs |
@@ -161,7 +161,7 @@ documented here rather than changed (tracked as BEGRPC-05).
 message limit (it always returns at least one job; the rest stay pending). A job too large for
 one message is dead-lettered with the reason `Job too large for a gRPC message`.
 
-**A lost lease** (`Complete`, `Fail`, `RenewLease`) is `FAILED_PRECONDITION` with "Lease expired" or,
+**A lost lease** (`Complete`, `Fail`, `RenewLease`, `Release`) is `FAILED_PRECONDITION` with "Lease expired" or,
 while another claim holds the job, "lease_id does not match the job's current lease; this worker no
 longer holds it" (inside `ProcessJobs`: error code `LEASE_EXPIRED`), like REST's `409 LEASE_EXPIRED`.
 That is the answer whatever became of the job since: requeued, claimed again, finished or
@@ -183,6 +183,9 @@ retry. At most 100 open streams per organization per server (`RESOURCE_EXHAUSTED
 that). The rate limit is charged when the stream opens and per delivered job, not per idle
 poll; a stream over its limit waits instead of ending.
 
+**When the server stops**, `StreamJobs` and `ProcessJobs` end with `UNAVAILABLE` and claim nothing more. Open a
+new stream; a job you hold stays yours until its lease ends, and is completed on any connection.
+
 **Errors from authentication**: `UNAUTHENTICATED` for a bad key, `UNAVAILABLE` (retry) when
 the key could not be checked: the database cannot be reached, or a key created before
 0.1.90 (no `lookup_hash` yet) waited for the bcrypt scan of such keys longer than about one
@@ -203,10 +206,10 @@ Worker lifecycle management for registering and monitoring workers.
 `WORKER_HEARTBEAT_INTERVAL_SECS`.
 Send `worker_id` (1-128 characters: letters, digits, `-`, `_`, `.`) to make registration an upsert:
 a worker that restarts with the same id updates its row and is not counted twice against the
-plan's `max_workers` (an id another organization uses is `ALREADY_EXISTS`, and so is, for a
+plan's `max_workers`. An id belongs to your organization: others may use the same one. For a
 queue-scoped key, the id of a worker of your organization that serves a queue outside the key's
-queues; both carry the same message, "This worker_id cannot be used: register with a different
-worker_id, or omit it to get a generated one"). Registration is
+queues is `ALREADY_EXISTS` ("This worker_id cannot be used: register with a different worker_id, or
+omit it to get a generated one"). Registration is
 checked under the same lock as REST, so concurrent registrations cannot exceed the limit.
 Healthy, degraded and draining workers (draining only while they keep heartbeating, 2 minutes)
 count toward the limit. Limits: metadata 64 KB, `worker_type` and `version` 50 characters,
@@ -248,7 +251,7 @@ Although tools often call metadata entries “headers,” these names are HTTP/2
 grpcurl -plaintext \
   -H "x-api-key: sp_live_abc123..." \
   -d '{"queue_name":"my-queue"}' \
-  localhost:50052 spooled.v1.QueueService/GetQueueStats
+  localhost:50051 spooled.v1.QueueService/GetQueueStats
 ```
 
 ### Spooled Cloud Endpoint
@@ -283,7 +286,7 @@ go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest
 ### List Available Services
 
 ```bash
-grpcurl -plaintext localhost:50052 list
+grpcurl -plaintext localhost:50051 list
 ```
 
 Output:
@@ -297,13 +300,13 @@ spooled.v1.WorkerService
 ### Describe a Service
 
 ```bash
-grpcurl -plaintext localhost:50052 describe spooled.v1.QueueService
+grpcurl -plaintext localhost:50051 describe spooled.v1.QueueService
 ```
 
 ### Health Check
 
 ```bash
-grpcurl -plaintext -d '{}' localhost:50052 grpc.health.v1.Health/Check
+grpcurl -plaintext -d '{}' localhost:50051 grpc.health.v1.Health/Check
 ```
 
 Output:
@@ -323,7 +326,7 @@ backend exits instead of running without gRPC.
 ```bash
 grpcurl -plaintext \
   -d '{"service": "spooled.v1.QueueService"}' \
-  localhost:50052 grpc.health.v1.Health/Check
+  localhost:50051 grpc.health.v1.Health/Check
 ```
 
 ## Proto File Location
@@ -396,7 +399,7 @@ If you see `launchd` using the port, use `GRPC_PORT=50052` instead.
 **Symptom**: Client gets "connection refused" when connecting.
 
 **Checklist**:
-1. Verify the server is running: `lsof -i :50052`
+1. Verify the server is running: `lsof -i :50051`
 2. Check server logs for startup errors
 3. Verify the correct port is being used
 4. Check firewall rules
@@ -489,7 +492,7 @@ const client = new SpooledClient({
   grpc: {
     enabled: true,
     host: 'localhost',
-    port: 50052,
+    port: 50051,
   },
 });
 

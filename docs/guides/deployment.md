@@ -38,7 +38,6 @@ The easiest way to get started is with the managed service at [spooled.cloud](ht
 - ✓ No infrastructure to manage
 - ✓ Automatic scaling and updates
 - ✓ Platform monitoring and alerting run by Spooled (there is no tenant-facing Prometheus endpoint or alert-rule feature; the metrics below are for operators who self-host)
-- ✓ 99.9% SLA (Pro and Enterprise plans)
 - ✓ Security-focused architecture and operational monitoring
 
 **Getting Started:**
@@ -63,7 +62,6 @@ For teams that need self-hosting (air-gapped, data residency, etc.), continue to
 
 - PgBouncer (connection pooling for high load)
 - Prometheus + Grafana (monitoring)
-- OpenTelemetry Collector (tracing)
 
 ---
 
@@ -114,7 +112,7 @@ JWT_SECRET=development-secret-change-in-production
 EMAIL_PROVIDER=console
 ```
 
-If you changed a host port in step 1, change the matching URL. Tracing (`OTEL_EXPORTER_OTLP_ENDPOINT`) is optional and needs a build with `--features otel`.
+If you changed a host port in step 1, change the matching URL.
 
 ### 3. Run Migrations
 
@@ -126,16 +124,25 @@ cargo install sqlx-cli --no-default-features --features postgres
 sqlx migrate run
 ```
 
-The backend also applies pending migrations itself at startup, so `sqlx migrate run` only prepares a database ahead of time. When `DATABASE_DIRECT_URL` is set, the migrations run over that URL (one connection, bypassing PgBouncer, whose transaction mode does not keep the migrator's session-level lock reliable); otherwise over `DATABASE_URL`.
+The backend also applies pending migrations itself at startup, so `sqlx migrate run` only prepares a database ahead of time. When `DATABASE_DIRECT_URL` is set, the migrations run over that URL (recommended behind PgBouncer, whose timeouts an index build can exceed); otherwise over `DATABASE_URL`. Servers that start together take turns: one applies the migrations, the others wait for it, up to 10 minutes.
 
 **Rolling back.** Since 0.1.119 an older image boots against a database that a newer release already migrated: applied migrations it does not know are ignored, while the checksums of the migrations it does know are still checked. Images before 0.1.119 stop with `migration ... previously applied but is missing`. The older code still has to work on the newer schema, so keep schema changes backward compatible for one release.
+
+Before you roll back to 0.1.133 or older, let the deletion of large queues and organizations finish: `SELECT organization_id, queue_name, requested_at FROM pending_deletions;` must return no row. These versions do not know that table. A queue whose deletion is stored there stays paused with part of its jobs, and an organization stays `deleted` and keeps its slug, until a newer server runs again.
+
+**A server of an older version beside the migrations.** Do not start one while a new release starts for the first time. If it happens (a restart, a crash loop, a rollback begun too early), the new server cancels the start of the older one as soon as it holds up an index build: the older one ends with `canceling statement due to user request`, and starts when the migrations are done.
 
 **Writing a migration** (new files in `migrations/`):
 
 1. Never edit a migration that has been applied anywhere: sqlx stores its checksum and the next start fails. Fix forward with a new file.
-2. Start the file with `SET LOCAL lock_timeout = '5s';` so it fails fast instead of queueing every other statement behind a long-running transaction. The migration runs in one transaction, so `LOCAL` applies to all of it.
+2. Start the file with `SET LOCAL lock_timeout = '5s';` so it fails fast instead of queueing every other statement behind a long-running transaction. The migration runs in one transaction, so `LOCAL` applies to all of it. A statement that needs `ACCESS EXCLUSIVE` on a busy table (`ALTER TABLE`) keeps readers waiting for as long as it waits itself: give it 500 ms and repeat it with a pause, as `20261225110300_jobs_dependency_mode_check.sql` does.
 3. Add foreign keys `NOT VALID`, then run `ALTER TABLE ... VALIDATE CONSTRAINT ...` as a separate statement (ideally a later migration): validation then holds only a `SHARE UPDATE EXCLUSIVE` lock instead of blocking reads and writes of the table during the full scan. Same idea for big indexes: avoid holding `ACCESS EXCLUSIVE` while scanning.
 4. `build.rs` tracks the `migrations/` directory, so a new `.sql` file alone triggers a rebuild that embeds it.
+5. A new column needs no special care: servers of the version before keep running beside it, because every statement names its columns (`columns!` in `src/models/table_columns.rs`, checked by `tests/added_column_tests.rs`). Changing the type of a column, or dropping one, still needs two releases.
+
+**Upgrading several servers from 0.1.133 or older.** These versions read `SELECT *`, and Postgres refuses a prepared statement whose result columns have changed. Once a newer release has added a column to a table, every server of such a version that is still running answers claims and lists with a 500 (`cached plan must not change result type`) until it is replaced or its connections are an hour old. Either go through the first release after 0.1.133, or replace all servers at once. That release adds columns only to `outgoing_webhook_deliveries`, of which 0.1.133 reads `*` for one call: a retry of a delivery by hand can answer 500 on an old server. PgBouncer keeps such statements for all its clients, the new servers included: after the migration run `RECONNECT;` on its admin console (`psql -p 6432 pgbouncer`). From the next upgrade on neither is needed.
+
+**Indexes of `jobs` for large queues.** One release builds `idx_jobs_ready`, `idx_jobs_due`, `idx_jobs_active`, `idx_jobs_finished` and `idx_jobs_dead`, each with `CREATE INDEX CONCURRENTLY` (about a second per 500,000 jobs; reads and writes go on), and drops `idx_jobs_deadletter`, `idx_jobs_org_pending` and `idx_jobs_org_scheduled`, which they replace. `idx_jobs_claim` stays for servers of the version before. When all servers are upgraded, `SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname LIKE 'idx_jobs_%' AND NOT i.indisvalid` returns no row, and a claim shows `Index Scan using idx_jobs_ready` in `EXPLAIN`.
 
 #### 0.1.120 checks
 
@@ -193,11 +200,28 @@ Run these after the rollout (all are read-only except the `UPDATE`s in 4 and 5, 
    WHERE enabled AND organization_id IN (SELECT id FROM organizations WHERE plan_tier = 'deleted');
    ```
 
-6. **Client IPs.** Production logs one `TRUSTED_CLIENT_IP_HEADER is not set` warning at boot; that is
-   expected behind the bundled cloudflared. Set `TRUSTED_CLIENT_IP_HEADER` (to silence it, or because
-   your proxy reaches the backend from a public address) as described in the operations guide.
+6. **Client IPs: set `TRUSTED_CLIENT_IP_HEADER` before you upgrade from 0.1.133 or older** if the
+   backend is behind a proxy. `CF-Connecting-IP` behind Cloudflare (also the bundled `cloudflared`),
+   `X-Real-IP` behind nginx, Traefik or ingress-nginx. Older versions read both by default from a
+   private network; now nothing is read unless it is named, and all clients of the proxy would share
+   one rate limit and one limit on sign-in codes. Setting it is safe with the old version too. See
+   [Client IP Resolution](operations.md#client-ip-resolution).
 
-7. **Turnstile.** Leave `TURNSTILE_SECRET_KEY` unset until the website and the dashboard both send
+7. **Going back to 0.1.133** needs no change of the structure: the old version starts on it. Forget
+   the workers it cannot see, those whose id another organization uses too, or their organizations
+   cannot register the id again later:
+   ```sql
+   DELETE FROM workers WHERE starts_with(id, organization_id || '/');
+   ```
+   0.1.133 does not send the webhooks that wait in the database. Close them, so that they can be
+   retried by hand and a later upgrade does not send them days late:
+   ```sql
+   DELETE FROM outgoing_webhook_deliveries WHERE webhook_id IS NULL;
+   UPDATE outgoing_webhook_deliveries SET status = 'failed', next_attempt_at = NULL
+   WHERE next_attempt_at IS NOT NULL;
+   ```
+
+8. **Turnstile.** Leave `TURNSTILE_SECRET_KEY` unset until the website and the dashboard both send
    `turnstile_token` to `POST /auth/email/start`.
 
 #### 0.1.121 checks
@@ -345,7 +369,7 @@ step in 2.
    the stored events are a subset of the new CHECK). To use the new events, `PUT` the webhook's
    `events`. Workflow outcome events only cover workflows that end after the upgrade; everything
    that ended earlier, and everything that ended while no scheduler ran for over an hour, is never
-   announced, and the announcement is at most once (see the webhooks guide). Watch
+   announced (see the webhooks guide). Watch
    `increase(spooled_outgoing_webhook_deliveries_dropped_total[15m]) > 0` as for 0.1.121: a
    dead-lettering now queues a second event (`job.deadlettered`) next to `job.failed` for a webhook
    that subscribes to both.
@@ -538,6 +562,8 @@ kubectl create secret generic spooled-secrets \
   --from-literal=redis-url='redis://prod-redis:6379' \
   --from-literal=jwt-secret="$(openssl rand -hex 32)" \
   --from-literal=email-api-key='REPLACE_WITH_EMAIL_PROVIDER_KEY'
+# Optional keys: admin-api-key, metrics-token, turnstile-secret-key,
+# smtp-username, smtp-password and the stripe-* keys.
 
 kubectl create secret generic pgbouncer-secrets \
   --namespace spooled \
@@ -559,6 +585,10 @@ kubectl get deployment prod-spooled-backend \
   --namespace spooled \
   --output jsonpath='{.spec.selector.matchLabels.app\.kubernetes\.io/version}{"\n"}'
 ```
+
+The development overlay is a separate set in the namespace `spooled-dev`: create that namespace and the two secrets there, with the hosts `dev-pgbouncer` and `dev-redis`. It runs with `RUST_ENV=development`, so login codes are printed to the log.
+
+Every entry of the `spooled-config` ConfigMap reaches the server. It trusts the `X-Real-IP` header that the nginx ingress sets (`TRUSTED_CLIENT_IP_HEADER`); change that if something else is in front of the pods.
 
 If this prints `1.0.0`, a normal apply will fail because Kubernetes cannot remove an immutable selector. Record the current rollback manifest/image, schedule the brief backend interruption, then recreate only that Deployment before applying the complete overlay:
 
@@ -764,7 +794,7 @@ spooled_api_request_duration_seconds  # Request latency histogram {method,route}
 spooled_database_connections_active   # Pool connections in use (with ..._max = pool size)
 
 # Outgoing webhooks (sampled on every scrape)
-spooled_outgoing_webhook_deliveries_dropped_total  # Events dropped: delivery queue full (alert on any increase)
+spooled_outgoing_webhook_deliveries_dropped_total  # Events that were not stored (alert on any increase)
 spooled_outgoing_webhook_queue_depth               # Events and deliveries queued
 spooled_outgoing_webhook_deliveries_in_flight      # Requests in flight
 spooled_completion_webhooks_dropped_total          # Per-job completion webhooks dropped
@@ -798,24 +828,6 @@ Alert rules are pre-configured in `docker/prometheus/spooled-rules.yml`:
 | `JobsDeadlettered` | > 5 DLQ jobs in 15 min | Warning |
 
 To enable alerting, configure Alertmanager in `docker/prometheus/prometheus.yml`.
-
-### Distributed Tracing (Jaeger)
-
-Jaeger provides distributed tracing for request flow analysis.
-
-**Enable tracing:**
-
-```bash
-# Build with OpenTelemetry support
-cargo build --features otel
-
-# Run with tracing
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 \
-OTEL_SERVICE_NAME=spooled-backend \
-cargo run --features otel
-```
-
-Access Jaeger UI at http://localhost:16686
 
 ---
 

@@ -245,8 +245,9 @@ pub struct RateLimitSettings {
     pub requests_per_second: u32,
     /// Burst size for rate limiting
     pub burst_size: u32,
-    /// When true, Redis missing/errors deny with 429 (hosted SaaS).
-    /// When false (default), fail-open so self-host without Redis keeps working.
+    /// When true, Redis missing/errors deny with 429.
+    /// When false, requests pass unlimited meanwhile, so an install without
+    /// Redis works. Default: see [`rate_limit_fail_closed_from`].
     pub fail_closed_on_redis_error: bool,
 }
 
@@ -329,19 +330,14 @@ impl Default for OutgoingWebhookSettings {
 pub struct TrustedProxySettings {
     /// Header set by the edge proxy that carries the real client IP, e.g.
     /// `CF-Connecting-IP` (Cloudflare) or `X-Real-IP` (nginx).
-    /// Set via `TRUSTED_CLIENT_IP_HEADER`. Checked first when present, and
-    /// believed from any TCP peer.
-    ///
-    /// Unset, `CF-Connecting-IP` then `X-Real-IP` are believed only when the
-    /// TCP peer is a loopback/private/link-local/unique-local address (a proxy
-    /// on the same host or network); any other peer is keyed on its own
-    /// address.
+    /// Set via `TRUSTED_CLIENT_IP_HEADER`, and believed from any TCP peer.
+    /// Unset, no such header is read and the TCP peer is the client.
     pub client_ip_header: Option<String>,
     /// Number of trusted proxy hops appended to `X-Forwarded-For`.
     ///
     /// `0` (default) means **do not trust `X-Forwarded-For` at all** — correct
-    /// for self-hosting with no proxy. `1` means the last entry was added by our
-    /// own edge, so the client address is the second-from-last, and so on.
+    /// for self-hosting with no proxy. `1` means our one proxy wrote the last
+    /// entry, which is the client; `2` that the client is the second from last.
     /// Set via `TRUSTED_PROXY_HOPS`.
     pub forwarded_hops: usize,
 }
@@ -470,17 +466,55 @@ where
         .with_context(|| format!("Invalid {name}"))
 }
 
-/// Read a boolean flag (`1`/`true`/`yes`, case-insensitive). Unset or blank
-/// keeps `default`; any other non-blank value is `false`.
-fn env_flag(name: &str, default: bool) -> bool {
-    flag_from(non_empty_env(name).as_deref(), default)
+/// Read a boolean flag, in any case. Unset or blank keeps `default`; a value that
+/// is neither yes nor no is refused, so that nobody runs without the TLS or the
+/// HSTS header they asked for.
+pub(crate) fn env_flag(name: &str, default: bool) -> Result<bool> {
+    flag_from(name, non_empty_env(name).as_deref(), default)
 }
 
-fn flag_from(raw: Option<&str>, default: bool) -> bool {
-    match raw {
-        None => default,
-        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+fn flag_from(name: &str, raw: Option<&str>, default: bool) -> Result<bool> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => anyhow::bail!("{name} must be true or false (got '{raw}')"),
     }
+}
+
+/// `EMAIL_PROVIDER`: unset or blank writes the mails to the log. A misspelled
+/// name did the same, and nobody got a login code.
+fn email_provider_from(raw: Option<&str>) -> Result<EmailProvider> {
+    match raw.unwrap_or("console").to_ascii_lowercase().as_str() {
+        "console" => Ok(EmailProvider::Console),
+        "resend" => Ok(EmailProvider::Resend),
+        "sendgrid" => Ok(EmailProvider::Sendgrid),
+        "postmark" => Ok(EmailProvider::Postmark),
+        "smtp" => Ok(EmailProvider::Smtp),
+        other => anyhow::bail!(
+            "EMAIL_PROVIDER must be one of console, resend, sendgrid, postmark, smtp (got '{other}')"
+        ),
+    }
+}
+
+/// `RATE_LIMIT_FAIL_CLOSED`: as set; unset or blank is `true` outside
+/// development when `REDIS_URL` is set. A production install used to drop every
+/// limit without a word while its Redis was down, the ones on login codes and
+/// on guessing the admin key included. Without `REDIS_URL` there is no Redis to
+/// wait for, and denying would refuse every request for good.
+pub fn rate_limit_fail_closed_from(
+    raw: Option<&str>,
+    environment: Environment,
+    redis_configured: bool,
+) -> Result<bool> {
+    let default = redis_configured && environment != Environment::Development;
+    flag_from(
+        "RATE_LIMIT_FAIL_CLOSED",
+        raw.map(str::trim).filter(|value| !value.is_empty()),
+        default,
+    )
 }
 
 /// Default of `GRPC_DEFAULT_LEASE_DURATION_SECS`: the lease gRPC has always
@@ -540,6 +574,10 @@ impl Settings {
     /// Load settings from environment variables
     pub fn load() -> Result<Self> {
         let db_max_connections: u32 = env_parse("DATABASE_MAX_CONNECTIONS", "25")?;
+        // Read where they are used; a value that means nothing stops the start here.
+        for flag in ["ENABLE_HSTS", "GRPC_TLS_ENABLED"] {
+            env_flag(flag, false)?;
+        }
         let settings = Settings {
             server: ServerSettings {
                 host: server_host_from(non_empty_env("HOST").as_deref())?,
@@ -599,7 +637,11 @@ impl Settings {
             rate_limit: RateLimitSettings {
                 requests_per_second: env_parse("RATE_LIMIT_REQUESTS_PER_SECOND", "100")?,
                 burst_size: env_parse("RATE_LIMIT_BURST_SIZE", "200")?,
-                fail_closed_on_redis_error: env_flag("RATE_LIMIT_FAIL_CLOSED", false),
+                fail_closed_on_redis_error: rate_limit_fail_closed_from(
+                    non_empty_env("RATE_LIMIT_FAIL_CLOSED").as_deref(),
+                    Environment::from_rust_env(env::var("RUST_ENV").ok().as_deref()),
+                    non_empty_env("REDIS_URL").is_some(),
+                )?,
             },
             worker: WorkerSettings {
                 heartbeat_interval_secs: env_parse("WORKER_HEARTBEAT_INTERVAL_SECS", "10")?,
@@ -631,15 +673,11 @@ impl Settings {
                 otlp_endpoint: non_empty_env("OTEL_EXPORTER_OTLP_ENDPOINT"),
                 service_name: env::var("OTEL_SERVICE_NAME")
                     .unwrap_or_else(|_| "spooled-backend".to_string()),
-                json_logs: env::var("JSON_LOGS")
-                    .map(|v| v == "true" || v == "1")
-                    .unwrap_or(false),
+                json_logs: env_flag("JSON_LOGS", false)?,
             },
             registration: RegistrationSettings {
                 mode: registration_mode_from(non_empty_env("REGISTRATION_MODE").as_deref())?,
-                email_signup_enabled: env::var("EMAIL_SIGNUP_ENABLED")
-                    .map(|v| v == "true" || v == "1" || v == "yes")
-                    .unwrap_or(true),
+                email_signup_enabled: env_flag("EMAIL_SIGNUP_ENABLED", true)?,
                 admin_api_key: non_empty_env("ADMIN_API_KEY"),
                 default_plan_tier: default_plan_tier_from(
                     non_empty_env("DEFAULT_PLAN_TIER").as_deref(),
@@ -658,24 +696,16 @@ impl Settings {
                     }),
             },
             email: EmailSettings {
-                provider: match env::var("EMAIL_PROVIDER")
-                    .unwrap_or_else(|_| "console".to_string())
-                    .to_lowercase()
-                    .as_str()
-                {
-                    "resend" => EmailProvider::Resend,
-                    "sendgrid" => EmailProvider::Sendgrid,
-                    "postmark" => EmailProvider::Postmark,
-                    "smtp" => EmailProvider::Smtp,
-                    _ => EmailProvider::Console,
-                },
+                provider: email_provider_from(non_empty_env("EMAIL_PROVIDER").as_deref())?,
                 api_key: non_empty_env("EMAIL_API_KEY"),
                 from_address: env::var("EMAIL_FROM_ADDRESS")
                     .unwrap_or_else(|_| "noreply@spooled.cloud".to_string()),
                 from_name: env::var("EMAIL_FROM_NAME")
                     .unwrap_or_else(|_| "Spooled Cloud".to_string()),
                 smtp_host: non_empty_env("SMTP_HOST"),
-                smtp_port: env::var("SMTP_PORT").ok().and_then(|s| s.parse().ok()),
+                smtp_port: non_empty_env("SMTP_PORT")
+                    .map(|raw| parse_setting("SMTP_PORT", Some(&raw), ""))
+                    .transpose()?,
                 smtp_username: non_empty_env("SMTP_USERNAME"),
                 smtp_password: non_empty_env("SMTP_PASSWORD"),
             },
@@ -697,20 +727,19 @@ impl Settings {
 
     /// Boot-time warning for production without `TRUSTED_CLIENT_IP_HEADER`.
     ///
-    /// Not an error: behind a proxy on the same network (production's
-    /// cloudflared) the default edge headers are still believed, and a direct
-    /// client is keyed on its own address. But which header carries the client
-    /// address is deployment knowledge, and a proxy that reaches the backend
-    /// from a public address leaves every caller in that proxy's one bucket.
+    /// Not an error: a server that clients reach directly needs none. Behind a
+    /// proxy every caller is in that proxy's one bucket without it, and which
+    /// header carries the client address is deployment knowledge.
     fn client_ip_warning(&self) -> Option<&'static str> {
         (self.server.environment == Environment::Production
-            && self.trusted_proxy.client_ip_header.is_none())
-        .then_some(
-            "TRUSTED_CLIENT_IP_HEADER is not set: CF-Connecting-IP / X-Real-IP are believed \
-             only from loopback or private-network peers, every other caller is rate-limited \
-             by its TCP address. Set TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP behind \
-             Cloudflare or X-Real-IP behind nginx.",
-        )
+            && self.trusted_proxy.client_ip_header.is_none()
+            && self.trusted_proxy.forwarded_hops == 0)
+            .then_some(
+                "TRUSTED_CLIENT_IP_HEADER is not set: every caller is rate-limited by the address \
+             of its connection, so all clients of a proxy share one limit. Behind a proxy set \
+             TRUSTED_CLIENT_IP_HEADER to the header it writes: CF-Connecting-IP behind \
+             Cloudflare, X-Real-IP behind nginx, Traefik or ingress-nginx.",
+            )
     }
 
     /// Validate settings
@@ -729,6 +758,7 @@ impl Settings {
                 "secret",
                 "password",
                 "change-me",
+                "change_me",
                 "your-secret",
                 "jwt-secret",
                 "test",
@@ -1062,6 +1092,28 @@ mod tests {
         assert!(settings.queue.max_payload_size_bytes >= 1024);
     }
 
+    #[test]
+    fn limits_hold_without_redis_unless_the_install_has_none() {
+        use Environment::{Development, Production, Staging};
+        for (raw, environment, redis, closed) in [
+            (None, Production, true, true),
+            (Some(" "), Staging, true, true),
+            // No Redis at all, or a laptop: requests pass.
+            (None, Production, false, false),
+            (None, Development, true, false),
+            // What the operator says wins.
+            (Some("false"), Production, true, false),
+            (Some("true"), Production, false, true),
+            (Some("TRUE"), Development, false, true),
+        ] {
+            assert_eq!(
+                rate_limit_fail_closed_from(raw, environment.clone(), redis).unwrap(),
+                closed,
+                "{raw:?} {environment} redis={redis}"
+            );
+        }
+    }
+
     // ---- wave 3 / opscfg ----
 
     /// Names forwarded by docker-compose.prod.yml as `${NAME:-...}`.
@@ -1132,6 +1184,20 @@ mod tests {
         settings.jwt.secret = ('a'..='p').collect::<String>().repeat(2);
         settings.email.provider = provider;
         settings
+    }
+
+    /// The value the Kubernetes secret template used to carry is long and varied
+    /// enough for the other checks, and everybody can read it.
+    #[test]
+    fn a_placeholder_jwt_secret_is_refused_in_production_and_staging() {
+        for environment in [Environment::Production, Environment::Staging] {
+            let mut settings = production_settings(EmailProvider::Smtp);
+            settings.server.environment = environment;
+            settings.validate().unwrap();
+            settings.jwt.secret = "CHANGE_ME_GENERATE_WITH_openssl_rand_base64_32".to_string();
+            let error = settings.validate().unwrap_err().to_string();
+            assert!(error.contains("change_me"), "{error}");
+        }
     }
 
     #[test]
@@ -1212,12 +1278,24 @@ mod tests {
 
     #[test]
     fn flags_and_numbers_blank_or_unset_keep_their_defaults() {
-        assert!(!flag_from(None, false));
-        assert!(flag_from(None, true));
-        assert!(flag_from(Some("TRUE"), false));
-        assert!(flag_from(Some("1"), false));
-        assert!(flag_from(Some("yes"), false));
-        assert!(!flag_from(Some("no"), true));
+        for default in [false, true] {
+            assert_eq!(flag_from("X", None, default).unwrap(), default);
+            for yes in ["TRUE", "True", "1", "yes", "on"] {
+                assert!(flag_from("X", Some(yes), default).unwrap(), "{yes}");
+            }
+            for no in ["FALSE", "0", "no", "Off"] {
+                assert!(!flag_from("X", Some(no), default).unwrap(), "{no}");
+            }
+        }
+        let refused = flag_from("GRPC_TLS_ENABLED", Some("ture"), false).unwrap_err();
+        assert!(refused.to_string().contains("GRPC_TLS_ENABLED"));
+
+        assert_eq!(email_provider_from(None).unwrap(), EmailProvider::Console);
+        assert_eq!(
+            email_provider_from(Some("Resend")).unwrap(),
+            EmailProvider::Resend
+        );
+        assert!(email_provider_from(Some("resnd")).is_err());
 
         assert_eq!(parse_setting::<u32>("X", None, "64").unwrap(), 64);
         assert_eq!(parse_setting::<u32>("X", Some("7"), "64").unwrap(), 7);

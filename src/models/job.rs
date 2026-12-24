@@ -520,6 +520,18 @@ pub struct FailJobRequest {
     pub lease_id: String,
 }
 
+/// Request to give a claimed job back
+#[derive(Debug, Deserialize, Validate)]
+pub struct ReleaseJobRequest {
+    /// Worker identifier (must match the worker that leased the job)
+    #[validate(length(min = 1, max = 255, message = "Worker ID must be 1-255 characters"))]
+    pub worker_id: String,
+
+    /// Lease fencing token from the claim response.
+    #[validate(length(min = 1, max = 255, message = "Lease ID must be 1-255 characters"))]
+    pub lease_id: String,
+}
+
 /// Request to extend a job lease (heartbeat)
 #[derive(Debug, Deserialize, Validate)]
 pub struct HeartbeatJobRequest {

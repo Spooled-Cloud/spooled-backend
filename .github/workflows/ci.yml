@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -16,8 +19,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  compose:
-    name: Production Compose
+  # Everything that needs no compile, in one job.
+  checks:
+    name: Checks
     runs-on: ubuntu-latest
     env:
       POSTGRES_PASSWORD: test-password
@@ -25,8 +29,36 @@ jobs:
       CLOUDFLARE_TUNNEL_TOKEN: test-token
     steps:
       - uses: actions/checkout@v7
-      - name: Validate Compose configuration
-        run: docker compose -f docker-compose.prod.yml config --quiet
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      # Router vs docs/openapi.yaml: every served endpoint is documented and every
+      # documented endpoint is served (exceptions in scripts/openapi-drift-allowlist.json).
+      - name: OpenAPI drift checker self-test
+        run: python3 scripts/check_openapi_drift.py --self-test
+      - name: Router vs docs/openapi.yaml
+        run: python3 scripts/check_openapi_drift.py
+
+      - name: Shell scripts
+        run: shellcheck --severity=warning scripts/*.sh loadtest/*.sh
+
+      - name: Compose files
+        run: |
+          for file in docker-compose*.yml; do
+            docker compose -f "$file" --profile admin config --quiet
+          done
+
+      - name: Kubernetes manifests
+        run: |
+          for dir in k8s/base k8s/overlays/*; do
+            echo "$dir"
+            kubectl kustomize "$dir" > /dev/null
+          done
+
       - name: Verify automatic gRPC TLS provisioning
         run: |
           # ONCE=1 makes the helper exit after writing certs (stack keeps it
@@ -36,18 +68,8 @@ jobs:
             -v spooled-compose-test_grpc_tls:/tls:ro alpine/openssl:3.5.7 \
             -ec 'test -s /tls/grpc-cert.pem && test -r /tls/grpc-key.pem && openssl x509 -checkend 2592000 -noout -in /tls/grpc-cert.pem'
 
-  # Fast formatting check - runs in parallel, fails fast
-  fmt:
-    name: Format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - run: cargo fmt --all -- --check
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
 
   # Main test job with all checks
   test:
@@ -84,38 +106,13 @@ jobs:
         # and clippy on all targets is too noisy/slow for CI.
         run: cargo clippy --lib --bins -- -D warnings -A dead_code -A unused_imports
 
-  # Router vs docs/openapi.yaml: every served endpoint is documented and every
-  # documented endpoint is served (exceptions in scripts/openapi-drift-allowlist.json).
-  openapi-drift:
-    name: OpenAPI drift
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Drift checker self-test
-        run: python3 scripts/check_openapi_drift.py --self-test
-      - name: Router vs docs/openapi.yaml
-        run: python3 scripts/check_openapi_drift.py
-
-  # Security audit in parallel
-  security:
-    name: Security Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@cargo-audit
-      # jsonwebtoken's RustCrypto backend includes RSA and ECDSA (p256 ->
-      # crypto-bigint 0.5), but this service only signs and verifies HMAC JWTs
-      # (HS256), so RUSTSEC-2023-0071 and RUSTSEC-2026-0387 are unreachable.
-      # RUSTSEC-2026-0459 (libsqlite3-sys) is a lockfile-only entry: sqlx's
-      # sqlite driver is not enabled, so `cargo tree -i libsqlite3-sys` is empty.
-      - run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0459
-
-  # Docker build after tests pass
+  # A pull request that breaks the image must not be green. On main the publish
+  # workflow builds the image, so it is not built a second time here.
   docker:
     name: Docker Build
     runs-on: ubuntu-latest
-    needs: [test, fmt, openapi-drift]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, checks]
+    if: github.event_name == 'pull_request'
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -125,4 +122,3 @@ jobs:
           push: false
           tags: spooled-backend:${{ github.sha }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max

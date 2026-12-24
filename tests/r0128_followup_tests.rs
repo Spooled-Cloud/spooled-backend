@@ -189,11 +189,11 @@ async fn insert_workflow(pool: &sqlx::PgPool, org_id: &str, status: &str, total:
     id
 }
 
-/// A failed claimed delivery write used to leave retry_claimed_at set and
-/// return success, so the scheduled continuation could not claim the row and
-/// the rest of the attempt budget never ran.
+/// A failed write of an attempt's outcome left the delivery taken, and the rest of
+/// its attempts never ran. The outcome is written again now, and the receiver is
+/// not asked twice.
 #[tokio::test]
-async fn failed_delivery_write_releases_the_claim_and_retries() {
+async fn an_outcome_that_could_not_be_written_is_written_again() {
     // The mock endpoint is loopback http://, allowed only under the
     // development URL policy; no AppState applies it here (API-4).
     spooled_backend::security::set_url_policy_environment(
@@ -215,7 +215,6 @@ async fn failed_delivery_write_releases_the_claim_and_retries() {
          BEGIN \
            IF NEW.retry_claimed_at IS NULL \
               AND OLD.retry_claimed_at IS NOT NULL \
-              AND NEW.delivered_at IS DISTINCT FROM OLD.delivered_at \
               AND nextval('r0128_fail_delivery_seq') = 1 \
            THEN \
              RAISE EXCEPTION 'delivery write failed'; \
@@ -255,36 +254,29 @@ async fn failed_delivery_write_releases_the_claim_and_retries() {
         json!({"job_id": "job-1", "queue_name": "default"}),
     );
 
-    let mut saw_retry = false;
-    for _ in 0..80 {
-        let row: Option<(i32, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
-            "SELECT attempts, retry_claimed_at FROM outgoing_webhook_deliveries WHERE webhook_id = $1",
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let row: Option<(i32, String, bool, Option<bool>)> = sqlx::query_as(
+            "SELECT attempts, status, retry_claimed_at IS NULL, next_attempt_at > NOW() \
+             FROM outgoing_webhook_deliveries WHERE webhook_id = $1",
         )
         .bind(&webhook_id)
         .fetch_optional(db.pool())
         .await
         .unwrap();
-        let requests = server.received_requests().await.unwrap().len();
-        if let Some((attempts, claimed)) = row {
-            if attempts >= 3 && claimed.is_none() && requests >= 3 {
-                saw_retry = true;
-                break;
-            }
+        if row == Some((1, "failed".to_string(), true, Some(true))) {
+            break;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(std::time::Instant::now() < deadline, "{row:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let writes: i64 = sqlx::query_scalar("SELECT last_value FROM r0128_fail_delivery_seq")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(writes >= 2, "the first write was refused");
     let requests = server.received_requests().await.unwrap().len();
-    let row: Option<(i32, Option<chrono::DateTime<chrono::Utc>>, String)> = sqlx::query_as(
-        "SELECT attempts, retry_claimed_at, status FROM outgoing_webhook_deliveries WHERE webhook_id = $1",
-    )
-    .bind(&webhook_id)
-    .fetch_optional(db.pool())
-    .await
-    .unwrap();
-    assert!(
-        saw_retry,
-        "the attempt after the failed write must run; requests={requests} row={row:?}"
-    );
+    assert_eq!(requests, 1, "one attempt, one request");
 }
 
 /// Expiry of the last open job finishes the workflow from the jobs that remain.

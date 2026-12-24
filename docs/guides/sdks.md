@@ -11,7 +11,6 @@ Official SDKs for integrating with Spooled Cloud.
 5. [PHP SDK](#php-sdk)
 6. [REST API](#rest-api)
 7. [gRPC API](#grpc-api)
-8. [Community SDKs](#community-sdks)
 
 ---
 
@@ -68,73 +67,86 @@ console.log(`Queued job: ${job.id}`);
 
 ```typescript
 // Jobs
-const job = await client.jobs.create({ queueName, payload });
-const job = await client.jobs.get(jobId);
-const jobs = await client.jobs.list({ queueName, status, limit });
-await client.jobs.cancel(jobId);
-await client.jobs.retry(jobId);
+const { id } = await client.jobs.create({ queueName: 'emails', payload: { to: 'user@example.com' } });
+const job = await client.jobs.get(id);
+const page = await client.jobs.list({ queueName: 'emails', status: 'pending', limit: 50 });
+await client.jobs.cancel(id);
+// await client.jobs.retry(failedId); // only for a failed or dead-lettered job
 
 // Bulk operations
-const result = await client.jobs.bulkEnqueue([
-  { queueName: 'emails', payload: { id: 1 } },
-  { queueName: 'emails', payload: { id: 2 } }
-]);
+const bulk = await client.jobs.bulkEnqueue({
+  queueName: 'emails',
+  jobs: [{ payload: { id: 1 } }, { payload: { id: 2 } }],
+});
 
 // Queues
 const queues = await client.queues.list();
-const stats = await client.queues.getStats(queueName);
-await client.queues.pause(queueName);
-await client.queues.resume(queueName);
+const stats = await client.queues.getStats('emails');
+await client.queues.pause('emails');
+await client.queues.resume('emails');
 
 // Schedules
 const schedule = await client.schedules.create({
   name: 'Daily Report',
   cronExpression: '0 9 * * *',
   timezone: 'America/New_York',
-  queue: 'reports',
-  payloadTemplate: { type: 'daily' }
+  queueName: 'reports',
+  payloadTemplate: { type: 'daily' },
 });
-await client.schedules.trigger(scheduleId);
+await client.schedules.trigger(schedule.id);
 ```
 
 ### Worker
 
 ```typescript
-const worker = new SpooledWorker({
-  apiKey: process.env.SPOOLED_API_KEY!,
+const worker = new SpooledWorker(client, {
   queueName: 'emails',
-  concurrency: 10
+  concurrency: 10,
 });
 
-worker.on('job', async (job) => {
-  const { to, subject, template } = job.payload;
-  
-  try {
-    await sendEmail({ to, subject, template });
-    await job.complete({ sent: true });
-  } catch (error) {
-    await job.fail({ reason: error.message });
-  }
+// Return to complete the job, throw to fail it (it is retried up to maxRetries).
+worker.process(async (ctx) => {
+  const { to, subject, template } = ctx.payload as { to: string; subject: string; template: string };
+  await sendEmail({ to, subject, template });
+  return { sent: true };
 });
 
-worker.on('error', (error) => {
-  console.error('Worker error:', error);
+worker.on('job:failed', ({ jobId, error, willRetry }) => {
+  console.error(`Job ${jobId} failed: ${error} (will retry: ${willRetry})`);
 });
 
 await worker.start();
 ```
 
-### Worker with gRPC Streaming
+### gRPC Client
+
+The worker above uses REST. For gRPC, use `SpooledGrpcClient` (TLS is used except for `localhost`):
 
 ```typescript
-const worker = new SpooledWorker({
+import { SpooledGrpcClient } from '@spooled/sdk';
+
+const grpc = new SpooledGrpcClient({
+  address: 'grpc.spooled.cloud:443', // self-hosted local dev: 'localhost:50051'
   apiKey: process.env.SPOOLED_API_KEY!,
-  queue: 'emails',
-  transport: 'grpc',  // Use gRPC streaming
-  // Spooled Cloud (TLS)
-  grpcHost: 'grpc.spooled.cloud:443'
-  // For self-hosted local dev (no TLS): grpcHost: 'localhost:50051'
 });
+
+await grpc.queue.enqueue({ queueName: 'emails', payload: { to: 'user@example.com' } });
+
+const { workerId } = await grpc.workers.register({ queueName: 'emails', hostname: 'my-host' });
+const { jobs } = await grpc.queue.dequeue({ queueName: 'emails', workerId, batchSize: 10 });
+
+for (const job of jobs) {
+  // ... do the work, then complete with the lease the job came with
+  await grpc.queue.complete({
+    jobId: job.id,
+    workerId,
+    leaseId: job.leaseId!,
+    result: { success: true },
+  });
+}
+
+await grpc.workers.deregister(workerId);
+grpc.close();
 ```
 
 ---
@@ -180,77 +192,49 @@ print(f"Queued job: {job.id}")
 
 ```python
 # Jobs
-job = client.jobs.create({"queue_name": queue_name, "payload": payload})
-job = client.jobs.get(job_id)
-jobs = client.jobs.list(queue_name=queue_name, status="pending", limit=50)
-client.jobs.cancel(job_id)
-client.jobs.retry(job_id)
+created = client.jobs.create({"queue_name": "emails", "payload": {"to": "user@example.com"}})
+job = client.jobs.get(created.id)
+jobs = client.jobs.list({"queue_name": "emails", "status": "pending", "limit": 50})
+client.jobs.cancel(created.id)
+# client.jobs.retry(failed_id)  # only for a failed or dead-lettered job
 
 # Bulk operations
 result = client.jobs.bulk_enqueue({
-    "jobs": [
-        {"queue_name": "emails", "payload": {"id": 1}},
-        {"queue_name": "emails", "payload": {"id": 2}}
-    ]
+    "queue_name": "emails",
+    "jobs": [{"payload": {"id": 1}}, {"payload": {"id": 2}}],
 })
 
 # Queues
 queues = client.queues.list()
-stats = client.queues.get_stats(queue_name)
-client.queues.pause(queue_name)
-client.queues.resume(queue_name)
+stats = client.queues.get_stats("emails")
+client.queues.pause("emails")
+client.queues.resume("emails")
 
 # Schedules
-schedule = client.schedules.create(
-    name="Daily Report",
-    cron_expression="0 9 * * *",
-    timezone="America/New_York",
-    queue="reports",
-    payload_template={"type": "daily"}
-)
-client.schedules.trigger(schedule_id)
+schedule = client.schedules.create({
+    "name": "Daily Report",
+    "cron_expression": "0 9 * * *",
+    "timezone": "America/New_York",
+    "queue_name": "reports",
+    "payload_template": {"type": "daily"},
+})
+client.schedules.trigger(schedule.id)
 ```
 
 ### Worker
 
 ```python
-worker = SpooledWorker(
-    api_key=os.environ["SPOOLED_API_KEY"],
-    queue="image-processing",
-    concurrency=10
-)
+from spooled.worker import SpooledWorker
 
-@worker.job_handler
-async def process_image(job):
-    image_url = job.payload["image_url"]
-    operations = job.payload["operations"]
-    
-    try:
-        result = await run_image_pipeline(image_url, operations)
-        await job.complete(result={"output_url": result.url})
-    except Exception as e:
-        await job.fail(reason=str(e))
+worker = SpooledWorker(client, "image-processing", concurrency=10)
 
-# Run worker
-worker.run()
-```
+# Return to complete the job, raise to fail it (it is retried up to max_retries).
+@worker.process
+def process_image(ctx):
+    result = run_image_pipeline(ctx.payload["image_url"], ctx.payload["operations"])
+    return {"output_url": result}
 
-### Sync Worker (No Async)
-
-```python
-worker = SpooledWorker(
-    api_key=os.environ["SPOOLED_API_KEY"],
-    queue="reports",
-    async_mode=False
-)
-
-@worker.job_handler
-def generate_report(job):
-    report_type = job.payload["type"]
-    report = create_report(report_type)
-    job.complete(result={"report_id": report.id})
-
-worker.run()
+worker.start()  # blocks until worker.stop() or a signal
 ```
 
 ---
@@ -315,30 +299,38 @@ func intPtr(i int) *int { return &i }
 ctx := context.Background()
 
 // Jobs
-job, err := client.Jobs().Create(ctx, &resources.CreateJobRequest{...})
-job, err := client.Jobs().Get(ctx, jobID)
-jobs, err := client.Jobs().List(ctx, &resources.ListJobsParams{QueueName: "emails", Status: "pending"})
-err := client.Jobs().Cancel(ctx, jobID)
-err := client.Jobs().Retry(ctx, jobID)
+created, err := client.Jobs().Create(ctx, &resources.CreateJobRequest{
+    QueueName: "emails",
+    Payload:   map[string]any{"to": "user@example.com"},
+})
+check(err)
+job, err := client.Jobs().Get(ctx, created.ID)
+queueName, status := "emails", resources.JobStatus("pending")
+jobs, err := client.Jobs().List(ctx, &resources.ListJobsParams{QueueName: &queueName, Status: &status})
+err = client.Jobs().Cancel(ctx, created.ID)
+// _, err = client.Jobs().Retry(ctx, failedID) // only for a failed or dead-lettered job
 
 // Bulk operations
-result, err := client.Jobs().BulkEnqueue(ctx, &resources.BulkEnqueueRequest{...})
+result, err := client.Jobs().BulkEnqueue(ctx, &resources.BulkEnqueueRequest{
+    QueueName: "emails",
+    Jobs:      []resources.BulkJobItem{{Payload: map[string]any{"id": 1}}},
+})
 
 // Queues
-queues, err := client.Queues().List(ctx, nil)
-stats, err := client.Queues().Stats(ctx, queueName)
-err := client.Queues().Pause(ctx, queueName)
-err := client.Queues().Resume(ctx, queueName)
+queues, err := client.Queues().List(ctx)
+stats, err := client.Queues().GetStats(ctx, "emails")
+_, err = client.Queues().Pause(ctx, "emails", nil)
+_, err = client.Queues().Resume(ctx, "emails")
 
 // Schedules
-schedule, err := client.Schedules().Create(ctx, &resources.CreateScheduleRequest{...})
-err := client.Schedules().Trigger(ctx, scheduleID)
-
-// Workflows
-workflow, err := client.Workflows().Create(ctx, &resources.CreateWorkflowRequest{...})
-
-// gRPC client for high-throughput
-grpcClient, err := client.GRPC()
+schedule, err := client.Schedules().Create(ctx, &resources.CreateScheduleRequest{
+    Name:            "Daily Report",
+    CronExpression:  "0 9 * * *",
+    QueueName:       "reports",
+    PayloadTemplate: map[string]any{"type": "daily"},
+})
+check(err)
+_, err = client.Schedules().Trigger(ctx, schedule.ID)
 ```
 
 ### Worker
@@ -355,25 +347,27 @@ import (
 )
 
 func main() {
-    client, _ := spooled.NewClient(spooled.WithAPIKey(os.Getenv("SPOOLED_API_KEY")))
+    client, err := spooled.NewClient(spooled.WithAPIKey(os.Getenv("SPOOLED_API_KEY")))
+    if err != nil {
+        panic(err)
+    }
 
-    w := worker.New(client, worker.Options{
+    w := worker.NewWorker(client.Jobs(), client.Workers(), worker.Options{
         QueueName:   "emails",
         Concurrency: 10,
     })
 
-    w.Process(func(ctx context.Context, job *worker.Job) (map[string]any, error) {
-        email := job.Payload["to"].(string)
-        subject := job.Payload["subject"].(string)
-
-        if err := sendEmail(email, subject); err != nil {
+    w.Process(func(job *worker.JobContext) (map[string]any, error) {
+        to, _ := job.Payload["to"].(string)
+        if err := sendEmail(to); err != nil {
             return nil, err // Will retry
         }
-
         return map[string]any{"sent": true}, nil
     })
 
-    w.Start(context.Background())
+    if err := w.Start(context.Background()); err != nil {
+        panic(err)
+    }
 }
 ```
 
@@ -386,38 +380,51 @@ import (
     "context"
     "os"
 
-    "github.com/spooled-cloud/spooled-sdk-go/spooled"
     spooledgrpc "github.com/spooled-cloud/spooled-sdk-go/spooled/grpc"
 )
 
 func main() {
-    grpcClient, _ := spooledgrpc.NewClient(spooledgrpc.Options{
-        Address: "grpc.spooled.cloud:443",  // or localhost:50051 for self-hosted
+    ctx := context.Background()
+    grpcClient, err := spooledgrpc.NewClient(spooledgrpc.ClientOptions{
+        Address: "grpc.spooled.cloud:443", // or localhost:50051 for self-hosted
         APIKey:  os.Getenv("SPOOLED_API_KEY"),
-        UseTLS:  true,
     })
+    if err != nil {
+        panic(err)
+    }
     defer grpcClient.Close()
 
     // Register worker
-    resp, _ := grpcClient.RegisterWorker(context.Background(), &spooledgrpc.RegisterWorkerRequest{
+    resp, err := grpcClient.RegisterWorker(ctx, &spooledgrpc.RegisterWorkerRequest{
         QueueName:      "emails",
+        Hostname:       "my-host",
         MaxConcurrency: 10,
     })
+    if err != nil {
+        panic(err)
+    }
 
     // Dequeue and process jobs
-    jobs, _ := grpcClient.Dequeue(context.Background(), &spooledgrpc.DequeueRequest{
+    jobs, err := grpcClient.Dequeue(ctx, &spooledgrpc.DequeueRequest{
         QueueName: "emails",
         WorkerID:  resp.WorkerID,
         BatchSize: 10,
     })
+    if err != nil {
+        panic(err)
+    }
 
     for _, job := range jobs.Jobs {
         // Process job...
-        grpcClient.Complete(context.Background(), &spooledgrpc.CompleteRequest{
+        err := grpcClient.Complete(ctx, &spooledgrpc.CompleteRequest{
             JobID:    job.ID,
             WorkerID: resp.WorkerID,
-            Result:   map[string]interface{}{"success": true},
+            LeaseID:  job.LeaseID,
+            Result:   map[string]any{"success": true},
         })
+        if err != nil {
+            panic(err)
+        }
     }
 }
 ```
@@ -483,7 +490,7 @@ $job = $client->jobs->create(['queue' => $queueName, 'payload' => $payload]);
 $job = $client->jobs->get($jobId);
 $jobs = $client->jobs->list(['queue' => $queueName, 'status' => 'pending', 'limit' => 50]);
 $client->jobs->cancel($jobId);
-$client->jobs->retry($jobId);
+// $client->jobs->retry($failedId); // only for a failed or dead-lettered job
 
 // Bulk operations
 $result = $client->jobs->bulkEnqueue([
@@ -600,6 +607,7 @@ foreach ($result['jobs'] ?? [] as $job) {
     $grpc->queue->complete([
         'jobId' => $job['id'],
         'workerId' => $worker['workerId'],
+        'leaseId' => $job['leaseId'], // required to settle the job
         'result' => ['success' => true],
     ]);
 }
@@ -656,10 +664,13 @@ curl -X POST https://api.spooled.cloud/api/v1/jobs \
 
 ### Example: Claim Jobs
 
+Choose a `worker_id` of your own and use the same one to settle the job.
+
 ```bash
 curl -X POST https://api.spooled.cloud/api/v1/jobs/claim \
   -H "Authorization: Bearer sp_live_YOUR_API_KEY" \
-  -d '{"queue_name": "emails", "limit": 10}'
+  -H "Content-Type: application/json" \
+  -d '{"queue_name": "emails", "worker_id": "worker-7f3a", "limit": 10}'
 ```
 
 ### Example: Complete Job
@@ -668,7 +679,7 @@ curl -X POST https://api.spooled.cloud/api/v1/jobs/claim \
 curl -X POST https://api.spooled.cloud/api/v1/jobs/job_xxx/complete \
   -H "Authorization: Bearer sp_live_YOUR_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"worker_id": "worker-1", "lease_id": "lease_from_claim", "result": {"sent": true}}'
+  -d '{"worker_id": "worker-7f3a", "lease_id": "lease_from_claim", "result": {"sent": true}}'
 ```
 
 See [API Usage Guide](./api-usage.md) for complete documentation.
@@ -702,6 +713,7 @@ service QueueService {
   rpc Complete(CompleteRequest) returns (CompleteResponse);
   rpc Fail(FailRequest) returns (FailResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
   rpc GetJob(GetJobRequest) returns (GetJobResponse);
   rpc GetQueueStats(GetQueueStatsRequest) returns (GetQueueStatsResponse);
   
@@ -755,19 +767,6 @@ See [gRPC Server Guide](./grpc-server.md) for complete documentation.
 
 ---
 
-## Community SDKs
-
-Community-maintained SDKs (not officially supported):
-
-| Language | Package | Maintainer |
-|----------|---------|------------|
-| Ruby | `spooled-ruby` | Community |
-| Java | `spooled-java` | Community |
-| Rust | `spooled-rs` | Community |
-| .NET | `Spooled.NET` | Community |
-
----
-
 ## SDK Features Comparison
 
 | Feature | Node.js | Python | Go | PHP | REST | gRPC |
@@ -796,14 +795,16 @@ SPOOLED_BASE_URL=https://api.spooled.cloud
 ### 2. Handle Errors Gracefully
 
 ```typescript
+import { RateLimitError, ValidationError } from '@spooled/sdk';
+
 try {
-  const job = await client.jobs.create({ ... });
+  const job = await client.jobs.create({ queueName: 'emails', payload: {} });
 } catch (error) {
-  if (error.code === 'RATE_LIMIT_EXCEEDED') {
-    await delay(error.retryAfter);
+  if (error instanceof RateLimitError) {
+    await delay((error.getRetryAfter() ?? 1) * 1000);
     // Retry
-  } else if (error.code === 'validation_error') {
-    console.error('Invalid request:', error.details);
+  } else if (error instanceof ValidationError) {
+    console.error('Invalid request:', error.message, error.details);
   } else {
     throw error;
   }
@@ -813,20 +814,14 @@ try {
 ### 3. Use Typed Payloads
 
 ```typescript
-interface EmailPayload {
+interface EmailPayload extends Record<string, string> {
   to: string;
   subject: string;
   template: string;
 }
 
-const job = await client.jobs.create<EmailPayload>({
-  queueName: 'emails',
-  payload: {
-    to: 'user@example.com',
-    subject: 'Welcome!',
-    template: 'welcome'
-  }
-});
+const payload: EmailPayload = { to: 'user@example.com', subject: 'Welcome!', template: 'welcome' };
+const job = await client.jobs.create({ queueName: 'emails', payload });
 ```
 
 ### 4. Configure Timeouts

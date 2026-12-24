@@ -268,6 +268,25 @@ that does not exist is a `404`.
 When the answer to a `complete` or `fail` is lost, send the call again with the same `lease_id`: it
 succeeds and changes nothing.
 
+### Give a Job Back
+
+A worker that stops before it has done a claimed job can give it back. Another worker gets it at once;
+no retry is counted and there is no backoff:
+
+```bash
+curl -X POST https://api.spooled.cloud/api/v1/jobs/job_xxx/release \
+  -H "Authorization: Bearer sp_live_YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "worker_id": "worker-1",
+    "lease_id": "lease_from_claim"
+  }'
+```
+
+The lease ends with it: a `complete`, a `fail` or a second `release` with the old `lease_id` is a `409`
+`LEASE_EXPIRED`. Without a release the job stays `processing` until its lease runs out, and that counts
+as a retry.
+
 ### Cancel Job
 
 Cancel a pending or scheduled job:
@@ -588,13 +607,14 @@ Make jobs searchable:
 In your worker, provide meaningful error messages:
 
 ```python
-try:
-    process_job(job)
-    job.complete(result={"success": True})
-except TemporaryError as e:
-    job.fail(error=str(e))  # Will retry
-except PermanentError as e:
-    job.fail(error=str(e), retry=False)  # gRPC workers can skip retry; REST retries by policy
+# Python SDK: return to complete the job, raise to fail it.
+@worker.process
+def handle(ctx):
+    process_job(ctx.payload)
+    return {"success": True}
+
+# A raised error is retried by the job's policy. For work that must never be
+# retried, create the job with max_retries=0 (gRPC `Fail` also has `retry: false`).
 ```
 
 ### 5. Monitor Queue Health

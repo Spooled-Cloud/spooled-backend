@@ -2439,7 +2439,7 @@ async fn test_worker_mutations_reject_out_of_scope_queue_atomically() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
     let org_id = "scope-worker-org";
     let worker_id = uuid::Uuid::new_v4().to_string();
     let allowed = vec!["allowed-queue".to_string()];
@@ -2496,7 +2496,7 @@ async fn test_complete_by_worker_rejects_expired_lease() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-1";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2533,7 +2533,7 @@ async fn test_complete_by_worker_ok_with_valid_lease() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-2";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2574,7 +2574,7 @@ async fn test_complete_by_worker_not_owned_when_worker_mismatch() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-3";
     let owner_worker = uuid::Uuid::new_v4().to_string();
@@ -2601,7 +2601,7 @@ async fn test_fail_by_worker_rejects_expired_lease() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-4";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2634,7 +2634,7 @@ async fn test_fail_by_worker_reschedules_with_valid_lease() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-5";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2683,7 +2683,7 @@ async fn test_renew_lease_rejects_expired() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-6";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2716,7 +2716,7 @@ async fn test_renew_lease_extends_when_still_valid() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-7";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2762,10 +2762,17 @@ async fn test_renew_lease_extends_when_still_valid() {
 
 #[tokio::test]
 async fn test_recover_expired_leases_reclaims_within_ticker_budget() {
-    use spooled_backend::queue::QueueManager;
+    use spooled_backend::observability::Metrics;
+    use spooled_backend::outgoing_webhooks::service::OutgoingWebhookService;
+    use spooled_backend::scheduler::Scheduler;
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let scheduler = Scheduler::new(
+        db.pool.clone(),
+        None,
+        std::sync::Arc::new(Metrics::new()),
+        std::sync::Arc::new(OutgoingWebhookService::new((*db.pool).clone(), 1, 4)),
+    );
 
     let org_id = "lease-org-8";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2779,15 +2786,10 @@ async fn test_recover_expired_leases_reclaims_within_ticker_budget() {
     )
     .await;
 
-    let reclaimed = queue
+    scheduler
         .recover_expired_leases()
         .await
         .expect("recover_expired_leases should not error");
-    assert!(
-        reclaimed >= 1,
-        "Expected to reclaim at least one expired lease, got {}",
-        reclaimed
-    );
 
     let (status, assigned): (String, Option<String>) =
         sqlx::query_as("SELECT status, assigned_worker_id FROM jobs WHERE id = $1")
@@ -2817,7 +2819,7 @@ async fn test_complete_by_worker_rejects_stale_lease_id() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-9";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2860,7 +2862,7 @@ async fn test_fail_by_worker_rejects_stale_lease_id() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-10";
     let worker_id = uuid::Uuid::new_v4().to_string();
@@ -2904,7 +2906,7 @@ async fn test_renew_lease_rejects_stale_or_missing_lease_id() {
     use spooled_backend::queue::{QueueManager, WorkerOpOutcome};
 
     let db = TestDatabase::new().await;
-    let queue = QueueManager::new(db.pool.clone(), None);
+    let queue = QueueManager::new(db.pool.clone());
 
     let org_id = "lease-org-11";
     let worker_id = uuid::Uuid::new_v4().to_string();

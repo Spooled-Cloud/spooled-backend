@@ -27,21 +27,25 @@ NC='\033[0m' # No Color
 
 # Counters (using files for cross-process communication)
 TEMP_DIR=$(mktemp -d)
-echo "0" > "$TEMP_DIR/success"
-echo "0" > "$TEMP_DIR/failure"
-echo "0" > "$TEMP_DIR/total"
+: > "$TEMP_DIR/success"
+: > "$TEMP_DIR/failure"
+: > "$TEMP_DIR/total"
 
 cleanup() {
     rm -rf "$TEMP_DIR"
     # Kill all background jobs
-    jobs -p | xargs -r kill 2>/dev/null || true
+    local pid
+    for pid in $(jobs -p); do kill "$pid" 2>/dev/null || true; done
 }
 trap cleanup EXIT
 
+# One line per event: appending is atomic, so parallel workers lose no count.
 increment() {
-    local file="$TEMP_DIR/$1"
-    local current=$(cat "$file")
-    echo $((current + 1)) > "$file"
+    echo >> "$TEMP_DIR/$1"
+}
+
+count() {
+    echo $(($(wc -l < "$TEMP_DIR/$1")))
 }
 
 print_header() {
@@ -58,9 +62,12 @@ print_header() {
 
 # Test health endpoint
 test_health() {
-    local start_time=$(date +%s%N)
-    local response=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/health")
-    local end_time=$(date +%s%N)
+    local start_time
+    start_time=$(date +%s%N)
+    local response
+    response=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/health")
+    local end_time
+    end_time=$(date +%s%N)
     local duration=$(( (end_time - start_time) / 1000000 ))
     
     increment total
@@ -76,7 +83,8 @@ test_health() {
 # Test job enqueue
 test_enqueue() {
     local queue_name="test-queue-$(( RANDOM % 5 + 1 ))"
-    local payload=$(cat <<EOF
+    local payload
+    payload=$(cat <<EOF
 {
     "queue_name": "$queue_name",
     "payload": {"task": "test", "timestamp": $(date +%s)},
@@ -86,13 +94,17 @@ test_enqueue() {
 EOF
 )
     
-    local start_time=$(date +%s%N)
-    local response=$(curl -s -o /dev/null -w "%{http_code}" \
+    local start_time
+    
+    start_time=$(date +%s%N)
+    local response
+    response=$(curl -s -o /dev/null -w "%{http_code}" \
         -X POST "$BASE_URL/api/v1/jobs" \
         -H "Content-Type: application/json" \
         -H "Authorization: Bearer $API_KEY" \
         -d "$payload")
-    local end_time=$(date +%s%N)
+    local end_time
+    end_time=$(date +%s%N)
     local duration=$(( (end_time - start_time) / 1000000 ))
     
     increment total
@@ -107,11 +119,14 @@ EOF
 
 # Test job list
 test_list_jobs() {
-    local start_time=$(date +%s%N)
-    local response=$(curl -s -o /dev/null -w "%{http_code}" \
+    local start_time
+    start_time=$(date +%s%N)
+    local response
+    response=$(curl -s -o /dev/null -w "%{http_code}" \
         "$BASE_URL/api/v1/jobs?limit=10" \
         -H "Authorization: Bearer $API_KEY")
-    local end_time=$(date +%s%N)
+    local end_time
+    end_time=$(date +%s%N)
     local duration=$(( (end_time - start_time) / 1000000 ))
     
     increment total
@@ -126,11 +141,14 @@ test_list_jobs() {
 
 # Test queue stats
 test_queue_stats() {
-    local start_time=$(date +%s%N)
-    local response=$(curl -s -o /dev/null -w "%{http_code}" \
+    local start_time
+    start_time=$(date +%s%N)
+    local response
+    response=$(curl -s -o /dev/null -w "%{http_code}" \
         "$BASE_URL/api/v1/queues" \
         -H "Authorization: Bearer $API_KEY")
-    local end_time=$(date +%s%N)
+    local end_time
+    end_time=$(date +%s%N)
     local duration=$(( (end_time - start_time) / 1000000 ))
     
     increment total
@@ -145,10 +163,9 @@ test_queue_stats() {
 
 # Worker function that runs tests in a loop
 worker() {
-    local worker_id=$1
     local end_time=$(($(date +%s) + DURATION))
     
-    while [ $(date +%s) -lt $end_time ]; do
+    while [ "$(date +%s)" -lt "$end_time" ]; do
         # Randomly select a test
         local test_type=$(( RANDOM % 100 ))
         
@@ -170,14 +187,18 @@ worker() {
 # Progress reporter
 progress_reporter() {
     local end_time=$(($(date +%s) + DURATION + 5))
-    local start_time=$(date +%s)
+    local start_time
+    start_time=$(date +%s)
     
-    while [ $(date +%s) -lt $end_time ]; do
+    while [ "$(date +%s)" -lt "$end_time" ]; do
         sleep 5
         local elapsed=$(($(date +%s) - start_time))
-        local success=$(cat "$TEMP_DIR/success")
-        local failure=$(cat "$TEMP_DIR/failure")
-        local total=$(cat "$TEMP_DIR/total")
+        local success
+        success=$(count success)
+        local failure
+        failure=$(count failure)
+        local total
+        total=$(count total)
         local rps=0
         if [ $elapsed -gt 0 ]; then
             rps=$(echo "scale=2; $total / $elapsed" | bc)
@@ -194,7 +215,8 @@ main() {
     
     # Pre-flight check
     echo -e "${YELLOW}Pre-flight check...${NC}"
-    local health_response=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/health" 2>/dev/null || echo "000")
+    local health_response
+    health_response=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/health" 2>/dev/null || echo "000")
     if [ "$health_response" != "200" ]; then
         echo -e "${RED}Error: API not accessible at $BASE_URL (HTTP $health_response)${NC}"
         exit 1
@@ -211,8 +233,8 @@ main() {
     
     # Start workers
     local pids=""
-    for i in $(seq 1 $CONCURRENT); do
-        worker $i &
+    for _ in $(seq 1 "$CONCURRENT"); do
+        worker &
         pids="$pids $!"
     done
     
@@ -231,14 +253,19 @@ main() {
     echo -e "${BLUE}║                    Final Results                             ║${NC}"
     echo -e "${BLUE}╚══════════════════════════════════════════════════════════════╝${NC}"
     
-    local success=$(cat "$TEMP_DIR/success")
-    local failure=$(cat "$TEMP_DIR/failure")
-    local total=$(cat "$TEMP_DIR/total")
+    local success
+    
+    success=$(count success)
+    local failure
+    failure=$(count failure)
+    local total
+    total=$(count total)
     local success_rate=0
     if [ $total -gt 0 ]; then
         success_rate=$(echo "scale=2; $success * 100 / $total" | bc)
     fi
-    local rps=$(echo "scale=2; $total / $DURATION" | bc)
+    local rps
+    rps=$(echo "scale=2; $total / $DURATION" | bc)
     
     echo ""
     echo -e "  Total Requests:   ${YELLOW}$total${NC}"
@@ -250,7 +277,7 @@ main() {
     
     if [ $failure -eq 0 ]; then
         echo -e "${GREEN}✓ All requests successful!${NC}"
-    elif [ $(echo "$success_rate > 99" | bc) -eq 1 ]; then
+    elif [ "$(echo "$success_rate > 99" | bc)" -eq 1 ]; then
         echo -e "${YELLOW}⚠ Minor issues detected (>99% success)${NC}"
     else
         echo -e "${RED}✗ Significant failures detected${NC}"

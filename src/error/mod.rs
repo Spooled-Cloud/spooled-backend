@@ -63,6 +63,14 @@ pub enum AppError {
     #[error("Rate limit exceeded: {0}")]
     RateLimit(String),
 
+    /// The server has no capacity for this right now; the same request can succeed
+    /// later. HTTP 503 with `Retry-After`.
+    #[error("Busy: {message}")]
+    Busy {
+        message: String,
+        retry_after_secs: u64,
+    },
+
     /// Payload too large
     #[error("Payload too large")]
     PayloadTooLarge,
@@ -137,6 +145,27 @@ impl IntoResponse for AppError {
                 .into_response();
         }
 
+        if let AppError::Busy {
+            message,
+            retry_after_secs,
+        } = self
+        {
+            let body = Json(ErrorResponse {
+                code: "SERVICE_UNAVAILABLE".to_string(),
+                message,
+                details: Some(serde_json::json!({ "retry_after_seconds": retry_after_secs })),
+            });
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(retry_after_secs),
+                )],
+                body,
+            )
+                .into_response();
+        }
+
         // Sanitize error messages to prevent information disclosure
         // User-facing messages should not contain internal details
         let (status, code, message) = match &self {
@@ -188,7 +217,9 @@ impl IntoResponse for AppError {
                 "RATE_LIMIT_EXCEEDED",
                 msg.clone(),
             ),
-            AppError::RateLimitExceededWithRetry(_) | AppError::LimitExceeded(_) => {
+            AppError::RateLimitExceededWithRetry(_)
+            | AppError::LimitExceeded(_)
+            | AppError::Busy { .. } => {
                 // Already handled above
                 unreachable!()
             }

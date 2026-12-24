@@ -317,11 +317,10 @@ restart leaves the previous row behind, counting against your worker cap until t
 stale-worker reaper clears it about two minutes later. On a tight plan a crash-looping
 worker can therefore quota itself out of registering and start getting `429` responses.
 
-A `worker_id` already registered by a **different** organization is rejected with `409`. So is,
-for a queue-scoped API key, the `worker_id` of one of your own workers that serves a queue outside the
-key's queues (the key may not take it over). Both answer with the same message ("This worker_id
-cannot be used: register with a different worker_id, or omit it to get a generated one") over REST
-and gRPC (`ALREADY_EXISTS`), so it does not tell you which case it was: pick another id, or omit it.
+A `worker_id` belongs to your organization: `worker-1` works, whoever else uses it. For a
+queue-scoped API key, the `worker_id` of one of your workers that serves a queue outside the key's
+queues is rejected with `409` (`ALREADY_EXISTS` over gRPC), because the key may not take it over:
+pick another id, or omit it.
 
 ### Deregister Worker
 
@@ -380,6 +379,21 @@ curl -X POST https://api.spooled.cloud/api/v1/jobs/job_xxx/fail \
     "worker_id": "worker-1",
     "lease_id": "lease_from_claim",
     "error": "SMTP server unavailable"
+  }'
+```
+
+### Give a Job Back
+
+A worker that stops before it has done a claimed job gives it back with the same `worker_id` and
+`lease_id`. Another worker gets it at once, and no retry is counted:
+
+```bash
+curl -X POST https://api.spooled.cloud/api/v1/jobs/job_xxx/release \
+  -H "Authorization: Bearer sp_live_YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "worker_id": "emails-worker-1",
+    "lease_id": "lease_from_claim"
   }'
 ```
 
@@ -459,20 +473,13 @@ curl -X POST https://api.spooled.cloud/api/v1/workers/emails-worker-1/heartbeat 
   -d '{
     "status": "healthy",
     "current_jobs": 5,
-    "cpu_percent": 45,
-    "memory_percent": 60
+    "metadata": {"cpu_percent": 45, "memory_percent": 60}
   }'
 ```
 
 ### Heartbeat Response
 
-```json
-{
-  "acknowledged": true,
-  "next_heartbeat_seconds": 10,
-  "commands": []
-}
-```
+`200 OK` with an empty body.
 
 ### Worker Health Check
 
@@ -531,8 +538,9 @@ def main():
         
         for job in jobs:
             if shutdown_requested:
-                # Don't start new jobs, let this one finish
-                break
+                # Claimed but not started: give it back (see "Give a Job Back")
+                release_job(job)
+                continue
             process_job(job)
     
     # Deregister worker

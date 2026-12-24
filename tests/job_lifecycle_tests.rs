@@ -2046,7 +2046,7 @@ async fn a_claim_given_back_leaves_no_start_time() {
     assert_eq!(waiting, vec![None]);
 }
 
-/// A bulk retry wakes the workers and tells the subscribers, as a single one does.
+/// A bulk retry tells the subscribers, as a single one does.
 #[tokio::test]
 async fn a_bulk_retry_announces_its_jobs() {
     let db = TestDatabase::new().await;
@@ -2068,10 +2068,6 @@ async fn a_bulk_retry_announces_its_jobs() {
     let metrics = Arc::clone(&state.metrics);
     let app = router(state);
     let id = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
-    let mut wake = cache
-        .subscribe(&format!("org:{}:queue:q", t.org_id))
-        .await
-        .unwrap();
     let mut events = cache
         .subscribe(&format!("org:{}:events", t.org_id))
         .await
@@ -2087,13 +2083,6 @@ async fn a_bulk_retry_announces_its_jobs() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(metrics.jobs_pending.get(), before + 1);
-    let message = tokio::time::timeout(Duration::from_secs(10), async {
-        wake.on_message().next().await
-    })
-    .await
-    .expect("the queue's workers are woken")
-    .unwrap();
-    assert!(!message.get_payload::<String>().unwrap().is_empty());
     let message = tokio::time::timeout(Duration::from_secs(10), async {
         events.on_message().next().await
     })

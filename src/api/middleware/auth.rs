@@ -357,11 +357,14 @@ pub(crate) async fn authenticate_jwt_token(
     // scope from the DB. Trusting the token's `claims.queues` let a key that was later
     // narrowed (e.g. `["*"]` -> `["emails"]`) keep its old wildcard scope for the JWT's
     // lifetime; and omitting `expires_at` let a JWT outlive the key's expiry (the direct
-    // API-key path already rejects expired keys).
+    // API-key path already rejects expired keys). The key has to belong to the
+    // organization the token names.
     let api_key_row: Option<ApiKeyAuthorizationRow> = sqlx::query_as(
-        "SELECT is_active, rate_limit, expires_at, queues FROM api_keys WHERE id = $1",
+        "SELECT is_active, rate_limit, expires_at, queues FROM api_keys \
+         WHERE id = $1 AND organization_id = $2",
     )
     .bind(&token_data.claims.api_key_id)
+    .bind(&token_data.claims.org_id)
     .fetch_optional(state.db.pool())
     .await
     .map_err(auth_db_error)?;

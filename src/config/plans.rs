@@ -11,6 +11,8 @@ use std::env;
 use lazy_static::lazy_static;
 use tracing::warn;
 
+use crate::models::MAX_JOB_PAYLOAD_SIZE;
+
 /// Resource limits for a plan tier
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanLimits {
@@ -153,6 +155,16 @@ fn parse_u32_env(key: &str) -> Option<u32> {
     }
 }
 
+/// A retention in days. A longer one than the database can count with is cut to
+/// the longest: whoever writes 999999 wants to keep everything.
+fn parse_days_env(key: &str) -> Option<u32> {
+    let days = parse_u32_env(key)?;
+    if u64::from(days) > MAX_RETENTION_DAYS {
+        warn!(env = %key, value = days, max = MAX_RETENTION_DAYS, "Retention is too long; using the longest");
+    }
+    Some(days.min(MAX_RETENTION_DAYS as u32))
+}
+
 fn parse_usize_env(key: &str) -> Option<usize> {
     let raw = env_get(key)?;
     match raw.parse::<usize>() {
@@ -188,8 +200,8 @@ fn load_tier_fields(tier_upper: &str, out: &mut TierEnvOverrides) {
         parse_u32_env(&format!("SPOOLED_PLAN_{}_RATE_LIMIT_RPS", tier_upper));
     out.rate_limit_burst = parse_u32_env(&format!("SPOOLED_PLAN_{}_RATE_LIMIT_BURST", tier_upper));
     out.job_retention_days =
-        parse_u32_env(&format!("SPOOLED_PLAN_{}_JOB_RETENTION_DAYS", tier_upper));
-    out.history_retention_days = parse_u32_env(&format!(
+        parse_days_env(&format!("SPOOLED_PLAN_{}_JOB_RETENTION_DAYS", tier_upper));
+    out.history_retention_days = parse_days_env(&format!(
         "SPOOLED_PLAN_{}_HISTORY_RETENTION_DAYS",
         tier_upper
     ));
@@ -448,6 +460,16 @@ pub fn validate_custom_limits(value: &Value) -> Result<(), String> {
             Some((_, kind)) => {
                 if let Err(e) = parse_override(*kind, v) {
                     problems.push(format!("`{key}` {e}"));
+                } else if key == "max_payload_size_bytes"
+                    && v.as_u64().is_some_and(|n| n > MAX_JOB_PAYLOAD_SIZE as u64)
+                {
+                    // No request gets past this size, so a higher limit would read
+                    // as granted and change nothing. Only refused here: a value
+                    // stored earlier keeps working as "the maximum".
+                    problems.push(format!(
+                        "`{key}` can be at most {MAX_JOB_PAYLOAD_SIZE}, the largest payload the \
+                         API accepts"
+                    ));
                 }
             }
         }

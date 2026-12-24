@@ -606,14 +606,13 @@ async fn core8_cron_limit_check_db_error_retries_on_the_next_tick() {
             .await
             .unwrap();
 
-    // The limit check's count function is unavailable (this test's database only).
-    sqlx::query(
-        "ALTER FUNCTION get_org_resource_counts(TEXT) RENAME TO get_org_resource_counts_off",
-    )
-    .execute(db.pool())
-    .await
-    .unwrap();
+    // The check of the active jobs gives up waiting for its turn.
+    let mut busy = db.pool().begin().await.unwrap();
+    spooled_backend::api::middleware::limits::lock_resource(&mut busy, &t.org_id, "active_jobs")
+        .await
+        .unwrap();
     scheduler(&db).process_cron_schedules().await.unwrap();
+    busy.rollback().await.unwrap();
 
     let (next,): (chrono::DateTime<chrono::Utc>,) =
         sqlx::query_as("SELECT next_run_at FROM schedules WHERE id = $1")
@@ -632,12 +631,6 @@ async fn core8_cron_limit_check_db_error_retries_on_the_next_tick() {
         "no failed run is recorded for a check that could not run"
     );
 
-    sqlx::query(
-        "ALTER FUNCTION get_org_resource_counts_off(TEXT) RENAME TO get_org_resource_counts",
-    )
-    .execute(db.pool())
-    .await
-    .unwrap();
     scheduler(&db).process_cron_schedules().await.unwrap();
     let (status, job_id): (String, Option<String>) =
         sqlx::query_as("SELECT status, job_id FROM schedule_runs WHERE schedule_id = $1")

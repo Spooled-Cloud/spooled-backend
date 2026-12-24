@@ -129,9 +129,18 @@ const scenarios = {
   },
 };
 
+const scenario = scenarios[SCENARIO];
+if (!scenario) {
+  throw new Error(`Unknown SCENARIO ${SCENARIO}: use one of ${Object.keys(scenarios).join(', ')}`);
+}
+// Without exec, k6 runs the default function (the mixed flow).
+if (SCENARIO === 'enqueue_only') {
+  scenario.exec = 'enqueueOnly';
+}
+
 export const options = {
   scenarios: {
-    default: scenarios[SCENARIO],
+    default: scenario,
   },
   thresholds: {
     // Overall HTTP metrics
@@ -141,8 +150,11 @@ export const options = {
     
     // Job-specific latency targets
     job_enqueue_duration: ['p(50)<50', 'p(95)<200', 'p(99)<500'], // p50 < 50ms, p95 < 200ms, p99 < 500ms
-    job_dequeue_duration: ['p(50)<50', 'p(95)<200', 'p(99)<500'], // Same targets for dequeue
-    health_check_duration: ['p(95)<50'],                          // Health checks should be fast
+    // The enqueue_only scenario claims nothing and checks no health.
+    ...(SCENARIO === 'enqueue_only' ? {} : {
+      job_dequeue_duration: ['p(50)<50', 'p(95)<200', 'p(99)<500'], // Claim latency
+      health_check_duration: ['p(95)<50'],                          // Health checks should be fast
+    }),
   },
   // Summary output configuration
   summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(50)', 'p(90)', 'p(95)', 'p(99)'],
@@ -173,7 +185,6 @@ function generateBulkJobPayload(count) {
   const jobs = [];
   for (let i = 0; i < count; i++) {
     jobs.push({
-      queue_name: `test-queue-${randomIntBetween(1, 5)}`,
       payload: {
         task: 'bulk_task',
         index: i,
@@ -182,7 +193,7 @@ function generateBulkJobPayload(count) {
       priority: 0,
     });
   }
-  return JSON.stringify({ jobs });
+  return JSON.stringify({ queue_name: `test-queue-${randomIntBetween(1, 5)}`, jobs });
 }
 
 // Main test function
@@ -255,7 +266,10 @@ export default function () {
       'list queues status is 200': (r) => r.status === 200,
     });
 
-    const queueStatsRes = http.get(`${BASE_URL}/api/v1/queues/test-queue-1/stats`, { headers });
+    const queueStatsRes = http.get(`${BASE_URL}/api/v1/queues/test-queue-1/stats`, {
+      headers,
+      responseCallback: http.expectedStatuses(200, 404),
+    });
     // May return 404 if queue doesn't exist, that's OK
     check(queueStatsRes, {
       'queue stats returns valid response': (r) => r.status === 200 || r.status === 404,
@@ -264,36 +278,52 @@ export default function () {
 
   sleep(0.1);
 
-  // Worker simulation (occasionally)
+  // Worker simulation (occasionally): register, claim, complete, deregister.
+  // Deregistering keeps a plan's worker limit free for the next iteration.
   if (Math.random() < 0.1) {
     group('Worker Operations', function () {
-      const workerId = `worker-${randomString(8)}`;
-      
-      // Register worker
+      const queue = `test-queue-${randomIntBetween(1, 5)}`;
+
       const registerRes = http.post(
         `${BASE_URL}/api/v1/workers/register`,
-        JSON.stringify({
-          id: workerId,
-          queue_names: ['test-queue-1', 'test-queue-2'],
-          max_concurrent_jobs: 5,
-        }),
+        JSON.stringify({ queue_name: queue, hostname: 'k6', max_concurrency: 5 }),
         { headers }
       );
-      
-      check(registerRes, {
-        'worker register status is 200 or 201': (r) => r.status === 200 || r.status === 201,
+      const registered = check(registerRes, {
+        'worker register status is 201': (r) => r.status === 201,
       });
+      successRate.add(registered);
+      if (!registered) {
+        failedRequests.add(1);
+        return;
+      }
+      const workerId = JSON.parse(registerRes.body).id;
 
-      // Heartbeat
       const heartbeatRes = http.post(
         `${BASE_URL}/api/v1/workers/${workerId}/heartbeat`,
-        JSON.stringify({ status: 'healthy' }),
+        JSON.stringify({ current_jobs: 0, status: 'healthy' }),
         { headers }
       );
-      
-      check(heartbeatRes, {
-        'heartbeat returns valid response': (r) => r.status === 200 || r.status === 404,
-      });
+      check(heartbeatRes, { 'heartbeat status is 200': (r) => r.status === 200 });
+
+      const claimRes = http.post(
+        `${BASE_URL}/api/v1/jobs/claim`,
+        JSON.stringify({ queue_name: queue, worker_id: workerId, limit: 5 }),
+        { headers }
+      );
+      jobDequeueDuration.add(claimRes.timings.duration);
+      const claimed = check(claimRes, { 'claim status is 200': (r) => r.status === 200 });
+      successRate.add(claimed);
+      for (const job of claimed ? JSON.parse(claimRes.body).jobs || [] : []) {
+        const completeRes = http.post(
+          `${BASE_URL}/api/v1/jobs/${job.id}/complete`,
+          JSON.stringify({ worker_id: workerId, lease_id: job.lease_id }),
+          { headers }
+        );
+        check(completeRes, { 'complete status is 200': (r) => r.status === 200 });
+      }
+
+      http.post(`${BASE_URL}/api/v1/workers/${workerId}/deregister`, null, { headers });
     });
   }
 

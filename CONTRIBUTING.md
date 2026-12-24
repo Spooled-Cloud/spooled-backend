@@ -172,7 +172,7 @@ When modifying the gRPC API:
 cargo nextest run --all-features --no-fail-fast
 
 # Or run tests with Cargo
-cargo test
+cargo test --all-features
 
 # Run specific test
 cargo test test_name
@@ -181,11 +181,11 @@ cargo test test_name
 cargo test -- --nocapture
 
 # Run integration tests only
-cargo test --test '*'
+cargo test --all-features --test '*'
 ```
 
-> **`--all-features` matters.** Six of the eight files in `tests/` are gated behind
-> the `docker-tests` feature, and `default = []`. A plain `cargo test` therefore
+> **`--all-features` matters.** Most files in `tests/` are gated behind the
+> `docker-tests` feature, and `default = []`. A plain `cargo test` therefore
 > compiles a small fraction of the suite and can report success while leaving the
 > integration tests unbuilt.
 
@@ -241,11 +241,13 @@ Before tagging, update `Cargo.toml`, the root `spooled-backend` entry in `Cargo.
 RELEASE_VERSION=0.1.98
 RELEASE_TAG="v${RELEASE_VERSION}"
 # Commit the synchronized manifest, lockfile, changelog, and intended release changes first.
+git push origin main
+# Wait until CI is green on that commit, then:
 git tag "${RELEASE_TAG}"
 git push origin "${RELEASE_TAG}"
 ```
 
-The tag-triggered workflow verifies Cargo manifest/lock identity, builds and publishes multi-architecture GHCR images, and creates a GitHub Release. The normal CI workflow remains separate; verify its required checks on the release commit before tagging. Artifact publication is not production deployment.
+The tag-triggered workflow refuses a commit that CI has not passed, verifies Cargo manifest/lock identity, builds and publishes multi-architecture GHCR images, and creates a GitHub Release. Artifact publication is not production deployment.
 
 ## Getting Help
 

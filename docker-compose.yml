@@ -74,7 +74,7 @@ services:
   # PgBouncer - Connection Pooler (MANDATORY for production)
   # ==========================================================================
   pgbouncer:
-    image: edoburu/pgbouncer:v1.24.1-p1
+    image: edoburu/pgbouncer:v1.26.2-p0
     container_name: spooled-pgbouncer
     restart: unless-stopped
     environment:

@@ -12,6 +12,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use tracing::{error, info};
 
+use crate::announce::{JobSource, NewJob};
 use crate::api::handlers::jobs::{enforce_new_queue_on, EnqueueGuardError};
 use crate::api::handlers::require_queue_access;
 use crate::api::middleware::limits::{
@@ -22,7 +23,7 @@ use crate::api::middleware::limits::{
 use crate::api::middleware::validation::ValidatedJson;
 use crate::api::AppState;
 use crate::models::{
-    ApiKeyContext, CreateScheduleRequest, CreateScheduleResponse, CronSchedule, Schedule,
+    columns, ApiKeyContext, CreateScheduleRequest, CreateScheduleResponse, CronSchedule, Schedule,
     UpdateScheduleRequest,
 };
 
@@ -78,6 +79,43 @@ async fn require_schedule_access(
     }
 }
 
+/// Read a schedule and hold its row until `tx` ends. `activating` takes the lock
+/// of the schedules cap first, in the order of create: read before it, two
+/// parallel resumes of one schedule were charged twice.
+async fn lock_schedule(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+    id: &str,
+    activating: bool,
+) -> Result<Schedule, Response> {
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, "Failed to lock schedule");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load schedule").into_response()
+    };
+    if activating {
+        lock_resource(&mut *tx, org_id, "schedules")
+            .await
+            .map_err(failed)?;
+    }
+    sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
+        " FROM schedules WHERE id = $1 AND organization_id = $2 FOR UPDATE"
+    ))
+    .bind(id)
+    .bind(org_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(failed)?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "Schedule not found").into_response())
+}
+
+fn next_run_from_now(schedule: &Schedule) -> Option<chrono::DateTime<Utc>> {
+    CronSchedule::parse(&schedule.cron_expression)
+        .ok()?
+        .next_run_after_in_timezone(Utc::now(), &schedule.timezone)
+}
+
 /// 400 for a cron expression with no upcoming fire time.
 fn never_runs_response() -> Response {
     (
@@ -105,9 +143,10 @@ pub async fn list(
     // are what the Go and Python SDKs send; they used to be ignored, so a filtered
     // call returned every schedule and an offset loop re-read page one forever.
     // `id` breaks created_at ties so offset pages neither repeat nor skip rows.
-    let schedules: Vec<Schedule> = sqlx::query_as(
+    let schedules: Vec<Schedule> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
         r#"
-        SELECT *
         FROM schedules
         WHERE organization_id = $1
           AND queue_in_key_scope(queue_name, $3::TEXT[])
@@ -115,8 +154,8 @@ pub async fn list(
           AND ($5::BOOLEAN IS NULL OR is_active = $5)
         ORDER BY created_at DESC, id DESC
         LIMIT $2 OFFSET $6
-        "#,
-    )
+        "#
+    ))
     .bind(org_id)
     .bind(params.safe_limit()) // Use bounded limit
     .bind(ctx.queue_scope_filter())
@@ -148,20 +187,23 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> Result<Json<Schedule>, (StatusCode, String)> {
     require_schedule_access(&state, &ctx, &id).await?;
-    let schedule: Option<Schedule> =
-        sqlx::query_as("SELECT * FROM schedules WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await
-            // Don't leak database error details
-            .map_err(|e| {
-                error!(error = %e, "Failed to get schedule");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to get schedule".to_string(),
-                )
-            })?;
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
+        " FROM schedules WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await
+    // Don't leak database error details
+    .map_err(|e| {
+        error!(error = %e, "Failed to get schedule");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to get schedule".to_string(),
+        )
+    })?;
 
     schedule
         .map(Json)
@@ -372,19 +414,6 @@ pub async fn update(
         .await
         .map_err(IntoResponse::into_response)?;
 
-    let current: Option<Schedule> =
-        sqlx::query_as("SELECT * FROM schedules WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(org_id)
-            .fetch_optional(state.db.pool())
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to load schedule for update");
-                internal("Failed to update schedule")
-            })?;
-    let current = current
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Schedule not found".to_string()).into_response())?;
-
     // Create and each cron tick refuse a template over the plan's payload cap.
     // This request only had the 1MB field check, so a free-plan template between
     // that cap and 1MB was stored, and every later tick recorded a failed run
@@ -405,20 +434,30 @@ pub async fn update(
             })?;
     }
 
-    // Recompute next_run_at when the cron expression OR the timezone changes —
-    // both alter the next fire time. The effective values are the incoming ones
-    // falling back to what is currently stored. Re-activating a paused schedule
-    // recomputes it from now as /resume does; the stored value is the fire it
-    // missed while paused, so keeping it fired the schedule on the next tick.
-    let reactivating = req.is_active == Some(true) && !current.is_active;
-    let next_run = if req.cron_expression.is_some() || req.timezone.is_some() {
-        let cron_expr = req
-            .cron_expression
-            .as_deref()
-            .unwrap_or(&current.cron_expression);
-        let timezone = req.timezone.as_deref().unwrap_or(&current.timezone);
+    if let Some(queue_name) = &req.queue_name {
+        require_queue_access(&ctx, queue_name).map_err(IntoResponse::into_response)?;
+    }
 
-        let cron = CronSchedule::parse(cron_expr).map_err(|e| {
+    // Everything below reads and writes the schedule under its lock: a fire
+    // that is under way comes first or finds the change.
+    let mut tx = state.db.pool().begin().await.map_err(|e| {
+        error!(error = %e, "Failed to begin transaction for schedule update");
+        internal("Failed to update schedule")
+    })?;
+    let current = lock_schedule(&mut tx, org_id, &id, req.is_active == Some(true)).await?;
+
+    // The stored time stays unless the times change or a pause ends. It may be due
+    // already, and a form that is saved sends the expression again, changed or
+    // not: today's run was dropped when somebody renamed the schedule just then.
+    let cron_expression = req
+        .cron_expression
+        .as_deref()
+        .unwrap_or(&current.cron_expression);
+    let timezone = req.timezone.as_deref().unwrap_or(&current.timezone);
+    let new_times = cron_expression != current.cron_expression || timezone != current.timezone;
+    let reactivating = req.is_active == Some(true) && !current.is_active;
+    let next_run = if new_times {
+        let cron = CronSchedule::parse(cron_expression).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 format!("Invalid cron expression: {}", e),
@@ -432,46 +471,24 @@ pub async fn update(
                 .ok_or_else(never_runs_response)?,
         )
     } else if reactivating {
-        CronSchedule::parse(&current.cron_expression)
-            .ok()
-            .and_then(|c| c.next_run_after_in_timezone(Utc::now(), &current.timezone))
+        next_run_from_now(&current)
     } else {
         None
     };
 
     // `is_active: true` on a paused schedule takes a schedules slot, so it pays
-    // the same advisory-locked cap as create and /resume; without this,
-    // pause -> create -> PUT is_active overshot the plan. The flag is re-read
-    // under the lock so concurrent re-activations of one schedule charge once.
-    let mut tx = state.db.pool().begin().await.map_err(|e| {
-        error!(error = %e, "Failed to begin transaction for schedule update");
-        internal("Failed to update schedule")
-    })?;
-    if req.is_active == Some(true) {
-        lock_resource(&mut tx, org_id, "schedules")
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to acquire schedule limit lock on update");
-                internal("Failed to update schedule")
-            })?;
-        let active_now: Option<bool> = sqlx::query_scalar(
-            "SELECT is_active FROM schedules WHERE id = $1 AND organization_id = $2 FOR UPDATE",
-        )
-        .bind(&id)
-        .bind(org_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to lock schedule for update");
-            internal("Failed to update schedule")
-        })?;
-        if active_now == Some(false) {
-            check_resource_limit_conn(&mut tx, org_id, "schedules", 1).await?;
-            enforce_schedule_queue(&mut tx, org_id, &current.queue_name).await?;
-        }
+    // the same cap as create and /resume; without this, pause -> create -> PUT
+    // is_active overshot the plan.
+    if reactivating {
+        check_resource_limit_conn(&mut tx, org_id, "schedules", 1).await?;
+    }
+    let queue_name = req.queue_name.as_deref().unwrap_or(&current.queue_name);
+    let active = req.is_active.unwrap_or(current.is_active);
+    if active && (reactivating || queue_name != current.queue_name) {
+        enforce_schedule_queue(&mut tx, org_id, queue_name).await?;
     }
 
-    let schedule: Option<Schedule> = sqlx::query_as(
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
         r#"
         UPDATE schedules
         SET
@@ -487,11 +504,12 @@ pub async fn update(
             next_run_at = COALESCE($12, next_run_at),
             tags = COALESCE($13, tags),
             metadata = COALESCE($14, metadata),
+            queue_name = COALESCE($15, queue_name),
             updated_at = NOW()
         WHERE id = $1 AND organization_id = $2
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(schedules)
+    ))
     .bind(&id)
     .bind(org_id)
     .bind(&req.name)
@@ -506,6 +524,7 @@ pub async fn update(
     .bind(next_run)
     .bind(&req.tags)
     .bind(&req.metadata)
+    .bind(&req.queue_name)
     .fetch_optional(&mut *tx)
     .await
     // Don't leak database error details
@@ -566,14 +585,14 @@ pub async fn pause(
     Path(id): Path<String>,
 ) -> Result<Json<Schedule>, (StatusCode, String)> {
     require_schedule_access(&state, &ctx, &id).await?;
-    let schedule: Option<Schedule> = sqlx::query_as(
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
         r#"
         UPDATE schedules
         SET is_active = FALSE, updated_at = NOW()
         WHERE id = $1 AND organization_id = $2
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(schedules)
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -604,32 +623,6 @@ pub async fn resume(
     require_schedule_access(&state, &ctx, &id)
         .await
         .map_err(|(status, msg)| (status, msg).into_response())?;
-    // Get current cron expression to calculate next run
-    let current: Option<Schedule> =
-        sqlx::query_as("SELECT * FROM schedules WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await
-            // Don't expose database error details
-            .map_err(|e| {
-                error!(error = %e, "Failed to get schedule for resume");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to get schedule".to_string(),
-                )
-                    .into_response()
-            })?;
-
-    let current = current
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Schedule not found".to_string()).into_response())?;
-
-    let next_run = CronSchedule::parse(&current.cron_expression)
-        .ok()
-        .and_then(|c| c.next_run_after_in_timezone(Utc::now(), &current.timezone));
-
-    // Resuming a paused schedule re-consumes a schedules slot. Enforce the same
-    // advisory-locked cap as create so pause→create→resume cannot overshoot.
     let mut tx = state.db.pool().begin().await.map_err(|e| {
         error!(error = %e, "Failed to begin transaction for schedule resume");
         (
@@ -638,29 +631,28 @@ pub async fn resume(
         )
             .into_response()
     })?;
+    let current = lock_schedule(&mut tx, &ctx.organization_id, &id, true).await?;
+    // It is not paused. Its next run may be due already, and stays.
+    if current.is_active && current.next_run_at.is_some() {
+        return Ok(Json(current));
+    }
+    let next_run = next_run_from_now(&current);
+
+    // Resuming a paused schedule re-consumes a schedules slot. Enforce the same
+    // cap as create so pause→create→resume cannot overshoot.
     if !current.is_active {
-        lock_resource(&mut tx, &ctx.organization_id, "schedules")
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to acquire schedule limit lock on resume");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to resume schedule".to_string(),
-                )
-                    .into_response()
-            })?;
         check_resource_limit_conn(&mut tx, &ctx.organization_id, "schedules", 1).await?;
         enforce_schedule_queue(&mut tx, &ctx.organization_id, &current.queue_name).await?;
     }
 
-    let schedule: Option<Schedule> = sqlx::query_as(
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
         r#"
         UPDATE schedules
         SET is_active = TRUE, next_run_at = $2, updated_at = NOW()
         WHERE id = $1 AND organization_id = $3
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(schedules)
+    ))
     .bind(&id)
     .bind(next_run)
     .bind(&ctx.organization_id)
@@ -699,25 +691,29 @@ pub async fn trigger(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
 ) -> Result<Json<TriggerResponse>, Response> {
+    // Queue scope: firing a schedule is an indirect enqueue into its queue. Out of
+    // the key's scope it does not exist, as for every other call.
+    require_schedule_access(&state, &ctx, &id)
+        .await
+        .map_err(IntoResponse::into_response)?;
     // Get schedule with org check
-    let schedule: Option<Schedule> =
-        sqlx::query_as("SELECT * FROM schedules WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await
-            // Don't expose database error details
-            .map_err(|e| {
-                error!(error = %e, "Failed to get schedule for trigger");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to get schedule").into_response()
-            })?;
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
+        " FROM schedules WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await
+    // Don't expose database error details
+    .map_err(|e| {
+        error!(error = %e, "Failed to get schedule for trigger");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to get schedule").into_response()
+    })?;
 
     let schedule =
         schedule.ok_or_else(|| (StatusCode::NOT_FOUND, "Schedule not found").into_response())?;
-
-    // Queue scope: firing a schedule is an indirect enqueue into schedule.queue_name;
-    // a restricted key must not trigger a schedule targeting a queue outside its scope.
-    require_queue_access(&ctx, &schedule.queue_name).map_err(IntoResponse::into_response)?;
 
     // A schedule stored before queue names were held to the claim rules (length
     // 1-100, no spaces) must not enqueue a job claim will reject.
@@ -818,6 +814,32 @@ pub async fn trigger(
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
+        // With the job, so that no run is missing in the history.
+        sqlx::query(
+            r#"
+            INSERT INTO schedule_runs (id, schedule_id, job_id, status, started_at, completed_at)
+            VALUES (gen_random_uuid()::TEXT, $1, $2, 'completed', $3, $3)
+            "#,
+        )
+        .bind(&id)
+        .bind(&job_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        sqlx::query(
+            r#"
+            UPDATE schedules
+            SET last_run_at = $2, run_count = run_count + 1, updated_at = $2
+            WHERE id = $1 AND organization_id = $3
+            "#,
+        )
+        .bind(&id)
+        .bind(now)
+        .bind(&ctx.organization_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
         check_active_jobs_added(&mut tx, &ctx.organization_id, 1)
             .await
             .map_err(limit_response)?;
@@ -840,51 +862,9 @@ pub async fn trigger(
         return Err(response);
     }
 
-    // Update schedule's last_run_at and run_count
-    sqlx::query(
-        r#"
-        UPDATE schedules
-        SET last_run_at = $2, run_count = run_count + 1, updated_at = $2
-        WHERE id = $1 AND organization_id = $3
-        "#,
-    )
-    .bind(&id)
-    .bind(now)
-    .bind(&ctx.organization_id)
-    .execute(state.db.pool())
-    .await
-    .ok();
-
-    // Record the run in schedule_runs so manual triggers appear in history (the
-    // cron worker records its runs; a manual trigger previously bumped run_count
-    // but wrote no history row, so run_count and history diverged).
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let _ = sqlx::query(
-        r#"
-        INSERT INTO schedule_runs (id, schedule_id, job_id, status, started_at, completed_at)
-        VALUES ($1, $2, $3, 'completed', $4, $4)
-        "#,
-    )
-    .bind(&run_id)
-    .bind(&id)
-    .bind(&job_id)
-    .bind(now)
-    .execute(state.db.pool())
-    .await;
-
     info!(schedule_id = %id, job_id = %job_id, org_id = %ctx.organization_id, "Schedule triggered manually");
 
     // Daily counter already reserved before the insert above — no post-hoc increment here.
-
-    // Publish to Redis to notify workers of new job
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:queue:{}", ctx.organization_id, schedule.queue_name),
-                &job_id,
-            )
-            .await;
-    }
 
     state.outgoing_webhooks.spawn_dispatch(
         ctx.organization_id.clone(),
@@ -896,18 +876,15 @@ pub async fn trigger(
             "queue_name": schedule.queue_name,
         }),
     );
-    state.outgoing_webhooks.spawn_dispatch(
-        ctx.organization_id.clone(),
-        "job.created".to_string(),
-        job_id.clone(),
-        serde_json::json!({
-            "job_id": job_id,
-            "queue_name": schedule.queue_name,
-            "priority": schedule.priority,
-            "status": "pending",
-            "source": "schedule_trigger",
-            "schedule_id": id,
-        }),
+    state.announcer().job_created(
+        &ctx.organization_id,
+        NewJob {
+            id: &job_id,
+            queue_name: &schedule.queue_name,
+            priority: schedule.priority,
+            status: "pending",
+        },
+        JobSource::ScheduleTrigger(&id),
     );
 
     Ok(Json(TriggerResponse {
@@ -972,7 +949,7 @@ pub async fn history(
         FROM schedule_runs sr
         LEFT JOIN jobs j ON j.id = sr.job_id AND j.organization_id = $3
         WHERE sr.schedule_id = $1
-        ORDER BY sr.started_at DESC
+        ORDER BY sr.started_at DESC, sr.id DESC
         LIMIT $2
         "#,
     )

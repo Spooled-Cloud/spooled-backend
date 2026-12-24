@@ -55,6 +55,7 @@ pub struct Metrics {
     pub jobs_processing: IntGauge,
     pub job_duration: Histogram,
     pub job_max_age_seconds: IntGauge,
+    pub pending_deletion_age_seconds: IntGauge,
 
     // API metrics. Labels are bounded: HTTP method (known verbs, else `OTHER`),
     // the matched route template (`/api/v1/jobs/{id}`, `unmatched` for 404s,
@@ -75,14 +76,13 @@ pub struct Metrics {
     pool: Arc<OnceLock<PgPool>>,
 
     // Outgoing webhook delivery, sampled on every scrape like the pool gauges.
-    /// Org webhook events and deliveries dropped because the delivery queue (or
-    /// the webhook's share of it) was full, since start.
+    /// Events for organizations' webhooks that were not stored, since start.
     pub outgoing_webhook_deliveries_dropped: IntCounter,
-    /// Org webhook events and deliveries admitted and not resolved yet.
+    /// Webhook events that are not stored yet.
     pub outgoing_webhook_queue_depth: IntGauge,
-    /// Org webhook requests in flight.
+    /// Webhook requests in flight.
     pub outgoing_webhook_deliveries_in_flight: IntGauge,
-    /// Per-job completion webhooks dropped because their queue was full.
+    /// Completion webhooks of jobs that were not stored, since start.
     pub completion_webhooks_dropped: IntCounter,
     /// Webhook service sampled on every scrape (set once by `AppState::new`).
     outgoing_webhooks: Arc<OnceLock<Arc<OutgoingWebhookService>>>,
@@ -130,6 +130,11 @@ impl Metrics {
             "Age of oldest pending job in seconds",
         )
         .expect("metric creation failed");
+        let pending_deletion_age_seconds = IntGauge::new(
+            "spooled_pending_deletion_age_seconds",
+            "Age of the oldest deletion of a queue or organization that is not finished, in seconds",
+        )
+        .expect("metric creation failed");
 
         // API metrics
         let api_requests_total = IntCounterVec::new(
@@ -170,12 +175,12 @@ impl Metrics {
         // Outgoing webhook delivery
         let outgoing_webhook_deliveries_dropped = IntCounter::new(
             "spooled_outgoing_webhook_deliveries_dropped_total",
-            "Outgoing webhook events and deliveries dropped because the delivery queue was full",
+            "Outgoing webhook events not stored: too many at once, too many waiting for one webhook, or a database error",
         )
         .expect("metric creation failed");
         let outgoing_webhook_queue_depth = IntGauge::new(
             "spooled_outgoing_webhook_queue_depth",
-            "Outgoing webhook events and deliveries queued and not resolved yet",
+            "Outgoing webhook events not stored in the database yet",
         )
         .expect("metric creation failed");
         let outgoing_webhook_deliveries_in_flight = IntGauge::new(
@@ -185,7 +190,7 @@ impl Metrics {
         .expect("metric creation failed");
         let completion_webhooks_dropped = IntCounter::new(
             "spooled_completion_webhooks_dropped_total",
-            "Per-job completion webhooks dropped because their queue was full",
+            "Completion webhooks of jobs not stored: too many at once or waiting, or a database error",
         )
         .expect("metric creation failed");
 
@@ -204,6 +209,9 @@ impl Metrics {
         registry.register(Box::new(job_duration.clone())).unwrap();
         registry
             .register(Box::new(job_max_age_seconds.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(pending_deletion_age_seconds.clone()))
             .unwrap();
         registry
             .register(Box::new(api_requests_total.clone()))
@@ -245,6 +253,7 @@ impl Metrics {
             jobs_processing,
             job_duration,
             job_max_age_seconds,
+            pending_deletion_age_seconds,
             api_requests_total,
             api_request_duration,
             workers_active,
@@ -284,8 +293,7 @@ impl Metrics {
 
     /// Refresh the webhook delivery series. The drop counts are monotonic
     /// counts kept by the service, so each counter advances by what its count
-    /// gained since the last scrape. The completion-webhook count is
-    /// process-wide and sampled even without an attached service.
+    /// gained since the last scrape.
     fn sample_outgoing_webhooks(&self) {
         fn advance(counter: &IntCounter, total: u64) {
             let seen = counter.get();
@@ -298,15 +306,15 @@ impl Metrics {
                 &self.outgoing_webhook_deliveries_dropped,
                 service.deliveries_dropped(),
             );
+            advance(
+                &self.completion_webhooks_dropped,
+                service.completions_dropped(),
+            );
             self.outgoing_webhook_queue_depth
                 .set(i64::try_from(service.deliveries_queued()).unwrap_or(i64::MAX));
             self.outgoing_webhook_deliveries_in_flight
                 .set(i64::try_from(service.deliveries_in_flight()).unwrap_or(i64::MAX));
         }
-        advance(
-            &self.completion_webhooks_dropped,
-            crate::outgoing_webhooks::service::completion_webhooks_dropped(),
-        );
     }
 
     /// Refresh every series sampled at scrape time.

@@ -1,31 +1,49 @@
+//! Outgoing webhooks: an event is stored as one delivery for each webhook that
+//! wants it, and the servers send what is stored.
+//!
+//! `outgoing_webhook_deliveries` is the queue. A row waits while `next_attempt_at`
+//! is set, and is due when that time has come. A server takes a due row by
+//! stamping `retry_claimed_at` and raising `retry_claim_token`, sends it, and
+//! writes the outcome only if the token is still its own. So two servers never
+//! send one attempt at the same time, and a restart loses nothing: what a dead
+//! server had taken is due again after two minutes. The receiver may have
+//! got that attempt, so a delivery arrives at least once, always with the same id.
+//!
+//! The webhook a job carries (`completion_webhook`) goes the same way. Its row has
+//! no `webhook_id` but the URL itself, and nobody can read it: it is deleted when
+//! it is settled.
+
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Client;
-use sha2::Sha256;
-use sqlx::{Pool, Postgres};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, warn};
 
 use super::events;
 use super::format::body_for;
-use crate::models::{OutgoingWebhook, WebhookFormat};
+use crate::models::WebhookFormat;
 use crate::security::{
     build_outbound_http_client, validate_webhook_url as validate_url_ssrf, UrlValidationOptions,
 };
 
-/// Consecutive failed deliveries after which a webhook is auto-disabled.
-///
-/// Without this, a webhook pointing at a permanently dead host is retried at full
-/// rate forever: `failure_count` was recorded but never read by anything.
+/// Failed deliveries in a row after which a webhook may be switched off. They must
+/// span [`AUTO_DISABLE_HOURS`] too: twenty events fail within seconds when a busy
+/// receiver restarts.
 pub const AUTO_DISABLE_FAILURE_THRESHOLD: i32 = 20;
 
-/// `last_status` written when the breaker trips, so the user can tell an
-/// auto-disable apart from a manual one.
+/// How long the failures of [`AUTO_DISABLE_FAILURE_THRESHOLD`] must have lasted.
+pub const AUTO_DISABLE_HOURS: i32 = 24;
+
+/// `last_status` of a webhook that was switched off, so the user can tell it from
+/// one they disabled.
 pub const AUTO_DISABLED_STATUS: &str = "auto_disabled";
 
 /// Bytes of the receiver's answer kept in a delivery's `response_body`.
@@ -34,25 +52,42 @@ pub const MAX_STORED_RESPONSE_BODY_BYTES: usize = 1024;
 /// Characters of error text kept in a delivery's `error`.
 const MAX_STORED_ERROR_CHARS: usize = 1024;
 
-/// Upper bound on consumers, whatever the configuration says: each one is a
-/// task, and the setting used to size a semaphore, where a huge value was free.
-const MAX_CONSUMERS: usize = 1024;
+/// Upper bound on requests in flight, whatever the configuration says.
+const MAX_SENDERS: usize = 1024;
 
-/// Upper bound on the queue (one channel slot and one semaphore permit each).
+/// Upper bound on the events that wait in memory to be stored.
 const MAX_QUEUE_CAPACITY: usize = 1 << 20;
 
-/// Lane-map size past which lanes with nothing admitted are forgotten.
-const LANE_PRUNE_THRESHOLD: usize = 1024;
+/// Deliveries one webhook (or one organization's jobs) may have waiting. Past it
+/// new ones are dropped: a dead receiver would fill the disk for a day.
+pub const MAX_WAITING_DELIVERIES: i64 = 10_000;
 
-/// User agents, kept distinct now that both kinds share one client.
+/// Tasks that store events. A burst must not take the connections that requests
+/// are waiting for.
+const STORING_TASKS: usize = 4;
+
+/// Seconds to wait after the failed attempts 1 to 4: five attempts in 31 minutes.
+/// The first retry comes soon for a receiver that restarts.
+const RETRY_DELAYS_SECS: [u32; 4] = [10, 60, 300, 1500];
+
+/// The wait after every later attempt, where the settings allow more than five.
+const LATER_RETRY_DELAY_SECS: u32 = 3600;
+
+/// How often a server looks for retries that are due and for deliveries that
+/// another server left behind. Its own new ones it knows about at once.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// How often deliveries are closed that nobody wants any more.
+const CLOSE_UNWANTED_EVERY: Duration = Duration::from_secs(60);
+
+/// User agents of the two kinds.
 const ORG_WEBHOOK_USER_AGENT: &str = "Spooled-OutgoingWebhook/1.0";
 const COMPLETION_WEBHOOK_USER_AGENT: &str = "Spooled-CompletionWebhook/1.0";
 
 /// Manual retries stop here. The HTTP handler reports the same cap.
 pub const MAX_MANUAL_RETRY_ATTEMPTS: i32 = 10;
 
-/// A manual retry lost the claim to another retry of the same delivery.
-/// The loser does not send and does not write the delivery row.
+/// A delivery is being sent at this moment, so a manual retry does not send it.
 #[derive(Debug)]
 pub struct RetryInProgress;
 
@@ -64,149 +99,357 @@ impl std::fmt::Display for RetryInProgress {
 
 impl std::error::Error for RetryInProgress {}
 
-/// Claim held across one outbound request. The outcome write must present the
-/// same token, so a retry that lost the race cannot overwrite the row.
-#[derive(Clone, Copy)]
-struct DeliveryClaim {
-    attempts: i32,
-    token: i64,
+/// Whether nobody is sending the row `d`. Two minutes are well past the 10 seconds
+/// that a request may take: the server that took it is gone.
+macro_rules! is_free {
+    () => {
+        "(d.retry_claimed_at IS NULL OR d.retry_claimed_at < NOW() - INTERVAL '2 minutes')"
+    };
 }
 
-/// Bounds on outgoing deliveries.
+/// Whether the row `d` is due and nobody is sending it.
+macro_rules! is_due {
+    () => {
+        concat!(
+            "d.next_attempt_at <= NOW() AND d.status <> 'success' AND ",
+            is_free!()
+        )
+    };
+}
+
+/// Take a delivery `d` for sending, and what a request needs from it and from its
+/// webhook `w`. The current URL, secret and format apply to every attempt.
+macro_rules! taken {
+    () => {
+        "RETURNING d.id, d.webhook_id, COALESCE(d.webhook_id, d.organization_id) AS lane, \
+                   d.event, d.payload, d.created_at, d.attempts, d.manual_attempts, \
+                   d.retry_claim_token, COALESCE(w.url, d.url) AS url, \
+                   COALESCE(w.secret, d.secret) AS secret, w.format"
+    };
+}
+
+/// Take up to `$1` due deliveries. `$2` and `$3`: the lanes with requests in
+/// flight here, and how many. `$4`: how many a lane may have.
 ///
-/// Every delivery (one event for one webhook) is admitted into a bounded queue
-/// and worked by a fixed set of consumers. The queue bound keeps a failing or
-/// black-holing endpoint from turning into unbounded tasks and payload copies;
-/// the per-webhook bounds keep one such endpoint from taking every consumer, or
-/// every queue slot, from the other tenants.
+/// A lane is a webhook, or the jobs of one organization. `lanes` steps through the
+/// index from one lane with waiting deliveries to the next, so a long backlog of
+/// one costs nothing. The lane with the fewest requests in flight comes first:
+/// by time alone, a few receivers that never answer would keep everybody waiting
+/// until their backlogs are done.
+const TAKE_DUE_SQL: &str = concat!(
+    r#"
+    WITH RECURSIVE lanes AS (
+        (SELECT COALESCE(webhook_id, organization_id) AS lane
+         FROM outgoing_webhook_deliveries
+         WHERE next_attempt_at IS NOT NULL
+         ORDER BY COALESCE(webhook_id, organization_id)
+         LIMIT 1)
+        UNION ALL
+        SELECT (SELECT COALESCE(d.webhook_id, d.organization_id)
+                FROM outgoing_webhook_deliveries d
+                WHERE d.next_attempt_at IS NOT NULL
+                  AND COALESCE(d.webhook_id, d.organization_id) > lanes.lane
+                ORDER BY COALESCE(d.webhook_id, d.organization_id)
+                LIMIT 1)
+        FROM lanes
+        WHERE lanes.lane IS NOT NULL
+    ),
+    due AS MATERIALIZED (
+        SELECT next.id
+        FROM lanes
+        LEFT JOIN outgoing_webhooks w ON w.id = lanes.lane
+        LEFT JOIN UNNEST($2::TEXT[], $3::INT[]) AS busy(lane, requests) ON busy.lane = lanes.lane
+        CROSS JOIN LATERAL (
+            SELECT d.id, d.next_attempt_at
+            FROM outgoing_webhook_deliveries d
+            WHERE COALESCE(d.webhook_id, d.organization_id) = lanes.lane
+              AND (w.id IS NULL OR (w.enabled AND d.event = ANY(w.events)))
+              AND "#,
+    is_due!(),
+    r#"
+            ORDER BY d.next_attempt_at
+            LIMIT GREATEST($4 - COALESCE(busy.requests, 0), 0)
+        ) next
+        ORDER BY COALESCE(busy.requests, 0)
+                 + ROW_NUMBER() OVER (PARTITION BY lanes.lane ORDER BY next.next_attempt_at),
+                 random()
+        LIMIT $1
+    ),
+    free AS MATERIALIZED (
+        SELECT d.id, d.webhook_id
+        FROM outgoing_webhook_deliveries d
+        WHERE d.id IN (SELECT id FROM due) AND "#,
+    is_due!(),
+    r#"
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE outgoing_webhook_deliveries d
+    SET attempts = d.attempts + 1,
+        retry_claim_token = d.retry_claim_token + 1,
+        retry_claimed_at = NOW()
+    FROM free
+    LEFT JOIN outgoing_webhooks w ON w.id = free.webhook_id
+    WHERE d.id = free.id
+    "#,
+    taken!()
+);
+
+/// Take one delivery for a manual retry, due or not. The attempts the server
+/// still plans stay planned.
+const TAKE_ONE_SQL: &str = concat!(
+    r#"
+    UPDATE outgoing_webhook_deliveries d
+    SET attempts = d.attempts + 1,
+        manual_attempts = d.manual_attempts + 1,
+        retry_claim_token = d.retry_claim_token + 1,
+        retry_claimed_at = NOW()
+    FROM outgoing_webhooks w
+    WHERE d.id = $1
+      AND w.id = d.webhook_id
+      AND d.status <> 'success'
+      AND d.attempts < $2
+      AND "#,
+    is_free!(),
+    " ",
+    taken!()
+);
+
+/// Close the waiting deliveries of webhooks that were disabled, or that no longer
+/// subscribe to the event. They can be retried by hand.
+const CLOSE_UNWANTED_SQL: &str = concat!(
+    r#"
+    UPDATE outgoing_webhook_deliveries d
+    SET status = CASE WHEN d.status = 'success' THEN d.status ELSE 'failed' END,
+        error = CASE WHEN d.status = 'success' THEN d.error
+                     ELSE COALESCE(d.error, 'Not sent: the webhook was disabled or no longer subscribes to this event')
+                END,
+        next_attempt_at = NULL
+    FROM outgoing_webhooks w
+    WHERE w.id = d.webhook_id
+      AND d.next_attempt_at IS NOT NULL
+      AND (NOT w.enabled OR NOT d.event = ANY(w.events))
+      AND "#,
+    is_free!()
+);
+
+/// Bounds on outgoing deliveries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryLimits {
-    /// Consumers, and outbound requests in flight process-wide.
+    /// Requests in flight in this process.
     pub max_concurrent: usize,
-    /// Events and deliveries admitted but not resolved yet: queued, waiting for
-    /// their webhook's turn, or sleeping before a retry. Past this, new ones are
-    /// dropped and counted ([`OutgoingWebhookService::deliveries_dropped`]).
+    /// Events that wait in memory to be stored. Past this, new ones are dropped
+    /// and counted ([`OutgoingWebhookService::deliveries_dropped`]).
     pub queue_capacity: usize,
-    /// Requests in flight to one webhook.
+    /// Requests in flight to one webhook, or for the jobs of one organization.
     pub per_webhook_concurrency: usize,
-    /// Deliveries one webhook may have admitted at once.
-    pub per_webhook_queue: usize,
 }
 
 impl DeliveryLimits {
-    /// Limits derived from `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES`: a queue
-    /// of 16 deliveries per slot, and one webhook gets at most a quarter of the
-    /// slots and a quarter of the queue.
+    /// Limits derived from `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES`: room for
+    /// 16 events per request slot, and one webhook gets at most a quarter of the
+    /// slots.
     pub fn from_concurrency(max_concurrent: usize) -> Self {
-        let max_concurrent = max_concurrent.clamp(1, MAX_CONSUMERS);
-        let queue_capacity = max_concurrent * 16;
+        let max_concurrent = max_concurrent.clamp(1, MAX_SENDERS);
         Self {
             max_concurrent,
-            queue_capacity,
+            queue_capacity: max_concurrent * 16,
             per_webhook_concurrency: (max_concurrent / 4).max(1),
-            per_webhook_queue: (queue_capacity / 4).max(1),
         }
     }
 
     fn normalized(self) -> Self {
-        let max_concurrent = self.max_concurrent.clamp(1, MAX_CONSUMERS);
-        let queue_capacity = self.queue_capacity.clamp(1, MAX_QUEUE_CAPACITY);
+        let max_concurrent = self.max_concurrent.clamp(1, MAX_SENDERS);
         Self {
             max_concurrent,
-            queue_capacity,
+            queue_capacity: self.queue_capacity.clamp(1, MAX_QUEUE_CAPACITY),
             per_webhook_concurrency: self.per_webhook_concurrency.clamp(1, max_concurrent),
-            per_webhook_queue: self.per_webhook_queue.clamp(1, queue_capacity),
         }
     }
 }
 
-/// Org-configured outgoing webhooks: a bounded delivery queue worked by a fixed
-/// set of consumers (see [`DeliveryLimits`]).
-///
-/// It replaces one spawned task per event, each parked on a global semaphore
-/// with its own payload copy and a webhook list read before the wait: a failing
-/// endpoint grew that pile without bound, kept being called after the breaker
-/// disabled it, and held the global slots through its backoff sleeps, so every
-/// other tenant's deliveries queued behind it.
+/// Stores events and sends the deliveries they become (see the module's text).
 #[derive(Clone)]
 pub struct OutgoingWebhookService {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    pool: Pool<Postgres>,
+    pool: PgPool,
     client: Client,
     max_attempts: i32,
     limits: DeliveryLimits,
-    /// Outbound requests in flight. Consumers and manual retries hold a slot
-    /// for the request itself only, never across a backoff sleep. Per-job
-    /// completion webhooks have their own pool (see [`CompletionGate`]).
-    delivery_slots: Arc<Semaphore>,
-    /// One permit per admitted event or delivery: the queue bound. A permit
-    /// travels with its item until the delivery resolves.
-    admission: Arc<Semaphore>,
-    /// As large as `admission`, and every item in it holds a permit, so a send
-    /// never finds it full.
-    queue_tx: mpsc::Sender<Work>,
-    queue_rx: tokio::sync::Mutex<mpsc::Receiver<Work>>,
-    /// Consumers start on first use (a runtime is guaranteed there, not in `new`).
-    consumers: OnceLock<()>,
-    lanes: Mutex<HashMap<String, Arc<Lane>>>,
-    dropped: AtomicU64,
-}
-
-/// Per-webhook bounds (per-org ones for completion webhooks).
-struct Lane {
-    /// Requests in flight to this webhook (or for this org).
+    /// Requests in flight, manual retries and tests included. Nothing holds a slot
+    /// while it waits for a retry.
     slots: Arc<Semaphore>,
-    /// This webhook's (or org's) share of the queue.
-    share: Arc<Semaphore>,
+    /// Requests in flight by lane (see [`TAKE_DUE_SQL`]).
+    busy: Mutex<HashMap<String, i32>>,
+    /// One permit for each event that is not stored yet.
+    room: Arc<Semaphore>,
+    /// As large as `room`, and every event in it holds a permit, so a send never
+    /// finds it full.
+    queue_tx: mpsc::Sender<Queued>,
+    queue_rx: tokio::sync::Mutex<mpsc::Receiver<Queued>>,
+    /// Something is due, or a slot is free again.
+    wake: Notify,
+    stopping: AtomicBool,
+    /// The tasks start on first use: a runtime is guaranteed there, not in `new`.
+    started: OnceLock<()>,
+    dropped: AtomicU64,
+    completions_dropped: AtomicU64,
 }
 
-enum Work {
-    /// An event not matched to webhooks yet (from `spawn_dispatch`).
-    Event {
+/// An event on its way into the table.
+struct Queued {
+    event: Event,
+    _room: OwnedSemaphorePermit,
+}
+
+/// Something that happened, and who hears of it.
+pub(crate) struct Event {
+    /// The ids of the deliveries follow from it, so storing the event twice, after
+    /// an answer that was lost, stores one delivery.
+    id: uuid::Uuid,
+    organization_id: String,
+    name: String,
+    resource_id: String,
+    data: Value,
+    created_at: DateTime<Utc>,
+    /// The webhook of the job itself; `None`: the organization's webhooks.
+    completion: Option<CompletionTarget>,
+}
+
+struct CompletionTarget {
+    url: String,
+    secret: Option<String>,
+}
+
+impl Event {
+    pub(crate) fn new(
         organization_id: String,
-        event: String,
+        name: String,
         resource_id: String,
-        payload: serde_json::Value,
-        admission: OwnedSemaphorePermit,
-    },
-    /// One event for one webhook.
-    Delivery(Box<Delivery>),
+        data: Value,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            organization_id,
+            name,
+            resource_id,
+            data,
+            created_at: Utc::now(),
+            completion: None,
+        }
+    }
+
+    /// The event this one implies ([`events::implied_event`]: a dead-lettering
+    /// `job.failed` is also a `job.deadlettered`), with the same data.
+    fn implied(&self) -> Option<Self> {
+        let implied = events::implied_event(&self.name, &self.data)?;
+        Some(Self::new(
+            self.organization_id.clone(),
+            implied.to_string(),
+            self.resource_id.clone(),
+            self.data.clone(),
+        ))
+    }
+
+    /// The id of the delivery to one webhook.
+    fn delivery_id(&self, webhook_id: &str) -> uuid::Uuid {
+        let digest = Sha256::new()
+            .chain_update(self.id.as_bytes())
+            .chain_update(webhook_id)
+            .finalize();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_random_bytes(bytes).into_uuid()
+    }
+
+    fn envelope(&self, delivery_id: uuid::Uuid) -> Value {
+        json!({
+            "id": delivery_id,
+            "event": self.name,
+            "created_at": self.created_at,
+            "data": self.data,
+        })
+    }
 }
 
-struct Delivery {
-    /// The webhook as of fan-out; re-read before every attempt.
-    webhook: OutgoingWebhook,
-    /// The signed envelope (`id`/`event`/`created_at`/`data`), same on every attempt.
-    body: serde_json::Value,
-    attempt: i32,
-    lane: Arc<Lane>,
-    /// The webhook's request slot, once granted.
-    lane_slot: Option<OwnedSemaphorePermit>,
-    _share: OwnedSemaphorePermit,
-    _admission: OwnedSemaphorePermit,
+/// A delivery this server is about to send.
+#[derive(sqlx::FromRow)]
+struct Taken {
+    id: String,
+    webhook_id: Option<String>,
+    lane: String,
+    event: String,
+    payload: Value,
+    created_at: DateTime<Utc>,
+    attempts: i32,
+    manual_attempts: i32,
+    retry_claim_token: i64,
+    url: Option<String>,
+    secret: Option<String>,
+    format: Option<String>,
 }
 
-/// Result of one delivery attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attempt {
-    Delivered,
-    /// Transport error or non-2xx answer: worth retrying.
-    Failed,
-    /// The URL fails the SSRF policy, so retrying cannot help. Still a failed
-    /// delivery for the breaker, or such a webhook would never auto-disable.
-    Rejected,
-    /// This attempt held the claim, the POST failed, and the row write failed.
-    /// The claim was released. Retry; do not count the attempt as recorded.
-    Released,
-    /// Another retry owns this delivery. Do not send, write, or count it.
-    Superseded,
+impl Taken {
+    /// What is stored is the envelope. Very old rows have only its `data`.
+    fn envelope(&self) -> Value {
+        if self.payload.get("event").is_some() && self.payload.get("data").is_some() {
+            return self.payload.clone();
+        }
+        json!({
+            "id": self.id,
+            "event": self.event,
+            "created_at": self.created_at,
+            "data": self.payload,
+        })
+    }
+}
+
+/// What came of one attempt.
+struct Outcome {
+    /// `None` when no response arrived.
+    status_code: Option<i32>,
+    /// The start of the receiver's answer.
+    response_body: Option<String>,
+    /// Why it failed; `None`: delivered.
+    error: Option<String>,
+    /// The URL or the secret cannot be used, so trying again cannot help.
+    hopeless: bool,
+}
+
+impl Outcome {
+    fn failed(text: String) -> Self {
+        Self {
+            status_code: None,
+            response_body: None,
+            error: Some(clean_text(text, MAX_STORED_ERROR_CHARS)),
+            hopeless: false,
+        }
+    }
+
+    fn hopeless(text: String) -> Self {
+        Self {
+            hopeless: true,
+            ..Self::failed(text)
+        }
+    }
+
+    fn delivered(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// The wait after the `made`th automatic attempt has failed.
+fn retry_delay_secs(made: i32) -> u32 {
+    usize::try_from(made - 1)
+        .ok()
+        .and_then(|index| RETRY_DELAYS_SECS.get(index).copied())
+        .unwrap_or(LATER_RETRY_DELAY_SECS)
 }
 
 impl OutgoingWebhookService {
-    pub fn new(pool: Pool<Postgres>, max_attempts: i32, max_concurrent_deliveries: usize) -> Self {
+    pub fn new(pool: PgPool, max_attempts: i32, max_concurrent_deliveries: usize) -> Self {
         Self::with_limits(
             pool,
             max_attempts,
@@ -214,7 +457,7 @@ impl OutgoingWebhookService {
         )
     }
 
-    pub fn with_limits(pool: Pool<Postgres>, max_attempts: i32, limits: DeliveryLimits) -> Self {
+    pub fn with_limits(pool: PgPool, max_attempts: i32, limits: DeliveryLimits) -> Self {
         let limits = limits.normalized();
         // SECURITY: Never fall back to a default client. A default client may have no timeouts
         // and will follow redirects, increasing SSRF/DoS risk.
@@ -223,13 +466,6 @@ impl OutgoingWebhookService {
             Duration::from_secs(5),
             ORG_WEBHOOK_USER_AGENT,
         );
-        let delivery_slots = Arc::new(Semaphore::new(limits.max_concurrent));
-        // Per-job completion webhooks have no handle on this service, so the
-        // first one built (AppState's, in production) lends them its client
-        // (one connection pool) and its limits. Not its slots: consumers wait
-        // on those inline, so a tenant's completion backlog queued there would
-        // stall every tenant's org-webhook deliveries.
-        let _ = COMPLETION_GATE.set(CompletionGate::new(client.clone(), limits));
         let (queue_tx, queue_rx) = mpsc::channel(limits.queue_capacity);
         Self {
             inner: Arc::new(Inner {
@@ -237,13 +473,16 @@ impl OutgoingWebhookService {
                 client,
                 max_attempts: max_attempts.max(1),
                 limits,
-                delivery_slots,
-                admission: Arc::new(Semaphore::new(limits.queue_capacity)),
+                slots: Arc::new(Semaphore::new(limits.max_concurrent)),
+                busy: Mutex::new(HashMap::new()),
+                room: Arc::new(Semaphore::new(limits.queue_capacity)),
                 queue_tx,
                 queue_rx: tokio::sync::Mutex::new(queue_rx),
-                consumers: OnceLock::new(),
-                lanes: Mutex::new(HashMap::new()),
+                wake: Notify::new(),
+                stopping: AtomicBool::new(false),
+                started: OnceLock::new(),
                 dropped: AtomicU64::new(0),
+                completions_dropped: AtomicU64::new(0),
             }),
         }
     }
@@ -252,1004 +491,753 @@ impl OutgoingWebhookService {
         self.inner.limits
     }
 
-    /// Requests holding a slot. Exposed for metrics/diagnostics.
+    /// Requests in flight.
     pub fn deliveries_in_flight(&self) -> usize {
         self.inner
             .limits
             .max_concurrent
-            .saturating_sub(self.inner.delivery_slots.available_permits())
+            .saturating_sub(self.inner.slots.available_permits())
     }
 
-    /// Events and deliveries admitted and not resolved yet.
+    /// Events that are not stored yet.
     pub fn deliveries_queued(&self) -> usize {
         self.inner
             .limits
             .queue_capacity
-            .saturating_sub(self.inner.admission.available_permits())
+            .saturating_sub(self.inner.room.available_permits())
     }
 
-    /// Events and deliveries dropped because the queue (or the webhook's share
-    /// of it) was full, since start.
+    /// Events and deliveries for organizations' webhooks that were dropped, since
+    /// start: too many events at once, a webhook with too many waiting, or a
+    /// database that could not store them.
     pub fn deliveries_dropped(&self) -> u64 {
         self.inner.dropped.load(Ordering::Relaxed)
     }
 
-    /// Best-effort fire-and-forget dispatch used by REST/gRPC handlers.
+    /// The same for the webhooks that jobs carry.
+    pub fn completions_dropped(&self) -> u64 {
+        self.inner.completions_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Send what is waiting, from before this start too. The first event starts it
+    /// as well.
+    pub fn start(&self) {
+        self.inner.ensure_started();
+    }
+
+    /// Take no more deliveries. They stay stored for the next server.
+    pub fn stop_sending(&self) {
+        self.inner.stopping.store(true, Ordering::SeqCst);
+        self.inner.wake.notify_one();
+    }
+
+    /// Wait until every event is stored and no request is in flight. For the end of
+    /// the process, after [`Self::stop_sending`].
+    pub async fn finish(&self) {
+        let all = |permits: usize| u32::try_from(permits).unwrap_or(u32::MAX);
+        let (inner, limits) = (&self.inner, self.inner.limits);
+        let _stored = inner.room.acquire_many(all(limits.queue_capacity)).await;
+        let _sent = inner.slots.acquire_many(all(limits.max_concurrent)).await;
+    }
+
+    /// Tell an organization's webhooks of an event.
     ///
-    /// Never blocks and never spawns: the event is queued for the consumers,
-    /// or dropped (and counted) when the queue is full. An event that implies
-    /// another ([`events::implied_event`]: a dead-lettering `job.failed` is
-    /// also a `job.deadlettered`) queues that one too, with the same data.
+    /// Never blocks: the event waits in memory for the moment it takes to store it,
+    /// or is dropped (and counted) when too many are waiting.
     pub fn spawn_dispatch(
-        self: &Arc<Self>,
+        &self,
         organization_id: String,
         event: String,
         resource_id: String,
-        payload: serde_json::Value,
+        payload: Value,
     ) {
-        // The event itself first: with the queue nearly full, the one callers
-        // always had wins the last slot.
-        let implied = events::implied_event(&event, &payload).map(|implied| {
-            (
-                implied.to_string(),
-                organization_id.clone(),
-                resource_id.clone(),
-                payload.clone(),
-            )
-        });
-        self.queue_event(organization_id, event, resource_id, payload);
-        if let Some((implied, organization_id, resource_id, payload)) = implied {
-            self.queue_event(organization_id, implied, resource_id, payload);
+        let event = Event::new(organization_id, event, resource_id, payload);
+        let implied = event.implied();
+        self.inner.queue(event);
+        if let Some(implied) = implied {
+            self.inner.queue(implied);
         }
     }
 
-    fn queue_event(
-        self: &Arc<Self>,
-        organization_id: String,
+    /// Tell the URL a job carries (`completion_webhook`) that the job has ended.
+    /// Signed like the organization's webhooks when there is a secret.
+    pub fn spawn_completion(
+        &self,
+        organization_id: &str,
+        url: String,
         event: String,
-        resource_id: String,
-        payload: serde_json::Value,
+        payload: Value,
+        secret: Option<String>,
     ) {
-        let Ok(admission) = Arc::clone(&self.inner.admission).try_acquire_owned() else {
-            self.inner
-                .note_drop("delivery queue full", &organization_id, &event, None);
-            return;
-        };
-        self.inner.enqueue(Work::Event {
-            organization_id,
-            event,
-            resource_id,
-            payload,
-            admission,
-        });
+        let mut event = Event::new(organization_id.to_string(), event, String::new(), payload);
+        event.completion = Some(CompletionTarget { url, secret });
+        self.inner.queue(event);
     }
 
-    /// Queue one delivery per matching webhook (and per webhook matching the
-    /// event it implies, as in [`Self::spawn_dispatch`]). Returns once they are
-    /// queued, not delivered.
+    /// Store an event for an organization's webhooks and return when that is done.
     pub async fn dispatch_event(
         &self,
         event: String,
         resource_id: &str,
-        payload: serde_json::Value,
+        payload: Value,
         organization_id: &str,
     ) -> Result<()> {
-        let implied = events::implied_event(&event, &payload).map(|i| (i, payload.clone()));
-        self.inner
-            .fan_out(&event, resource_id, payload, organization_id, None)
-            .await?;
-        if let Some((implied, payload)) = implied {
-            self.inner
-                .fan_out(implied, resource_id, payload, organization_id, None)
-                .await?;
+        let event = Event::new(
+            organization_id.to_string(),
+            event,
+            resource_id.to_string(),
+            payload,
+        );
+        let mut conn = self.inner.pool.acquire().await?;
+        self.store(&mut conn, &event).await?;
+        drop(conn);
+        self.wake();
+        Ok(())
+    }
+
+    /// Store an event, and the one it implies, on the caller's connection. Call
+    /// [`Self::wake`] when the transaction is committed.
+    pub(crate) async fn store(
+        &self,
+        conn: &mut PgConnection,
+        event: &Event,
+    ) -> Result<(), sqlx::Error> {
+        self.inner.store(conn, event).await?;
+        if let Some(implied) = event.implied() {
+            self.inner.store(conn, &implied).await?;
         }
         Ok(())
     }
 
+    /// Look for due deliveries now.
+    pub(crate) fn wake(&self) {
+        self.inner.ensure_started();
+        self.inner.wake.notify_one();
+    }
+
+    /// Send a delivery now, whatever is planned for it. `Ok(true)`: it is delivered.
     pub async fn retry_delivery(&self, delivery_id: uuid::Uuid) -> Result<bool> {
-        // Fetch delivery details using runtime query (no compile-time check)
-        let row = sqlx::query(
-            r#"
-            SELECT d.webhook_id, d.event, d.status, d.payload, d.attempts, d.created_at,
-                   w.url, w.secret, w.format
-            FROM outgoing_webhook_deliveries d
-            JOIN outgoing_webhooks w ON d.webhook_id = w.id
-            WHERE d.id = $1
-            "#,
-        )
-        .bind(delivery_id.to_string())
-        .fetch_optional(&self.inner.pool)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Delivery not found"))?;
-
-        use sqlx::Row;
-        let status: String = row.get("status");
-        if status == "success" {
-            return Ok(true);
-        }
-
-        let webhook = OutgoingWebhook {
-            id: row.get("webhook_id"),
-            organization_id: String::new(), // Not needed for delivery
-            url: row.get("url"),
-            secret: row.get("secret"),
-            events: vec![], // Not needed
-            // The webhook's current format: the stored payload is the
-            // envelope, rendered again for this attempt.
-            format: row.get("format"),
-            enabled: true,
-            failure_count: 0,
-            last_triggered_at: None,
-            last_status: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            name: String::new(),
-        };
-
-        let payload: serde_json::Value = row.get("payload");
-        let event: String = row.get("event");
-        let created_at: chrono::DateTime<Utc> = row.get("created_at");
-        let attempts: i32 = row.get("attempts");
-
-        // Deliveries store the full signed envelope (`id`/`event`/`data`). Older
-        // rows may only have the inner `data` object — wrap those for retry.
-        let body = if payload.get("event").is_some() && payload.get("data").is_some() {
-            let mut envelope = payload;
-            envelope["id"] = serde_json::json!(delivery_id);
-            envelope
-        } else {
-            serde_json::json!({
-                "id": delivery_id,
-                "event": event,
-                "created_at": created_at,
-                "data": payload,
-            })
-        };
-
-        // Claim before sending. The automatic retry of this row may already be
-        // in its backoff sleep; without the claim both POSTs run and both write
-        // the delivery. A miss means that other retry owns it (or the attempt
-        // cap was crossed). A success that landed since the read is not an error.
-        let claim = match self
-            .inner
-            .claim_retry(
-                &delivery_id.to_string(),
-                attempts,
-                Some(MAX_MANUAL_RETRY_ATTEMPTS),
-            )
-            .await?
-        {
-            Some(claim) => claim,
-            None => {
-                let status: Option<String> = sqlx::query_scalar(
-                    "SELECT status FROM outgoing_webhook_deliveries WHERE id = $1",
-                )
-                .bind(delivery_id.to_string())
-                .fetch_optional(&self.inner.pool)
-                .await?;
-                if status.as_deref() == Some("success") {
-                    return Ok(true);
-                }
-                return Err(RetryInProgress.into());
-            }
-        };
-
-        // A manual retry is a real outbound request, so it must occupy a
-        // delivery slot like any other — otherwise the cap is not process-wide
-        // and the retry endpoint becomes an unmetered path to the same
-        // exhaustion the slots exist to prevent.
-        let slot = self
-            .inner
-            .delivery_slots
-            .acquire()
+        let inner = Arc::clone(&self.inner);
+        // The slot first: a wait for one must not hold the delivery.
+        let slot = Arc::clone(&inner.slots)
+            .acquire_owned()
             .await
-            .context("Outgoing webhook delivery semaphore closed")?;
-        let outcome = self
-            .inner
-            .try_deliver(&webhook, &body, claim.attempts, Some(claim))
-            .await;
-        drop(slot);
-        // Superseded: another retry owns the row. Released: this retry's row
-        // write failed and the claim was cleared, so the caller may try again
-        // but this call did not record an outcome.
-        if matches!(outcome, Attempt::Superseded | Attempt::Released) {
-            return Err(RetryInProgress.into());
-        }
+            .context("Outgoing webhooks have stopped")?;
+        let taken: Option<Taken> = sqlx::query_as(TAKE_ONE_SQL)
+            .bind(delivery_id.to_string())
+            .bind(MAX_MANUAL_RETRY_ATTEMPTS)
+            .fetch_optional(&inner.pool)
+            .await?;
+        let Some(taken) = taken else {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM outgoing_webhook_deliveries WHERE id = $1")
+                    .bind(delivery_id.to_string())
+                    .fetch_optional(&inner.pool)
+                    .await?;
+            return match status.as_deref() {
+                None => Err(anyhow::anyhow!("Delivery not found")),
+                Some("success") => Ok(true),
+                Some(_) => Err(RetryInProgress.into()),
+            };
+        };
+        // On its own task: a client that hangs up must not leave the delivery
+        // taken and without an outcome.
+        let sent = tokio::spawn(async move {
+            let _slot = slot;
+            inner.deliver(&taken, true).await
+        });
+        sent.await.context("The delivery was not finished")
+    }
 
-        let delivered = outcome == Attempt::Delivered;
-        // A manual retry is a delivery too: a success here must clear the
-        // failure streak, otherwise a webhook the user just fixed stays one
-        // failure away from the auto-disable breaker.
-        self.inner
-            .record_delivery_outcome(&webhook.id, delivered)
-            .await;
-        Ok(delivered)
+    /// A request slot, for the test of a webhook.
+    pub(crate) async fn request_slot(&self) -> Result<OwnedSemaphorePermit> {
+        Arc::clone(&self.inner.slots)
+            .acquire_owned()
+            .await
+            .context("Outgoing webhooks have stopped")
     }
 }
 
 impl Inner {
-    fn enqueue(self: &Arc<Self>, work: Work) {
-        self.ensure_consumers();
-        // Cannot fail while the invariant on `queue_tx` holds; never block a
-        // caller over it if it somehow does.
-        if let Err(e) = self.queue_tx.try_send(work) {
-            let (organization_id, event, webhook_id) = match e.into_inner() {
-                Work::Event {
-                    organization_id,
-                    event,
-                    ..
-                } => (organization_id, event, None),
-                Work::Delivery(d) => (
-                    d.webhook.organization_id,
-                    d.body["event"].as_str().unwrap_or_default().to_string(),
-                    Some(d.webhook.id),
-                ),
-            };
-            self.note_drop(
-                "delivery queue closed or full",
-                &organization_id,
-                &event,
-                webhook_id.as_deref(),
-            );
+    fn ensure_started(self: &Arc<Self>) {
+        self.started.get_or_init(|| {
+            for _ in 0..STORING_TASKS {
+                let inner = Arc::clone(self);
+                tokio::spawn(keep_running("event store", move || {
+                    Arc::clone(&inner).store_events()
+                }));
+            }
+            let inner = Arc::clone(self);
+            tokio::spawn(keep_running("sender", move || {
+                Arc::clone(&inner).send_due()
+            }));
+        });
+    }
+
+    fn queue(self: &Arc<Self>, event: Event) {
+        self.ensure_started();
+        let Ok(room) = Arc::clone(&self.room).try_acquire_owned() else {
+            self.note_drop("too many events at once", &event);
+            return;
+        };
+        if let Err(e) = self.queue_tx.try_send(Queued { event, _room: room }) {
+            self.note_drop("event queue closed", &e.into_inner().event);
         }
     }
 
-    fn note_drop(
-        &self,
-        reason: &str,
-        organization_id: &str,
-        event: &str,
-        webhook_id: Option<&str>,
-    ) {
-        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+    fn note_drop(&self, reason: &str, event: &Event) {
+        let (counter, kind) = match event.completion {
+            None => (&self.dropped, "organization"),
+            Some(_) => (&self.completions_dropped, "completion"),
+        };
+        let dropped = counter.fetch_add(1, Ordering::Relaxed) + 1;
         // Under overload this runs per event: warn on the first and every 100th.
         if dropped == 1 || dropped.is_multiple_of(100) {
             warn!(
                 reason,
-                org_id = organization_id,
-                event,
-                webhook_id,
+                kind,
+                org_id = %event.organization_id,
+                event = %event.name,
                 dropped_total = dropped,
-                "Outgoing webhook delivery dropped"
+                "Outgoing webhook event dropped"
             );
         } else {
             debug!(
                 reason,
-                org_id = organization_id,
-                event,
-                webhook_id,
-                "Outgoing webhook delivery dropped"
+                kind,
+                org_id = %event.organization_id,
+                event = %event.name,
+                "Outgoing webhook event dropped"
             );
         }
     }
 
-    fn ensure_consumers(self: &Arc<Self>) {
-        self.consumers.get_or_init(|| {
-            for _ in 0..self.limits.max_concurrent {
-                let inner = Arc::clone(self);
-                tokio::spawn(async move {
-                    // A panic loses the item in hand, not the consumer, so the
-                    // pool never silently shrinks.
-                    loop {
-                        match tokio::spawn(Arc::clone(&inner).consume()).await {
-                            Err(e) if e.is_panic() => {
-                                error!("Outgoing webhook consumer panicked; restarting it")
-                            }
-                            _ => return,
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    async fn consume(self: Arc<Self>) {
+    async fn store_events(self: Arc<Self>) {
         loop {
-            let work = self.queue_rx.lock().await.recv().await;
-            let Some(work) = work else { return };
-            match work {
-                Work::Event {
-                    organization_id,
-                    event,
-                    resource_id,
-                    payload,
-                    admission,
-                } => {
-                    if let Err(e) = self
-                        .fan_out(
-                            &event,
-                            &resource_id,
-                            payload,
-                            &organization_id,
-                            Some(admission),
-                        )
-                        .await
-                    {
-                        warn!(error = %e, org_id = %organization_id, "Outgoing webhook dispatch failed");
-                    }
-                }
-                Work::Delivery(delivery) => self.work(delivery).await,
-            }
+            let queued = self.queue_rx.lock().await.recv().await;
+            let Some(Queued { event, _room }) = queued else {
+                return;
+            };
+            self.store_or_drop(&event).await;
         }
     }
 
-    /// Queue one delivery per enabled webhook subscribed to `event`.
-    ///
-    /// `carried` is the event's own queue permit: it passes to the first
-    /// delivery, so fanning out never needs more room than the event held.
-    async fn fan_out(
-        self: &Arc<Self>,
-        event: &str,
-        resource_id: &str,
-        payload: serde_json::Value,
-        organization_id: &str,
-        mut carried: Option<OwnedSemaphorePermit>,
-    ) -> Result<()> {
-        let webhooks = sqlx::query_as::<_, OutgoingWebhook>(
-            r#"
-            SELECT * FROM outgoing_webhooks
-            WHERE organization_id = $1
-            AND enabled = true
-            AND $2 = ANY(events)
-            "#,
-        )
-        .bind(organization_id)
-        .bind(event)
-        .fetch_all(&self.pool)
-        .await
-        .context("Failed to fetch matching webhooks")?;
+    /// Store an event. A database that is away for a moment loses none; one that
+    /// refuses the values never takes them.
+    async fn store_or_drop(self: &Arc<Self>, event: &Event) {
+        let mut waits = [200, 1_000, 5_000, 15_000].into_iter();
+        loop {
+            let stored = match self.pool.acquire().await {
+                Ok(mut conn) => self.store(&mut conn, event).await,
+                Err(e) => Err(e),
+            };
+            let Err(e) = stored else {
+                self.wake.notify_one();
+                return;
+            };
+            // Class 22: a value that cannot be stored. 23503: the organization or
+            // the webhook is gone; the next try reads the webhooks again.
+            let code = e
+                .as_database_error()
+                .and_then(|e| e.code())
+                .unwrap_or_default();
+            let gone = code == "23503" && event.completion.is_some();
+            let wait = waits.next().filter(|_| !gone && !code.starts_with("22"));
+            let Some(wait) = wait else {
+                self.note_drop("could not be stored", event);
+                warn!(error = %e, org_id = %event.organization_id, "Could not store an outgoing webhook event");
+                return;
+            };
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+    }
 
-        if webhooks.is_empty() {
+    /// One waiting delivery for each webhook that wants the event.
+    async fn store(&self, conn: &mut PgConnection, event: &Event) -> Result<(), sqlx::Error> {
+        if let Some(target) = &event.completion {
+            let stored = sqlx::query(
+                r#"
+                INSERT INTO outgoing_webhook_deliveries
+                    (id, organization_id, url, secret, event, payload, status, attempts,
+                     created_at, next_attempt_at)
+                SELECT $1, $2, $3, $4, $5, $6, 'pending', 0, $7, NOW()
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM outgoing_webhook_deliveries d
+                    WHERE COALESCE(d.webhook_id, d.organization_id) = $2
+                      AND d.next_attempt_at IS NOT NULL
+                    OFFSET $8 LIMIT 1
+                )
+                ON CONFLICT (id) DO NOTHING
+                RETURNING id
+                "#,
+            )
+            .bind(event.id.to_string())
+            .bind(&event.organization_id)
+            .bind(&target.url)
+            .bind(&target.secret)
+            .bind(&event.name)
+            .bind(event.envelope(event.id))
+            .bind(event.created_at)
+            .bind(MAX_WAITING_DELIVERIES - 1)
+            .fetch_optional(conn)
+            .await?;
+            if stored.is_none() {
+                self.note_drop("too many deliveries waiting", event);
+            }
             return Ok(());
         }
 
-        info!(
-            event = %event,
-            resource_id,
-            org_id = organization_id,
-            count = webhooks.len(),
-            "Dispatching webhook event"
-        );
-
-        for webhook in webhooks {
-            let Some((lane, share)) = self.lane_share(&webhook.id) else {
-                self.note_drop(
-                    "webhook backlog full",
-                    organization_id,
-                    event,
-                    Some(&webhook.id),
-                );
+        let webhooks: Vec<(String, bool)> = sqlx::query_as(
+            r#"
+            SELECT w.id, EXISTS (
+                SELECT 1 FROM outgoing_webhook_deliveries d
+                WHERE COALESCE(d.webhook_id, d.organization_id) = w.id
+                  AND d.next_attempt_at IS NOT NULL
+                OFFSET $3 LIMIT 1
+            )
+            FROM outgoing_webhooks w
+            WHERE w.organization_id = $1 AND w.enabled AND $2 = ANY(w.events)
+            "#,
+        )
+        .bind(&event.organization_id)
+        .bind(&event.name)
+        .bind(MAX_WAITING_DELIVERIES - 1)
+        .fetch_all(&mut *conn)
+        .await?;
+        let (mut ids, mut webhook_ids, mut envelopes) = (Vec::new(), Vec::new(), Vec::new());
+        for (webhook_id, full) in webhooks {
+            if full {
+                self.note_drop("too many deliveries waiting", event);
                 continue;
-            };
-            let admission = match carried.take() {
-                Some(permit) => permit,
-                None => match Arc::clone(&self.admission).try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        self.note_drop(
-                            "delivery queue full",
-                            organization_id,
-                            event,
-                            Some(&webhook.id),
-                        );
-                        continue;
-                    }
-                },
-            };
-            let body = serde_json::json!({
-                "id": uuid::Uuid::new_v4(),
-                "event": event,
-                "created_at": Utc::now(),
-                "data": payload.clone(),
-            });
-            self.enqueue(Work::Delivery(Box::new(Delivery {
-                webhook,
-                body,
-                attempt: 1,
-                lane,
-                lane_slot: None,
-                _share: share,
-                _admission: admission,
-            })));
+            }
+            let id = event.delivery_id(&webhook_id);
+            ids.push(id.to_string());
+            webhook_ids.push(webhook_id);
+            envelopes.push(event.envelope(id));
         }
-
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO outgoing_webhook_deliveries
+                (id, webhook_id, event, payload, status, attempts, created_at, next_attempt_at)
+            SELECT new.id, new.webhook_id, $4, new.payload, 'pending', 0, $5, NOW()
+            FROM UNNEST($1::TEXT[], $2::TEXT[], $3::JSONB[]) AS new(id, webhook_id, payload)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+        )
+        .bind(&ids)
+        .bind(&webhook_ids)
+        .bind(&envelopes)
+        .bind(&event.name)
+        .bind(event.created_at)
+        .execute(conn)
+        .await?;
+        info!(
+            event = %event.name,
+            resource_id = %event.resource_id,
+            org_id = %event.organization_id,
+            count = ids.len(),
+            "Webhook event stored for delivery"
+        );
         Ok(())
     }
 
-    /// The webhook's lane and one unit of its queue share, if it has any left.
-    fn lane_share(&self, webhook_id: &str) -> Option<(Arc<Lane>, OwnedSemaphorePermit)> {
-        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        if lanes.len() >= LANE_PRUNE_THRESHOLD && !lanes.contains_key(webhook_id) {
-            let full_share = self.limits.per_webhook_queue;
-            lanes.retain(|_, lane| lane.share.available_permits() < full_share);
-        }
-        let lane = lanes.entry(webhook_id.to_string()).or_insert_with(|| {
-            Arc::new(Lane {
-                slots: Arc::new(Semaphore::new(self.limits.per_webhook_concurrency)),
-                share: Arc::new(Semaphore::new(self.limits.per_webhook_queue)),
-            })
-        });
-        let share = Arc::clone(&lane.share).try_acquire_owned().ok()?;
-        Some((Arc::clone(lane), share))
-    }
-
-    /// Run one attempt of `delivery`, then retry it, resolve it or drop it.
-    async fn work(self: &Arc<Self>, mut delivery: Box<Delivery>) {
-        if delivery.lane_slot.is_none() {
-            match Arc::clone(&delivery.lane.slots).try_acquire_owned() {
-                Ok(slot) => delivery.lane_slot = Some(slot),
-                Err(_) => {
-                    // The webhook is at its concurrency cap. Wait for its turn
-                    // off the consumer, so a slow endpoint occupies at most
-                    // `per_webhook_concurrency` consumers.
-                    let inner = Arc::clone(self);
-                    tokio::spawn(async move {
-                        if let Ok(slot) = Arc::clone(&delivery.lane.slots).acquire_owned().await {
-                            delivery.lane_slot = Some(slot);
-                            inner.enqueue(Work::Delivery(delivery));
-                        }
-                    });
-                    return;
+    /// Send what is due, for ever.
+    async fn send_due(self: Arc<Self>) {
+        let mut closed_unwanted: Option<Instant> = None;
+        while !self.stopping.load(Ordering::SeqCst) {
+            if closed_unwanted.is_none_or(|at| at.elapsed() >= CLOSE_UNWANTED_EVERY) {
+                closed_unwanted = Some(Instant::now());
+                if let Err(e) = sqlx::query(CLOSE_UNWANTED_SQL).execute(&self.pool).await {
+                    warn!(error = %e, "Could not close unwanted webhook deliveries");
                 }
             }
-        }
 
-        let outcome = self.attempt(&mut delivery).await;
-        // Free the webhook's slot before any backoff sleep.
-        delivery.lane_slot = None;
-
-        match outcome {
-            None => {}
-            Some(Attempt::Delivered) => {
-                self.record_delivery_outcome(&delivery.webhook.id, true)
-                    .await
+            // Every free slot, and at least one.
+            let Ok(slot) = Arc::clone(&self.slots).acquire_owned().await else {
+                return;
+            };
+            let mut slots = vec![slot];
+            while let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() {
+                slots.push(slot);
             }
-            Some(Attempt::Failed | Attempt::Released) if delivery.attempt < self.max_attempts => {
-                self.schedule_retry(delivery)
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
             }
-            // Another sender owns the retry, or this attempt's row write failed
-            // after the budget was used. Counting it or scheduling again would
-            // double the POST and the row write. A released claim is what lets
-            // an earlier continuation take the row; this branch does not start one.
-            Some(Attempt::Superseded | Attempt::Released) => {}
-            // Account the DELIVERY, not each attempt. Bumping failure_count per
-            // attempt multiplied every failed event by the retry count, so the
-            // number the API reports was never "how many deliveries failed".
-            Some(Attempt::Failed | Attempt::Rejected) => {
-                self.record_delivery_outcome(&delivery.webhook.id, false)
-                    .await
+            let taken = self.take_due(slots.len()).await.unwrap_or_else(|e| {
+                warn!(error = %e, "Could not look for due webhook deliveries");
+                Vec::new()
+            });
+            let more = taken.len() == slots.len();
+            for (taken, slot) in taken.into_iter().zip(slots.drain(..)) {
+                let request = InFlight::enter(Arc::clone(&self), &taken.lane, slot);
+                let inner = Arc::clone(&self);
+                tokio::spawn(async move {
+                    let _request = request;
+                    inner.deliver(&taken, false).await;
+                });
+            }
+            drop(slots);
+            if !more {
+                let _ = tokio::time::timeout(LOOK_EVERY, self.wake.notified()).await;
             }
         }
     }
 
-    /// One attempt, or `None` when the webhook was disabled, deleted or
-    /// unsubscribed from the event while the delivery waited (it is then
-    /// abandoned, not counted as a failure).
-    async fn attempt(&self, delivery: &mut Delivery) -> Option<Attempt> {
-        // Re-read the webhook right before calling it. The breaker (or the user)
-        // may have disabled it since the event was queued, and a new URL or
-        // secret applies to the next attempt.
-        let event = delivery.body["event"].as_str().unwrap_or_default();
-        match sqlx::query_as::<_, OutgoingWebhook>("SELECT * FROM outgoing_webhooks WHERE id = $1")
-            .bind(&delivery.webhook.id)
-            .fetch_optional(&self.pool)
+    async fn take_due(&self, limit: usize) -> Result<Vec<Taken>, sqlx::Error> {
+        let (lanes, requests): (Vec<String>, Vec<i32>) = {
+            let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            busy.iter().map(|(lane, n)| (lane.clone(), *n)).unzip()
+        };
+        let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        sqlx::query_as(TAKE_DUE_SQL)
+            .bind(count(limit))
+            .bind(lanes)
+            .bind(requests)
+            .bind(count(self.limits.per_webhook_concurrency))
+            .fetch_all(&self.pool)
             .await
-        {
-            Ok(Some(current)) if current.enabled && current.events.iter().any(|e| e == event) => {
-                delivery.webhook = current
-            }
-            Ok(_) => {
-                debug!(
-                    webhook_id = %delivery.webhook.id,
-                    attempt = delivery.attempt,
-                    "Outgoing webhook disabled, deleted or unsubscribed; delivery abandoned"
-                );
-                return None;
-            }
-            Err(e) => warn!(
-                error = %e,
-                webhook_id = %delivery.webhook.id,
-                "Could not re-read webhook before delivery; using the queued copy"
-            ),
-        }
+    }
 
-        // Retries claim the row first. The manual endpoint claims the same way,
-        // so only one of them sends. Attempt 1 has no row yet (or is the insert).
-        let claim = if delivery.attempt > 1 {
-            let delivery_id = delivery.body["id"].as_str().unwrap_or_default();
-            if delivery_id.is_empty() {
-                None
-            } else {
-                match self
-                    .claim_retry(delivery_id, delivery.attempt - 1, None)
-                    .await
-                {
-                    Ok(Some(claim)) => {
-                        delivery.attempt = claim.attempts;
-                        Some(claim)
-                    }
-                    Ok(None) => {
-                        let exists: Option<i32> = sqlx::query_scalar(
-                            "SELECT 1 FROM outgoing_webhook_deliveries WHERE id = $1",
-                        )
-                        .bind(delivery_id)
-                        .fetch_optional(&self.pool)
-                        .await
-                        .ok()
-                        .flatten();
-                        if exists.is_some() {
-                            debug!(
-                                webhook_id = %delivery.webhook.id,
-                                delivery_id,
-                                "Webhook retry already claimed; not sending"
-                            );
-                            return None;
-                        }
-                        // The first attempt never managed to insert the row.
-                        // Send this one unclaimed, as that attempt did.
-                        None
-                    }
-                    Err(e) => {
-                        warn!(
-                            error = %e,
-                            webhook_id = %delivery.webhook.id,
-                            "Could not claim webhook retry; not sending"
-                        );
-                        return None;
-                    }
+    /// One attempt and its outcome. Returns whether it was delivered.
+    async fn deliver(&self, taken: &Taken, manual: bool) -> bool {
+        let outcome = self.send(taken).await;
+        // An outcome that is not written means that the delivery is sent again
+        // when the claim ends, so a short trouble is worth waiting for.
+        for wait in [Some(200), Some(1_000), Some(5_000), None] {
+            match self.record(taken, manual, &outcome).await {
+                Ok(()) => break,
+                Err(e) => warn!(
+                    error = %e,
+                    delivery_id = %taken.id,
+                    "Failed to record webhook delivery attempt"
+                ),
+            }
+            if let Some(wait) = wait {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+        }
+        outcome.delivered()
+    }
+
+    async fn send(&self, taken: &Taken) -> Outcome {
+        let url = taken.url.as_deref().unwrap_or_default();
+        if let Err(e) = check_url(url) {
+            return Outcome::hopeless(e);
+        }
+        // The delivery log keeps the envelope; the webhook's format decides what
+        // goes on the wire (the envelope itself for `json`). The signature covers
+        // the bytes sent.
+        let format = WebhookFormat::from_stored(taken.format.as_deref().unwrap_or_default());
+        let body = body_for(format, &taken.envelope());
+        let timestamp = Utc::now().timestamp();
+        let mut request = self
+            .client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("X-Spooled-Event", &taken.event)
+            .header("X-Spooled-Timestamp", timestamp.to_string())
+            .header("X-Spooled-Delivery-Attempt", taken.attempts.to_string());
+        if taken.webhook_id.is_none() {
+            request = request.header(reqwest::header::USER_AGENT, COMPLETION_WEBHOOK_USER_AGENT);
+        }
+        if let Some(secret) = taken.secret.as_deref().filter(|secret| !secret.is_empty()) {
+            match sign_payload(secret, timestamp, &body) {
+                Ok(signature) => request = request.header("X-Spooled-Signature", signature),
+                Err(e) => return Outcome::hopeless(e.to_string()),
+            }
+        }
+        match request.body(body).send().await {
+            Ok(response) => {
+                let status = response.status();
+                Outcome {
+                    status_code: Some(i32::from(status.as_u16())),
+                    response_body: read_capped_body(response, MAX_STORED_RESPONSE_BODY_BYTES).await,
+                    error: (!status.is_success()).then(|| format!("HTTP {}", status.as_u16())),
+                    hopeless: false,
                 }
             }
-        } else {
-            None
+            Err(e) => Outcome::failed(describe_send_error(e)),
+        }
+    }
+
+    async fn record(
+        &self,
+        taken: &Taken,
+        manual: bool,
+        outcome: &Outcome,
+    ) -> Result<(), sqlx::Error> {
+        let delivered = outcome.delivered();
+        let made = taken.attempts - taken.manual_attempts;
+        let retry_in = (!delivered && !outcome.hopeless && made < self.max_attempts)
+            .then(|| f64::from(retry_delay_secs(made)));
+
+        let Some(webhook_id) = &taken.webhook_id else {
+            if let Some(secs) = retry_in {
+                return self.plan_retry_of_completion(taken, secs, outcome).await;
+            }
+            if let Some(error) = &outcome.error {
+                warn!(
+                    org_id = %taken.lane,
+                    event = %taken.event,
+                    attempts = taken.attempts,
+                    error,
+                    "completion_webhook was not delivered"
+                );
+            }
+            sqlx::query(
+                "DELETE FROM outgoing_webhook_deliveries WHERE id = $1 AND retry_claim_token = $2",
+            )
+            .bind(&taken.id)
+            .bind(taken.retry_claim_token)
+            .execute(&self.pool)
+            .await?;
+            return Ok(());
         };
 
-        let _slot = self.delivery_slots.acquire().await.ok()?;
-        Some(
-            self.try_deliver(&delivery.webhook, &delivery.body, delivery.attempt, claim)
-                .await,
-        )
-    }
-
-    /// Take the right to send one retry. `observed_attempts` is the attempts
-    /// value the caller saw; the update matches it, so two callers cannot both
-    /// proceed. `max_attempts` caps a manual retry. A claim older than two
-    /// minutes can be taken again: that is past the outbound timeout, so the
-    /// previous sender is not still in flight.
-    async fn claim_retry(
-        &self,
-        delivery_id: &str,
-        observed_attempts: i32,
-        max_attempts: Option<i32>,
-    ) -> Result<Option<DeliveryClaim>, sqlx::Error> {
-        let row: Option<(i32, i64)> = sqlx::query_as(
+        let planned: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as(
             r#"
             UPDATE outgoing_webhook_deliveries
-            SET attempts = attempts + 1,
-                retry_claim_token = retry_claim_token + 1,
-                retry_claimed_at = NOW()
-            WHERE id = $1
-              AND status = 'failed'
-              AND attempts = $2
-              AND ($3::INT IS NULL OR attempts < $3)
-              AND (
-                    retry_claimed_at IS NULL
-                    OR retry_claimed_at < NOW() - INTERVAL '2 minutes'
-                  )
-            RETURNING attempts, retry_claim_token
+            SET status = CASE WHEN $3 THEN 'success' ELSE 'failed' END,
+                status_code = $4,
+                response_body = $5,
+                error = $6,
+                delivered_at = CASE WHEN $3 THEN NOW() END,
+                next_attempt_at = CASE
+                    WHEN $3 OR $7 THEN NULL
+                    WHEN $8 THEN next_attempt_at
+                    ELSE NOW() + make_interval(secs => $9)
+                END,
+                retry_claimed_at = NULL
+            WHERE id = $1 AND retry_claim_token = $2 AND status <> 'success'
+            RETURNING next_attempt_at
             "#,
         )
-        .bind(delivery_id)
-        .bind(observed_attempts)
-        .bind(max_attempts)
+        .bind(&taken.id)
+        .bind(taken.retry_claim_token)
+        .bind(delivered)
+        .bind(outcome.status_code)
+        .bind(&outcome.response_body)
+        .bind(&outcome.error)
+        .bind(outcome.hopeless)
+        .bind(manual)
+        .bind(retry_in)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|(attempts, token)| DeliveryClaim { attempts, token }))
-    }
-
-    /// Re-queue `delivery` after its backoff. While it sleeps it keeps its
-    /// queue permit (memory stays bounded) but holds no request slot.
-    fn schedule_retry(self: &Arc<Self>, mut delivery: Box<Delivery>) {
-        let backoff = Duration::from_secs(2_u64.pow((delivery.attempt - 1).clamp(0, 5) as u32));
-        warn!(
-            webhook_id = %delivery.webhook.id,
-            "Webhook delivery failed (attempt {}/{}), retrying in {}s",
-            delivery.attempt,
-            self.max_attempts,
-            backoff.as_secs()
-        );
-        delivery.attempt += 1;
-        let inner = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(backoff).await;
-            inner.enqueue(Work::Delivery(delivery));
-        });
-    }
-
-    /// Update per-webhook health after a delivery resolves, and trip the breaker.
-    ///
-    /// Success resets the counter; failure increments it once. Crossing
-    /// [`AUTO_DISABLE_FAILURE_THRESHOLD`] disables the webhook so a permanently
-    /// dead endpoint stops consuming delivery slots — `fan_out` only selects
-    /// `enabled = true` rows and every attempt re-checks `enabled`, so this is
-    /// self-enforcing, including for deliveries already queued.
-    async fn record_delivery_outcome(&self, webhook_id: &str, delivered: bool) {
-        let result = sqlx::query(
-            r#"
-            UPDATE outgoing_webhooks
-            SET failure_count = CASE WHEN $2 THEN 0 ELSE failure_count + 1 END,
-                enabled = CASE
-                    WHEN NOT $2 AND failure_count + 1 >= $3 THEN FALSE
-                    ELSE enabled
-                END,
-                last_status = CASE
-                    WHEN NOT $2 AND failure_count + 1 >= $3 THEN $4
-                    ELSE last_status
-                END,
-                updated_at = NOW()
-            WHERE id = $1
-            RETURNING failure_count, enabled
-            "#,
-        )
-        .bind(webhook_id)
-        .bind(delivered)
-        .bind(AUTO_DISABLE_FAILURE_THRESHOLD)
-        .bind(AUTO_DISABLED_STATUS)
-        .fetch_optional(&self.pool)
-        .await;
-
-        match result {
-            Ok(Some(row)) => {
-                use sqlx::Row;
-                let failure_count: i32 = row.get("failure_count");
-                let enabled: bool = row.get("enabled");
-                if !delivered && !enabled {
-                    error!(
-                        webhook_id,
-                        failure_count,
-                        threshold = AUTO_DISABLE_FAILURE_THRESHOLD,
-                        "Outgoing webhook auto-disabled after consecutive delivery failures"
-                    );
-                }
-            }
-            Ok(None) => {
-                // Webhook deleted mid-delivery; nothing to record.
-            }
-            Err(e) => {
-                warn!(error = %e, webhook_id, "Failed to record webhook delivery outcome");
-            }
+        // None: another server took the delivery over, or it is deleted.
+        let Some((planned,)) = planned else {
+            return Ok(());
+        };
+        let given_up = !delivered && planned.is_none();
+        if let Err(e) = self.note_health(webhook_id, outcome, given_up).await {
+            // The delivery is settled; sending it again would not repair this.
+            warn!(error = %e, webhook_id, "Failed to record webhook health");
         }
+        Ok(())
     }
 
-    /// Send one attempt and log it. The caller holds a delivery slot.
-    ///
-    /// `claim` is set for a retry. The row write has to match that token; if it
-    /// does not, the attempt was superseded and the caller must not count it.
-    async fn try_deliver(
+    async fn plan_retry_of_completion(
         &self,
-        webhook: &OutgoingWebhook,
-        body: &serde_json::Value,
-        attempt: i32,
-        claim: Option<DeliveryClaim>,
-    ) -> Attempt {
-        let start = Utc::now();
-
-        // Validate URL prevents SSRF
-        if let Err(e) = self.validate_url(&webhook.url) {
-            let recorded = self
-                .record_attempt(
-                    &webhook.id,
-                    body,
-                    AttemptLog::error(e.to_string()),
-                    attempt,
-                    start,
-                    claim,
-                )
-                .await;
-            return settle(recorded, Attempt::Rejected);
-        }
-
-        // `body` is the envelope, and it is what the delivery log keeps; the
-        // webhook's format decides what goes on the wire (the envelope itself
-        // for `json`). The signature covers the bytes sent.
-        let payload_json = body_for(WebhookFormat::from_stored(&webhook.format), body);
-        let timestamp = Utc::now().timestamp();
-        let event = body["event"].as_str().unwrap_or_default();
-
-        let mut request_builder = self
-            .client
-            .post(&webhook.url)
-            .header("Content-Type", "application/json")
-            .header("X-Spooled-Event", event)
-            .header("X-Spooled-Timestamp", timestamp.to_string())
-            .header("X-Spooled-Delivery-Attempt", attempt.to_string());
-
-        // Prefer the per-webhook secret (matches /outgoing-webhooks/{id}/test).
-        if let Some(ref secret) = webhook.secret {
-            if !secret.is_empty() {
-                match sign_payload(secret, timestamp, &payload_json) {
-                    Ok(signature) => {
-                        request_builder = request_builder.header("X-Spooled-Signature", signature)
-                    }
-                    Err(e) => {
-                        let log = AttemptLog::error(e.to_string());
-                        let recorded = self
-                            .record_attempt(&webhook.id, body, log, attempt, start, claim)
-                            .await;
-                        return settle(recorded, Attempt::Rejected);
-                    }
-                }
-            }
-        }
-
-        match request_builder.body(payload_json).send().await {
-            Ok(res) => {
-                let status = res.status();
-                let log = AttemptLog {
-                    status_code: Some(i32::from(status.as_u16())),
-                    response_body: read_capped_body(res, MAX_STORED_RESPONSE_BODY_BYTES).await,
-                    error: (!status.is_success()).then(|| format!("HTTP {}", status.as_u16())),
-                };
-                let recorded = self
-                    .record_attempt(&webhook.id, body, log, attempt, start, claim)
-                    .await;
-                settle(
-                    recorded,
-                    if status.is_success() {
-                        Attempt::Delivered
-                    } else {
-                        Attempt::Failed
-                    },
-                )
-            }
-            Err(e) => {
-                let log = AttemptLog::error(describe_send_error(e));
-                let recorded = self
-                    .record_attempt(&webhook.id, body, log, attempt, start, claim)
-                    .await;
-                settle(recorded, Attempt::Failed)
-            }
-        }
+        taken: &Taken,
+        secs: f64,
+        outcome: &Outcome,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE outgoing_webhook_deliveries \
+             SET status = 'failed', status_code = $3, error = $4, retry_claimed_at = NULL, \
+                 next_attempt_at = NOW() + make_interval(secs => $5) \
+             WHERE id = $1 AND retry_claim_token = $2",
+        )
+        .bind(&taken.id)
+        .bind(taken.retry_claim_token)
+        .bind(outcome.status_code)
+        .bind(&outcome.error)
+        .bind(secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
-    /// Write the delivery row for one attempt.
+    /// Keep the webhook's own columns current, and switch it off when it has been
+    /// dead for long enough.
     ///
-    /// A database error is logged, not returned: the request has already gone
-    /// out, and failing here must neither re-send a delivery the receiver
-    /// accepted nor abandon one that still has retries left.
-    ///
-    /// [`Recorded::Superseded`] means a claimed retry no longer owns the row.
-    /// The caller must not schedule another attempt or bump `failure_count`.
-    ///
-    /// [`Recorded::Released`] means this attempt held the claim but the row
-    /// write failed. `retry_claimed_at` is cleared first: leaving the stamp
-    /// set made the continuation miss the claim for two minutes and drop the
-    /// rest of the budget. The caller retries a failed POST and does not
-    /// count the attempt as recorded.
-    async fn record_attempt(
+    /// `failure_count` counts deliveries that were given up, not attempts, and any
+    /// success ends the streak.
+    async fn note_health(
         &self,
         webhook_id: &str,
-        request_payload: &serde_json::Value,
-        log: AttemptLog,
-        attempt_count: i32,
-        started_at: chrono::DateTime<Utc>,
-        claim: Option<DeliveryClaim>,
-    ) -> Recorded {
-        let status = match log.status_code {
-            Some(code) if (200..300).contains(&code) => "success",
-            _ => "failed",
-        };
-
-        let delivery_id = request_payload
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-        // A claimed retry updates only its own token. The unconditional upsert
-        // is the first attempt, which inserts the row.
-        let recorded = if let Some(claim) = claim {
-            match sqlx::query(
-                r#"
-                UPDATE outgoing_webhook_deliveries
-                SET status = $3,
-                    status_code = $4,
-                    response_body = $5,
-                    error = $6,
-                    attempts = $7,
-                    delivered_at = $8,
-                    retry_claimed_at = NULL
-                WHERE id = $1
-                  AND retry_claim_token = $2
-                  AND status = 'failed'
-                "#,
-            )
-            .bind(&delivery_id)
-            .bind(claim.token)
-            .bind(status)
-            .bind(log.status_code)
-            .bind(&log.response_body)
-            .bind(&log.error)
-            .bind(attempt_count)
-            .bind(Utc::now())
-            .execute(&self.pool)
-            .await
-            {
-                Ok(result) if result.rows_affected() > 0 => Recorded::Applied,
-                Ok(_) => Recorded::Superseded,
-                Err(e) => {
-                    warn!(error = %e, webhook_id, delivery_id, "Failed to record webhook delivery attempt");
-                    // claim_retry already stamped retry_claimed_at. The
-                    // continuation cannot take a claim newer than two minutes,
-                    // then gives up. Clear the stamp so that continuation runs.
-                    if let Err(release_err) = sqlx::query(
-                        r#"
-                        UPDATE outgoing_webhook_deliveries
-                        SET retry_claimed_at = NULL
-                        WHERE id = $1
-                          AND retry_claim_token = $2
-                          AND status = 'failed'
-                        "#,
-                    )
-                    .bind(&delivery_id)
-                    .bind(claim.token)
-                    .execute(&self.pool)
-                    .await
-                    {
-                        warn!(
-                            error = %release_err,
-                            webhook_id,
-                            delivery_id,
-                            "Failed to release webhook retry claim"
-                        );
-                    }
-                    Recorded::Released
-                }
-            }
-        } else {
-            let inserted = sqlx::query(
-                r#"
-                INSERT INTO outgoing_webhook_deliveries (
-                    id, webhook_id, event, status, payload,
-                    status_code, response_body, error, attempts,
-                    created_at, delivered_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                ON CONFLICT (id) DO UPDATE SET
-                    status = EXCLUDED.status,
-                    status_code = EXCLUDED.status_code,
-                    response_body = EXCLUDED.response_body,
-                    error = EXCLUDED.error,
-                    attempts = EXCLUDED.attempts,
-                    delivered_at = EXCLUDED.delivered_at
-                "#,
-            )
-            .bind(&delivery_id)
-            .bind(webhook_id)
-            .bind(request_payload["event"].as_str().unwrap_or("unknown"))
-            .bind(status)
-            .bind(request_payload)
-            .bind(log.status_code)
-            .bind(&log.response_body)
-            .bind(&log.error)
-            .bind(attempt_count)
-            .bind(started_at)
-            .bind(Utc::now())
-            .execute(&self.pool)
-            .await;
-            if let Err(e) = inserted {
-                warn!(error = %e, webhook_id, delivery_id, "Failed to record webhook delivery attempt");
-            }
-            Recorded::Applied
-        };
-        if !matches!(recorded, Recorded::Applied) {
-            return recorded;
-        }
-
-        // Keep webhook summary fields current for dashboard / list views.
-        // `failure_count` is deliberately NOT touched here: this runs once per
-        // ATTEMPT, and the counter must move once per DELIVERY. It is owned by
-        // `record_delivery_outcome`, which also owns the auto-disable breaker.
-        //
-        // A manual retry forces `enabled` only on the in-memory copy it sends
-        // with. Writing `success` or `failed` over `auto_disabled` made the
-        // dashboard drop the re-enable banner (it keys off that marker) while
-        // `fan_out` still requires `enabled = true`, so later events were not
-        // delivered. The marker stays only while the webhook is disabled: the
-        // PUT that re-enables leaves it for the next delivery to overwrite, and
-        // nothing else writes last_status.
-        let summary = sqlx::query(
+        outcome: &Outcome,
+        given_up: bool,
+    ) -> Result<(), sqlx::Error> {
+        // The mark of a webhook that was switched off stays while it is off: a
+        // manual retry of an old delivery does not switch it on.
+        let mut tx = self.pool.begin().await?;
+        let failures: Option<i32> = sqlx::query_scalar(
             r#"
             UPDATE outgoing_webhooks
             SET last_triggered_at = NOW(),
+                failure_count = CASE WHEN $2 THEN 0 ELSE failure_count + $3 END,
                 last_status = CASE
-                    WHEN last_status = $3 AND NOT enabled THEN last_status
-                    ELSE $2
+                    WHEN last_status = $4 AND NOT enabled THEN last_status
+                    WHEN $2 THEN 'success'
+                    ELSE 'failed'
                 END,
                 updated_at = NOW()
             WHERE id = $1
+            RETURNING failure_count
             "#,
         )
         .bind(webhook_id)
-        .bind(status)
+        .bind(outcome.delivered())
+        .bind(i32::from(given_up))
         .bind(AUTO_DISABLED_STATUS)
-        .execute(&self.pool)
-        .await;
-        if let Err(e) = summary {
-            warn!(error = %e, webhook_id, "Failed to update webhook last status");
-        }
-        Recorded::Applied
-    }
-
-    /// Validate webhook URL to prevent SSRF attacks.
-    ///
-    /// Scheme/hostname/literal-IP checks only: `check_dns_resolution` is OFF
-    /// here deliberately. That check calls the blocking `to_socket_addrs()`, and
-    /// this runs on every delivery ATTEMPT on the async runtime — an
-    /// attacker-supplied hostname served by a nameserver that never answers
-    /// would park a runtime worker thread for the resolver's full timeout.
-    ///
-    /// The IP policy is still enforced for every connection, by
-    /// `SsrfGuardedResolver` inside the HTTP client (`security::http_client`),
-    /// which is async, does not follow redirects, and — unlike a check performed here
-    /// — validates the address actually connected to rather than one resolved
-    /// moments earlier. DNS validation still runs at configure time
-    /// (create/update/test), where the user gets an immediate, clear error.
-    fn validate_url(&self, url: &str) -> Result<()> {
-        let options = UrlValidationOptions {
-            check_dns_resolution: false,
-            ..UrlValidationOptions::default()
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(failures) = failures else {
+            return Ok(());
         };
-        validate_url_ssrf(url, &options).map_err(|e| {
-            warn!(url = %url, error = %e, "Webhook URL validation failed (SSRF protection)");
-            anyhow::anyhow!("Invalid webhook URL: {}", e)
-        })
+        if outcome.delivered() {
+            sqlx::query(
+                "UPDATE outgoing_webhook_health SET failing_since = NULL \
+                 WHERE webhook_id = $1 AND failing_since IS NOT NULL",
+            )
+            .bind(webhook_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if !given_up {
+            return tx.commit().await;
+        }
+
+        // The first failure starts the streak, whatever is stored: 0.1.133 does not
+        // know this table, and ends a streak without a trace here.
+        let long_enough: bool = sqlx::query_scalar(
+            r#"
+            INSERT INTO outgoing_webhook_health AS h (webhook_id, failing_since)
+            VALUES ($1, NOW())
+            ON CONFLICT (webhook_id) DO UPDATE
+            SET failing_since = CASE WHEN $2 THEN NOW() ELSE COALESCE(h.failing_since, NOW()) END
+            RETURNING failing_since <= NOW() - make_interval(hours => $3)
+            "#,
+        )
+        .bind(webhook_id)
+        .bind(failures == 1)
+        .bind(AUTO_DISABLE_HOURS)
+        .fetch_one(&mut *tx)
+        .await?;
+        let switched_off = long_enough
+            && failures >= AUTO_DISABLE_FAILURE_THRESHOLD
+            && sqlx::query(
+                "UPDATE outgoing_webhooks SET enabled = FALSE, last_status = $2 \
+                 WHERE id = $1 AND enabled",
+            )
+            .bind(webhook_id)
+            .bind(AUTO_DISABLED_STATUS)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0;
+        if switched_off {
+            sqlx::query(
+                r#"
+                UPDATE outgoing_webhook_health
+                SET disabled_reason = format(
+                        '%s deliveries in a row have failed since %s UTC. Last error: %s',
+                        $2::INT,
+                        to_char(failing_since AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'),
+                        $3::TEXT
+                    )
+                WHERE webhook_id = $1
+                "#,
+            )
+            .bind(webhook_id)
+            .bind(failures)
+            .bind(outcome.error.as_deref().unwrap_or_default())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        if switched_off {
+            error!(
+                webhook_id,
+                failures, "Outgoing webhook switched off: its deliveries have failed for a day"
+            );
+        }
+        Ok(())
     }
 }
 
-/// Whether a claimed delivery-row write landed.
-enum Recorded {
-    /// The row now stores this attempt. The caller owns the result.
-    Applied,
-    /// Another retry owns the row.
-    Superseded,
-    /// This attempt held the claim, the write failed, and the claim was cleared.
-    Released,
+/// A request in flight: its slot, and its place in the lane.
+struct InFlight {
+    inner: Arc<Inner>,
+    lane: String,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
-/// Map a row-write result onto the attempt the caller should act on.
-///
-/// A failed POST whose write did not land is retried (`Released`): the claim
-/// is already clear, so the next claim can succeed. A success is not sent
-/// again. A rejected URL stays rejected so the breaker still sees it.
-fn settle(recorded: Recorded, applied: Attempt) -> Attempt {
-    match recorded {
-        Recorded::Applied => applied,
-        Recorded::Superseded => Attempt::Superseded,
-        Recorded::Released => match applied {
-            Attempt::Failed => Attempt::Released,
-            Attempt::Rejected => Attempt::Rejected,
-            Attempt::Delivered | Attempt::Superseded | Attempt::Released => Attempt::Superseded,
-        },
-    }
-}
-
-/// What one attempt leaves in the delivery log: the HTTP status (`None` when
-/// no response arrived), the start of the receiver's answer, and the reason it
-/// failed.
-struct AttemptLog {
-    status_code: Option<i32>,
-    response_body: Option<String>,
-    error: Option<String>,
-}
-
-impl AttemptLog {
-    fn error(text: String) -> Self {
+impl InFlight {
+    fn enter(inner: Arc<Inner>, lane: &str, slot: OwnedSemaphorePermit) -> Self {
+        let mut busy = inner.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *busy.entry(lane.to_string()).or_insert(0) += 1;
+        drop(busy);
         Self {
-            status_code: None,
-            response_body: None,
-            error: Some(clean_text(text, MAX_STORED_ERROR_CHARS)),
+            inner,
+            lane: lane.to_string(),
+            slot: Some(slot),
         }
     }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut busy = self.inner.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(requests) = busy.get_mut(&self.lane) {
+            *requests -= 1;
+            if *requests <= 0 {
+                busy.remove(&self.lane);
+            }
+        }
+        drop(busy);
+        self.slot = None;
+        self.inner.wake.notify_one();
+    }
+}
+
+/// Run `task` again when it panics. What it had in hand is lost, or due again when
+/// its claim ends.
+async fn keep_running<F, T>(name: &'static str, task: F)
+where
+    F: Fn() -> T,
+    T: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        match tokio::spawn(task()).await {
+            Err(e) if e.is_panic() => {
+                error!(task = name, "Outgoing webhook task panicked; restarting it");
+                tokio::time::sleep(LOOK_EVERY).await;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Refuse a URL that the policy against requests to internal addresses forbids.
+///
+/// Scheme, hostname and literal addresses only: the check of a name's addresses
+/// blocks, and this runs on the async runtime for every attempt. The resolver
+/// inside the HTTP client (`security::http_client`) checks the address that is
+/// really connected to. Creating, updating and testing a webhook resolve the name
+/// too, where the user sees the error.
+fn check_url(url: &str) -> Result<(), String> {
+    let options = UrlValidationOptions {
+        check_dns_resolution: false,
+        ..UrlValidationOptions::default()
+    };
+    validate_url_ssrf(url, &options).map_err(|e| {
+        warn!(url = %url, error = %e, "Webhook URL validation failed (SSRF protection)");
+        format!("Invalid webhook URL: {e}")
+    })
 }
 
 /// Read at most `limit` bytes of a response as text. Reading to the end of a
@@ -1300,7 +1288,8 @@ fn clean_text(text: String, max_chars: usize) -> String {
     text
 }
 
-fn sign_payload(secret: &str, timestamp: i64, payload_json: &str) -> Result<String> {
+/// `X-Spooled-Signature`: HMAC-SHA256 of `{timestamp}.{body}`.
+pub(crate) fn sign_payload(secret: &str, timestamp: i64, payload_json: &str) -> Result<String> {
     type HmacSha256 = Hmac<Sha256>;
     let message = format!("{}.{}", timestamp, payload_json);
     let mut mac =
@@ -1310,209 +1299,6 @@ fn sign_payload(secret: &str, timestamp: i64, payload_json: &str) -> Result<Stri
         "sha256={}",
         hex::encode(mac.finalize().into_bytes())
     ))
-}
-
-/// Bounds on per-job `completion_webhook` deliveries.
-///
-/// They share the org-webhook client but have their own request slots and a
-/// per-org share of each bound, the same shape as org webhooks' per-webhook
-/// lanes. One tenant whose completion URL never answers then holds at most a
-/// quarter of the completion slots and of the pending bound, and nothing an
-/// org-webhook consumer waits on.
-struct CompletionGate {
-    /// One client, so one connection pool and resolver, instead of a new
-    /// client (and a cold connection) per delivery.
-    client: Client,
-    limits: DeliveryLimits,
-    /// Completion requests in flight process-wide.
-    slots: Arc<Semaphore>,
-    /// Completion deliveries admitted and not finished; past this they are
-    /// dropped instead of parking a task each on `slots`.
-    pending: Arc<Semaphore>,
-    lanes: Mutex<HashMap<String, Arc<Lane>>>,
-    dropped: AtomicU64,
-}
-
-impl CompletionGate {
-    fn new(client: Client, limits: DeliveryLimits) -> Self {
-        let limits = limits.normalized();
-        Self {
-            client,
-            limits,
-            slots: Arc::new(Semaphore::new(limits.max_concurrent)),
-            pending: Arc::new(Semaphore::new(limits.queue_capacity)),
-            lanes: Mutex::new(HashMap::new()),
-            dropped: AtomicU64::new(0),
-        }
-    }
-
-    /// The org's lane and one unit of its pending share, if it has any left.
-    fn lane_share(&self, organization_id: &str) -> Option<(Arc<Lane>, OwnedSemaphorePermit)> {
-        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        if lanes.len() >= LANE_PRUNE_THRESHOLD && !lanes.contains_key(organization_id) {
-            let full_share = self.limits.per_webhook_queue;
-            lanes.retain(|_, lane| lane.share.available_permits() < full_share);
-        }
-        let lane = lanes.entry(organization_id.to_string()).or_insert_with(|| {
-            Arc::new(Lane {
-                slots: Arc::new(Semaphore::new(self.limits.per_webhook_concurrency)),
-                share: Arc::new(Semaphore::new(self.limits.per_webhook_queue)),
-            })
-        });
-        let share = Arc::clone(&lane.share).try_acquire_owned().ok()?;
-        Some((Arc::clone(lane), share))
-    }
-
-    fn note_drop(&self, reason: &str, organization_id: &str, event: &str) {
-        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        if dropped == 1 || dropped.is_multiple_of(100) {
-            warn!(
-                reason,
-                org_id = organization_id,
-                event,
-                dropped_total = dropped,
-                "completion_webhook dropped"
-            );
-        } else {
-            debug!(
-                reason,
-                org_id = organization_id,
-                event,
-                "completion_webhook dropped"
-            );
-        }
-    }
-}
-
-static COMPLETION_GATE: OnceLock<CompletionGate> = OnceLock::new();
-
-/// The gate built by the first [`OutgoingWebhookService`], or a default one if
-/// a completion webhook fires before any service exists.
-fn completion_gate() -> &'static CompletionGate {
-    COMPLETION_GATE.get_or_init(|| {
-        CompletionGate::new(
-            build_outbound_http_client(
-                Duration::from_secs(10),
-                Duration::from_secs(5),
-                COMPLETION_WEBHOOK_USER_AGENT,
-            ),
-            DeliveryLimits::from_concurrency(
-                crate::config::OutgoingWebhookSettings::default().max_concurrent_deliveries,
-            ),
-        )
-    })
-}
-
-/// Completion webhooks dropped because too many were pending, since start.
-pub fn completion_webhooks_dropped() -> u64 {
-    // Read without building the gate: a metrics scrape before the first service
-    // must not install the default gate in place of the service's.
-    COMPLETION_GATE
-        .get()
-        .map_or(0, |gate| gate.dropped.load(Ordering::Relaxed))
-}
-
-/// Deliver a per-job `completion_webhook` URL (best-effort, fire-and-forget).
-///
-/// When `secret` is `Some` and non-empty, signs with the same HMAC scheme as org
-/// outgoing webhooks (`X-Spooled-Timestamp` + `X-Spooled-Signature`). Unsigned
-/// when secret is absent — backward compatible with existing receivers.
-///
-/// The envelope matches org webhooks exactly (`id`/`event`/`created_at`/`data`)
-/// so a receiver can dedupe on `body.id` for BOTH kinds. It previously omitted
-/// `id`, which silently degraded id-keyed dedupe to a constant key.
-///
-/// Bounded by [`CompletionGate`]: when the org's share, or the process-wide
-/// bound, of pending deliveries is used up it is dropped and counted
-/// ([`completion_webhooks_dropped`]) rather than queued without bound.
-pub fn spawn_completion_webhook(
-    organization_id: &str,
-    url: String,
-    event: String,
-    payload: serde_json::Value,
-    secret: Option<String>,
-) {
-    let gate = completion_gate();
-    let Some((lane, share)) = gate.lane_share(organization_id) else {
-        gate.note_drop("org backlog full", organization_id, &event);
-        return;
-    };
-    let Ok(pending) = Arc::clone(&gate.pending).try_acquire_owned() else {
-        gate.note_drop("too many pending", organization_id, &event);
-        return;
-    };
-    tokio::spawn(async move {
-        let _admitted = (share, pending);
-        if let Err(e) =
-            deliver_completion_webhook(gate, &lane, &url, &event, &payload, secret.as_deref()).await
-        {
-            warn!(error = %e, url = %url, event = %event, "completion_webhook delivery failed");
-        }
-    });
-}
-
-async fn deliver_completion_webhook(
-    gate: &CompletionGate,
-    lane: &Lane,
-    url: &str,
-    event: &str,
-    payload: &serde_json::Value,
-    secret: Option<&str>,
-) -> Result<()> {
-    // No blocking DNS on the delivery path — the client's SsrfGuardedResolver
-    // enforces the IP policy at connect time. See `validate_url` above.
-    let options = UrlValidationOptions {
-        check_dns_resolution: false,
-        ..UrlValidationOptions::default()
-    };
-    validate_url_ssrf(url, &options).map_err(|e| anyhow::anyhow!("Invalid webhook URL: {}", e))?;
-
-    let delivery_id = uuid::Uuid::new_v4();
-    let body = serde_json::json!({
-        "id": delivery_id,
-        "event": event,
-        "created_at": Utc::now(),
-        "data": payload,
-    });
-    let payload_json = serde_json::to_string(&body).unwrap_or_default();
-
-    let mut request_builder = gate
-        .client
-        .post(url)
-        .header(reqwest::header::USER_AGENT, COMPLETION_WEBHOOK_USER_AGENT)
-        .header("Content-Type", "application/json")
-        .header("X-Spooled-Event", event)
-        .header("X-Spooled-Delivery-Attempt", "1");
-
-    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
-        let timestamp = Utc::now().timestamp();
-        let signature = sign_payload(secret, timestamp, &payload_json)?;
-        request_builder = request_builder
-            .header("X-Spooled-Timestamp", timestamp.to_string())
-            .header("X-Spooled-Signature", signature);
-    }
-
-    // The org's slot first: a backlog waits on its own org's lane, so at most
-    // `per_webhook_concurrency` of one org's deliveries are ever ahead of
-    // another org's in the line for `gate.slots`.
-    let _org_slot = lane
-        .slots
-        .acquire()
-        .await
-        .context("Completion webhook semaphore closed")?;
-    let _slot = gate
-        .slots
-        .acquire()
-        .await
-        .context("Completion webhook semaphore closed")?;
-    let resp = request_builder.body(payload_json).send().await?;
-    let status = resp.status();
-    // Drain a short answer so the connection is reused.
-    read_capped_body(resp, MAX_STORED_RESPONSE_BODY_BYTES).await;
-    if !status.is_success() {
-        anyhow::bail!("HTTP {}", status);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1532,74 +1318,39 @@ mod tests {
 
     #[test]
     fn delivery_limits_give_one_webhook_a_quarter() {
-        assert_eq!(
-            DeliveryLimits::from_concurrency(64),
-            DeliveryLimits {
-                max_concurrent: 64,
-                queue_capacity: 1024,
-                per_webhook_concurrency: 16,
-                per_webhook_queue: 256,
-            }
-        );
-        assert_eq!(
-            DeliveryLimits::from_concurrency(0),
-            DeliveryLimits {
-                max_concurrent: 1,
-                queue_capacity: 16,
-                per_webhook_concurrency: 1,
-                per_webhook_queue: 4,
-            }
-        );
+        let limits = |max_concurrent, queue_capacity, per_webhook_concurrency| DeliveryLimits {
+            max_concurrent,
+            queue_capacity,
+            per_webhook_concurrency,
+        };
+        assert_eq!(DeliveryLimits::from_concurrency(64), limits(64, 1024, 16));
+        assert_eq!(DeliveryLimits::from_concurrency(0), limits(1, 16, 1));
         assert_eq!(
             DeliveryLimits::from_concurrency(usize::MAX).max_concurrent,
-            MAX_CONSUMERS
+            MAX_SENDERS
         );
-        let odd = DeliveryLimits {
-            max_concurrent: 2,
-            queue_capacity: 0,
-            per_webhook_concurrency: 9,
-            per_webhook_queue: 9,
-        }
-        .normalized();
-        assert_eq!(
-            (
-                odd.queue_capacity,
-                odd.per_webhook_concurrency,
-                odd.per_webhook_queue
-            ),
-            (1, 2, 1)
-        );
+        assert_eq!(limits(2, 0, 9).normalized(), limits(2, 1, 2));
     }
 
     #[test]
-    fn completion_gate_has_its_own_slots_and_a_per_org_share() {
-        let limits = DeliveryLimits::from_concurrency(4);
-        let client = build_outbound_http_client(
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            COMPLETION_WEBHOOK_USER_AGENT,
-        );
-        let gate = CompletionGate::new(client, limits);
-        assert_eq!(gate.slots.available_permits(), 4);
-        assert_eq!(gate.pending.available_permits(), 64);
+    fn five_attempts_take_about_half_an_hour() {
+        let waits: Vec<u32> = (1..=4).map(retry_delay_secs).collect();
+        assert_eq!(waits, [10, 60, 300, 1500]);
+        assert_eq!(waits.iter().sum::<u32>(), 31 * 60 + 10);
+        assert_eq!(retry_delay_secs(5), 3600);
+        assert_eq!(retry_delay_secs(i32::MAX), 3600);
+    }
 
-        let busy: Vec<_> = (0..limits.per_webhook_queue)
-            .map(|_| gate.lane_share("busy-org").expect("within the org's share"))
-            .collect();
-        assert!(
-            gate.lane_share("busy-org").is_none(),
-            "an org gets a quarter of the pending bound"
-        );
-        let (lane, _share) = gate
-            .lane_share("other-org")
-            .expect("another org is admitted");
-        assert_eq!(lane.slots.available_permits(), 1, "one request per org");
-
-        drop(busy);
-        assert!(
-            gate.lane_share("busy-org").is_some(),
-            "the share comes back"
-        );
+    #[test]
+    fn an_event_that_is_stored_twice_keeps_its_delivery_ids() {
+        let event = Event::new("o".into(), "job.created".into(), "j".into(), json!({}));
+        let id = event.delivery_id("hook-1");
+        assert_eq!(id, event.delivery_id("hook-1"));
+        assert_ne!(id, event.delivery_id("hook-2"));
+        assert_eq!(id.get_version_num(), 4);
+        assert_eq!(event.envelope(id)["id"], id.to_string());
+        let again = Event::new("o".into(), "job.created".into(), "j".into(), json!({}));
+        assert_ne!(id, again.delivery_id("hook-1"));
     }
 
     #[test]

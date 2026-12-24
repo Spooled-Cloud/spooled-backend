@@ -86,11 +86,13 @@ pub async fn get_resource_counts(
     pool: &PgPool,
     org_id: &str,
 ) -> Result<ResourceCounts, sqlx::Error> {
-    let row: (i64, i64, i64, i64, i64, i64, i64, i64) =
-        sqlx::query_as("SELECT * FROM get_org_resource_counts($1)")
-            .bind(org_id)
-            .fetch_one(pool)
-            .await?;
+    let row: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT active_jobs, queues, workers, api_keys, schedules, workflows, webhooks, jobs_today \
+         FROM get_org_resource_counts($1)",
+    )
+        .bind(org_id)
+        .fetch_one(pool)
+        .await?;
 
     Ok(ResourceCounts {
         active_jobs: row.0 as u64,
@@ -159,21 +161,12 @@ pub async fn check_resource_limit(
         .into_response());
     }
 
-    let counts = get_resource_counts(pool, org_id).await.map_err(|e| {
+    let current = count_resource(pool, org_id, resource).await.map_err(|e| {
         tracing::error!(error = %e, "Failed to get resource counts");
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
     })?;
-
-    let current = match resource {
-        "jobs_per_day" => counts.jobs_today,
-        "active_jobs" => counts.active_jobs,
-        "queues" => counts.queues,
-        "workers" => counts.workers,
-        "api_keys" => counts.api_keys,
-        "schedules" => counts.schedules,
-        "workflows" => counts.workflows,
-        "webhooks" => counts.webhooks,
-        _ => return Ok(()), // Unknown resource, allow
+    let Some(current) = current else {
+        return Ok(()); // Unknown resource, allow
     };
 
     limits
@@ -192,10 +185,14 @@ pub async fn lock_resource(
     resource: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!("res_limit:{}:{}", org_id, resource))
+        .bind(resource_lock_name(org_id, resource))
         .execute(conn)
         .await?;
     Ok(())
+}
+
+fn resource_lock_name(org_id: &str, resource: &str) -> String {
+    format!("res_limit:{org_id}:{resource}")
 }
 
 /// Same as [`check_resource_limit`] but runs the plan + count reads on a
@@ -280,28 +277,74 @@ async fn resource_count_conn(
     org_id: &str,
     resource: &str,
 ) -> Result<Option<u64>, Response> {
-    let row: (i64, i64, i64, i64, i64, i64, i64, i64) =
-        sqlx::query_as("SELECT * FROM get_org_resource_counts($1)")
-            .bind(org_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to get resource counts");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
-            })?;
-
-    Ok(match resource {
-        "jobs_per_day" => Some(row.7 as u64),
-        "active_jobs" => Some(row.0 as u64),
-        "queues" => Some(row.1 as u64),
-        "workers" => Some(row.2 as u64),
-        "api_keys" => Some(row.3 as u64),
-        "schedules" => Some(row.4 as u64),
-        "workflows" => Some(row.5 as u64),
-        "webhooks" => Some(row.6 as u64),
-        _ => None,
+    count_resource(conn, org_id, resource).await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to get resource counts");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
     })
 }
+
+/// Count one resource, with the definition `get_org_resource_counts` has for it.
+/// That function counts all of them, the active jobs included, which takes as
+/// long as the backlog is.
+async fn count_resource<'e, E>(
+    executor: E,
+    org_id: &str,
+    resource: &str,
+) -> Result<Option<u64>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let sql = match resource {
+        "jobs_per_day" => "SELECT COALESCE(get_daily_jobs($1), 0)",
+        "active_jobs" => {
+            "SELECT COUNT(*) FROM jobs \
+             WHERE organization_id = $1 AND status IN ('pending', 'processing', 'scheduled')"
+        }
+        "queues" => "SELECT get_org_queue_count($1)",
+        "workers" => {
+            "SELECT COUNT(*) FROM workers w \
+             WHERE w.organization_id = $1 AND worker_counts_toward_cap(w.status, w.last_heartbeat)"
+        }
+        "api_keys" => {
+            "SELECT COUNT(*) FROM api_keys \
+             WHERE organization_id = $1 AND is_active = TRUE AND is_system = FALSE \
+               AND (expires_at IS NULL OR expires_at > NOW())"
+        }
+        "schedules" => {
+            "SELECT COUNT(*) FROM schedules WHERE organization_id = $1 AND is_active = TRUE"
+        }
+        "workflows" => {
+            "SELECT COUNT(*) FROM workflows \
+             WHERE organization_id = $1 AND status IN ('pending', 'running')"
+        }
+        "webhooks" => {
+            "SELECT COUNT(*) FROM outgoing_webhooks WHERE organization_id = $1 AND enabled = TRUE"
+        }
+        _ => return Ok(None),
+    };
+    let count: i64 = sqlx::query_scalar(sql)
+        .bind(org_id)
+        .fetch_one(executor)
+        .await?;
+    Ok(Some(count as u64))
+}
+
+/// How many active jobs are counted for a limit of `max`: a little past it. The
+/// refusal names the number, and an org that has outgrown its plan by a hundred
+/// thousand jobs must not pay for counting them on every enqueue.
+///
+/// The counting statements ask for the order of `idx_jobs_active`. Without it
+/// the planner may collect all matching rows in a bitmap before it stops.
+fn active_jobs_counted(max: u64) -> i64 {
+    i64::try_from(max.saturating_add(1_000)).unwrap_or(i64::MAX)
+}
+
+/// How long a transaction waits for the lock of the active-jobs limit. Waiting
+/// takes a database connection, which every organization shares.
+const ACTIVE_JOBS_LOCK_WAIT: &str = "3s";
+
+/// `Retry-After` of a request that waited that long.
+pub const BUSY_RETRY_AFTER_SECS: u64 = 1;
 
 /// Error type for limit check failures (usable by HTTP, gRPC, etc.)
 #[derive(Debug, Clone)]
@@ -310,6 +353,9 @@ pub enum LimitCheckError {
     Database(String),
     /// Job limit exceeded
     LimitExceeded(crate::config::LimitError),
+    /// Too many requests of the org wait for the lock of a limit. Nothing was
+    /// changed, and the same request can be sent again.
+    Busy,
     /// Payload too large for current plan
     PayloadTooLarge {
         current: u64,
@@ -324,6 +370,10 @@ impl std::fmt::Display for LimitCheckError {
         match self {
             LimitCheckError::Database(msg) => write!(f, "Database error: {}", msg),
             LimitCheckError::LimitExceeded(err) => write!(f, "{}", err),
+            LimitCheckError::Busy => write!(
+                f,
+                "Too many requests, please retry after {BUSY_RETRY_AFTER_SECS} seconds"
+            ),
             LimitCheckError::PayloadTooLarge {
                 current,
                 limit,
@@ -358,18 +408,33 @@ pub async fn check_job_limits_generic(
         .map_err(|e| LimitCheckError::Database(e.to_string()))?;
 
     let limits = PlanLimits::for_tier_with_overrides(&plan_tier, custom_limits.as_ref());
-    let counts = get_resource_counts(pool, org_id)
-        .await
-        .map_err(|e| LimitCheckError::Database(e.to_string()))?;
+    let max_active = limits.limit_for("active_jobs");
+    if max_active.is_none() && limits.limit_for("jobs_per_day").is_none() {
+        return Ok(());
+    }
+    // LIMIT 0 where the plan has no such limit.
+    let (today, active): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(get_daily_jobs($1), 0), \
+                (SELECT COUNT(*) FROM ( \
+                     SELECT 1 FROM jobs WHERE organization_id = $1 \
+                       AND status IN ('pending', 'processing', 'scheduled') \
+                     ORDER BY queue_name, status LIMIT $2 \
+                 ) AS counted)",
+    )
+    .bind(org_id)
+    .bind(max_active.map_or(0, active_jobs_counted))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| LimitCheckError::Database(e.to_string()))?;
 
     // Check daily limit
     limits
-        .check_limit("jobs_per_day", counts.jobs_today, job_count)
+        .check_limit("jobs_per_day", today as u64, job_count)
         .map_err(LimitCheckError::LimitExceeded)?;
 
     // Check active jobs limit
     limits
-        .check_limit("active_jobs", counts.active_jobs, job_count)
+        .check_limit("active_jobs", active as u64, job_count)
         .map_err(LimitCheckError::LimitExceeded)?;
 
     Ok(())
@@ -399,7 +464,9 @@ impl ActiveJobs {
 }
 
 /// Take the `active_jobs` lock and count. `None`, without a lock, on a plan that
-/// does not limit them.
+/// does not limit them. [`LimitCheckError::Busy`] when the lock is not free in
+/// time: whatever holds it for so long, the requests that wait for it must not
+/// fill the connection pool.
 ///
 /// Lock order: `workflows`, `queues`, rows, and this one last. Only a retry from
 /// the dead-letter queue takes rows after it, and every retry holds `workflows`.
@@ -415,17 +482,43 @@ pub async fn lock_active_jobs(
             .await
             .map_err(database)?;
     let limits = PlanLimits::for_tier_with_overrides(&plan_tier, custom_limits.as_ref());
-    if limits.limit_for("active_jobs").is_none() {
+    let Some(max) = limits.limit_for("active_jobs") else {
         return Ok(None);
-    }
-    lock_resource(&mut *conn, org_id, "active_jobs")
-        .await
-        .map_err(database)?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM jobs \
-         WHERE organization_id = $1 AND status IN ('pending', 'processing', 'scheduled')",
+    };
+    // The time limit is for this lock alone: it comes with the statement that
+    // takes the lock (a select list runs from left to right), and the count puts
+    // the former one back. Neither needs a round trip of its own.
+    let (former_timeout, _, _): (String, String, String) = sqlx::query_as(
+        "SELECT current_setting('lock_timeout'), set_config('lock_timeout', $2, TRUE), \
+                pg_advisory_xact_lock(hashtext($1))::TEXT",
+    )
+    .bind(resource_lock_name(org_id, "active_jobs"))
+    .bind(ACTIVE_JOBS_LOCK_WAIT)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| {
+        // 55P03, lock_not_available.
+        let busy = e
+            .as_database_error()
+            .and_then(|db| db.code())
+            .is_some_and(|code| code == "55P03");
+        if busy {
+            tracing::warn!(org_id = %org_id, "The active-jobs lock was not free in time");
+            LimitCheckError::Busy
+        } else {
+            database(e)
+        }
+    })?;
+    let (count, _): (i64, String) = sqlx::query_as(
+        "SELECT COUNT(*), set_config('lock_timeout', $3, TRUE) FROM ( \
+             SELECT 1 FROM jobs \
+             WHERE organization_id = $1 AND status IN ('pending', 'processing', 'scheduled') \
+             ORDER BY queue_name, status LIMIT $2 \
+         ) AS counted",
     )
     .bind(org_id)
+    .bind(active_jobs_counted(max))
+    .bind(former_timeout)
     .fetch_one(&mut *conn)
     .await
     .map_err(database)?;
@@ -463,6 +556,10 @@ pub async fn check_active_jobs_added(
 pub fn limit_response(e: LimitCheckError) -> Response {
     match e {
         LimitCheckError::LimitExceeded(err) => LimitExceededResponse::from(err).into_response(),
+        LimitCheckError::Busy => {
+            crate::error::AppError::RateLimitExceededWithRetry(BUSY_RETRY_AFTER_SECS)
+                .into_response()
+        }
         other => {
             tracing::error!(error = %other, "Failed during limit check");
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
@@ -541,11 +638,12 @@ pub async fn check_new_queue_limit_generic(
     if limits.max_queues.is_none() {
         return Ok(());
     }
-    let counts = get_resource_counts(pool, org_id)
+    let queues = count_resource(pool, org_id, "queues")
         .await
-        .map_err(|e| LimitCheckError::Database(e.to_string()))?;
+        .map_err(|e| LimitCheckError::Database(e.to_string()))?
+        .unwrap_or(0);
     limits
-        .check_limit("queues", counts.queues, new_queues)
+        .check_limit("queues", queues, new_queues)
         .map_err(LimitCheckError::LimitExceeded)
 }
 
@@ -623,14 +721,12 @@ pub async fn check_new_queue_limit_generic_conn(
     if limits.max_queues.is_none() {
         return Ok(());
     }
-    let row: (i64, i64, i64, i64, i64, i64, i64, i64) =
-        sqlx::query_as("SELECT * FROM get_org_resource_counts($1)")
-            .bind(org_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| LimitCheckError::Database(e.to_string()))?;
+    let queues = count_resource(&mut *conn, org_id, "queues")
+        .await
+        .map_err(|e| LimitCheckError::Database(e.to_string()))?
+        .unwrap_or(0);
     limits
-        .check_limit("queues", row.1 as u64, new_queues)
+        .check_limit("queues", queues, new_queues)
         .map_err(LimitCheckError::LimitExceeded)
 }
 
@@ -662,7 +758,11 @@ pub async fn check_payload_size_generic(
         .map_err(|e| LimitCheckError::Database(e.to_string()))?;
 
     let limits = PlanLimits::for_tier_with_overrides(&plan_tier, custom_limits.as_ref());
+    check_plan_payload(&limits, payload_size)
+}
 
+/// Whether a payload of this many bytes fits under a plan.
+pub fn check_plan_payload(limits: &PlanLimits, payload_size: usize) -> Result<(), LimitCheckError> {
     if payload_size > limits.max_payload_size_bytes {
         let upgrade_to = match limits.tier.as_str() {
             "free" => Some("starter".to_string()),
@@ -674,7 +774,7 @@ pub async fn check_payload_size_generic(
         return Err(LimitCheckError::PayloadTooLarge {
             current: payload_size as u64,
             limit: limits.max_payload_size_bytes as u64,
-            plan: limits.tier,
+            plan: limits.tier.clone(),
             upgrade_to,
         });
     }
@@ -686,17 +786,7 @@ pub async fn check_payload_size_generic(
 pub async fn check_job_limits(pool: &PgPool, org_id: &str, job_count: u64) -> Result<(), Response> {
     check_job_limits_generic(pool, org_id, job_count)
         .await
-        .map_err(|e| match e {
-            LimitCheckError::Database(msg) => {
-                tracing::error!(error = %msg, "Failed during limit check");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
-            }
-            LimitCheckError::LimitExceeded(err) => LimitExceededResponse::from(err).into_response(),
-            LimitCheckError::PayloadTooLarge { .. } => {
-                // Not expected for job count checks; treat as internal mapping error
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
-            }
-        })
+        .map_err(limit_response)
 }
 
 /// Check payload size against plan limits
@@ -712,7 +802,7 @@ pub async fn check_payload_size(
                 tracing::error!(error = %msg, "Failed to get org plan tier");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
             }
-            LimitCheckError::LimitExceeded(_) => {
+            LimitCheckError::LimitExceeded(_) | LimitCheckError::Busy => {
                 // Not expected for payload checks; treat as internal mapping error
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
             }
@@ -769,9 +859,10 @@ pub async fn increment_daily_jobs(
 /// `count` is POSITIVE. Do **not** call [`increment_daily_jobs`] with a negative
 /// value to achieve this: that function assigns rather than adds when the daily
 /// reset date has rolled over, so a refund crossing midnight set the day's
-/// counter negative and granted free quota, and it also decremented the
-/// lifetime `total_jobs_created`. `refund_daily_jobs` floors at zero, leaves
-/// lifetime totals alone, and is a no-op once the reservation's day has passed.
+/// counter negative and granted free quota. `refund_daily_jobs` floors every
+/// counter at zero, takes the credits out of `total_jobs_created` again (they
+/// stand for jobs that were never created), and leaves the counter of a new day
+/// alone until a job of that day has reset it.
 pub async fn refund_daily_jobs(
     pool: &PgPool,
     org_id: &str,
@@ -799,7 +890,7 @@ pub async fn daily_jobs_limit(pool: &PgPool, org_id: &str) -> Result<i64, sqlx::
 /// (`limit < 0` = unlimited). This replaces the previous check-then-increment
 /// pattern that let concurrent enqueues overshoot the cap.
 pub async fn try_increment_daily_jobs(
-    pool: &PgPool,
+    executor: impl sqlx::PgExecutor<'_>,
     org_id: &str,
     count: i32,
     limit: i64,
@@ -808,7 +899,7 @@ pub async fn try_increment_daily_jobs(
         .bind(org_id)
         .bind(count)
         .bind(limit)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
 
     Ok(row.0)
