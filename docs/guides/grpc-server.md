@@ -120,7 +120,9 @@ Job queue operations for enqueueing, processing, and managing jobs.
 **`Enqueue` limits** (same as REST, `INVALID_ARGUMENT` otherwise): queue name up to 100
 characters, `max_retries` 0..100 (a negative value is rejected since 0.1.126; `0` means the queue
 default, as proto3 cannot tell it from an omitted field), `priority` -100..100, `idempotency_key` up to 255 characters, `tags` up to 64 KB
-as JSON, `scheduled_at` between years 1 and 9999 (an all-zero Timestamp means unset).
+as JSON, `scheduled_at` between years 1 and 9999 (an all-zero Timestamp means unset), no NUL
+character in the payload, the tags or the key. `Complete` and `Fail` accept one and store the text
+without it.
 An empty or whitespace-only `idempotency_key` is no key, as on REST. A replay whose job is
 outside the key's queue scope is `FAILED_PRECONDITION` `Idempotency key is already in use`
 and does not return that job id.

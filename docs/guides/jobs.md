@@ -161,7 +161,7 @@ Response:
 ```
 
 Items are validated one by one. An invalid item (a payload over your plan's limit or containing the
-NUL character, a `priority` outside -100..100, an `idempotency_key` over 255 characters) is listed
+NUL character (the key may not hold one either), a `priority` outside -100..100, an `idempotency_key` over 255 characters) is listed
 in `failed` with its `index` and the reason, and the valid items are still created. The batch
 defaults are range-checked as well: `default_priority` -100..100, `default_max_retries` 0..100,
 `default_timeout_seconds` 1..86400. The whole request is a `400` instead when **no** item is
@@ -222,6 +222,9 @@ curl -X POST https://api.spooled.cloud/api/v1/jobs/job_xxx/complete \
     "result": {"message_id": "msg_123"}
   }'
 ```
+
+The database cannot store the NUL character (`\u0000`). It is removed from a `result` and from the
+`error` of a failure, so that the job can always be settled. In any other request it is a `400`.
 
 ### Fail Job
 

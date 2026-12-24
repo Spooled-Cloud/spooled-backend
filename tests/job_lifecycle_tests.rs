@@ -731,3 +731,296 @@ async fn a_grpc_renewal_refreshes_the_worker() {
     process(&svc, &t.key, Op::RenewLease(renew_req(&id, LEASE, 0))).await;
     assert!(count(db.pool(), age, &t.org_id).await < 50, "ProcessJobs");
 }
+
+// ---- text the database refuses ----
+
+const RESULT: &str = "SELECT result::TEXT FROM jobs WHERE id = $1";
+const LAST_ERROR: &str = "SELECT last_error FROM jobs WHERE id = $1";
+
+/// A result or an error text is stored without its NUL characters: refusing it
+/// made the finished job run again until its retries were used up.
+#[tokio::test]
+async fn a_nul_in_a_result_or_an_error_does_not_stop_the_ack() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let app = app(&db);
+    let svc = grpc_on(Arc::clone(&db.pool));
+
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    let (status, body) = post(
+        &app,
+        &format!("/api/v1/jobs/{id}/complete"),
+        &t.key,
+        // The last value is a backslash and "u0000", which is ordinary text.
+        json!({"worker_id": WORKER, "lease_id": LEASE,
+               "result": {"te\u{0}xt": ["a\u{0}b", {"deep": "\u{0}"}], "path": "c:\\u0000"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored: Value =
+        serde_json::from_str(&text_of(db.pool(), RESULT, &id).await.unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        json!({"text": ["ab", {"deep": ""}], "path": "c:\\u0000"})
+    );
+
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    let (status, body) = post(
+        &app,
+        &format!("/api/v1/jobs/{id}/fail"),
+        &t.key,
+        json!({"worker_id": WORKER, "lease_id": LEASE, "error": "class@anonymous\u{0}/x.php"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        text_of(db.pool(), LAST_ERROR, &id).await.unwrap(),
+        "class@anonymous/x.php"
+    );
+
+    let with_nul = |id: &str| CompleteRequest {
+        result: Some(text_struct("te\u{0}xt", "a\u{0}b")),
+        ..complete_req(id, LEASE)
+    };
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    svc.complete(grpc(&t.key, with_nul(&id))).await.unwrap();
+    assert_eq!(
+        text_of(db.pool(), RESULT, &id).await.unwrap(),
+        r#"{"text": "ab"}"#
+    );
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    let answer = process(&svc, &t.key, Op::Complete(with_nul(&id))).await;
+    assert!(matches!(answer, Answer::Complete(_)), "{answer:?}");
+
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    svc.fail(grpc(&t.key, fail_req(&id, LEASE, "x\u{0}y")))
+        .await
+        .unwrap();
+    assert_eq!(text_of(db.pool(), LAST_ERROR, &id).await.unwrap(), "xy");
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    let answer = process(&svc, &t.key, Op::Fail(fail_req(&id, LEASE, "\u{0}"))).await;
+    assert!(matches!(answer, Answer::Fail(_)), "{answer:?}");
+    assert_eq!(
+        text_of(db.pool(), LAST_ERROR, &id).await.unwrap(),
+        "Job failed"
+    );
+}
+
+/// Text a caller sends to be stored is refused as invalid input, not answered
+/// with a server error that asks for a repeat.
+#[tokio::test]
+async fn a_nul_in_a_request_is_invalid_input_over_rest() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let app = app(&db);
+    let (status, worker) = post(
+        &app,
+        "/api/v1/workers/register",
+        &t.key,
+        json!({"queue_name": "q", "hostname": "h"}),
+    )
+    .await;
+    assert!(status.is_success(), "{worker}");
+    let step = |extra: Value| {
+        let mut step = json!({"key": "a", "queue_name": "q", "payload": {}});
+        step.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"name": "flow", "jobs": [step]})
+    };
+    let schedule = |extra: Value| {
+        let mut body = json!({"name": "s", "queue_name": "q", "cron_expression": "0 0 * * *",
+                              "payload_template": {}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let n = "a\u{0}b";
+    let cases = [
+        (
+            "POST",
+            "/api/v1/jobs",
+            json!({"queue_name": "q", "payload": {"t": n}}),
+        ),
+        (
+            "POST",
+            "/api/v1/jobs",
+            json!({"queue_name": "q", "payload": {}, "idempotency_key": n}),
+        ),
+        (
+            "POST",
+            "/api/v1/jobs",
+            json!({"queue_name": "q", "payload": {}, "parent_job_id": n}),
+        ),
+        (
+            "POST",
+            "/api/v1/jobs",
+            json!({"queue_name": "q", "payload": {},
+            "completion_webhook": "https://example.com/h", "completion_webhook_secret": n}),
+        ),
+        (
+            "POST",
+            "/api/v1/jobs/claim",
+            json!({"queue_name": "q", "worker_id": n}),
+        ),
+        (
+            "POST",
+            "/api/v1/workflows",
+            step(json!({"payload": {"t": n}})),
+        ),
+        ("POST", "/api/v1/workflows", step(json!({"key": n}))),
+        (
+            "POST",
+            "/api/v1/workflows",
+            json!({"name": n, "jobs": [{"key": "a", "queue_name": "q", "payload": {}}]}),
+        ),
+        (
+            "POST",
+            "/api/v1/schedules",
+            schedule(json!({"payload_template": {"t": n}})),
+        ),
+        ("POST", "/api/v1/schedules", schedule(json!({"name": n}))),
+        (
+            "POST",
+            "/api/v1/schedules",
+            schedule(json!({"description": n})),
+        ),
+        (
+            "POST",
+            "/api/v1/schedules",
+            schedule(json!({"tags": {"t": n}})),
+        ),
+        (
+            "POST",
+            "/api/v1/schedules",
+            schedule(json!({"metadata": {"t": n}})),
+        ),
+        (
+            "POST",
+            "/api/v1/workers/register",
+            json!({"queue_name": "q", "hostname": "h", "version": n}),
+        ),
+        (
+            "POST",
+            "/api/v1/workers/register",
+            json!({"queue_name": "q", "hostname": "h", "metadata": {"t": n}}),
+        ),
+        ("POST", "/api/v1/queues/q/pause", json!({"reason": n})),
+        (
+            "PUT",
+            "/api/v1/queues/q/config",
+            json!({"settings": {"t": n}}),
+        ),
+        (
+            "POST",
+            "/api/v1/outgoing-webhooks",
+            json!({"name": n, "url": "https://example.com/h", "events": ["job.created"]}),
+        ),
+        ("PUT", "/api/v1/organizations/ORG", json!({"name": n})),
+        (
+            "PUT",
+            "/api/v1/organizations/ORG",
+            json!({"settings": {"t": n}}),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (method, uri, body) in cases {
+        let uri = uri.replace("ORG", &t.org_id);
+        let (status, answer) = call(&app, method, &uri, &t.key, Some(body.clone())).await;
+        if status != StatusCode::BAD_REQUEST {
+            wrong.push(format!("{method} {uri} {body}: {status} {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // An existing schedule, changed.
+    let (status, created) = post(&app, "/api/v1/schedules", &t.key, schedule(json!({}))).await;
+    assert!(status.is_success(), "{created}");
+    let uri = format!("/api/v1/schedules/{}", created["id"].as_str().unwrap());
+    let (status, answer) = call(&app, "PUT", &uri, &t.key, Some(json!({"name": n}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+    let webhook = format!("/api/v1/webhooks/{}/custom", t.org_id);
+    for body in [
+        json!({"queue_name": "q", "payload": {}, "idempotency_key": n}),
+        json!({"queue_name": "q", "payload": {}, "event_type": n}),
+    ] {
+        let (status, answer) = send(
+            &app,
+            "POST",
+            &webhook,
+            &[("X-Webhook-Token", "hook-token")],
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+    }
+
+    // One bad key in a batch is that item's problem, not the batch's.
+    let (status, answer) = post(
+        &app,
+        "/api/v1/jobs/bulk",
+        &t.key,
+        json!({"queue_name": "q", "jobs": [
+            {"payload": {}, "idempotency_key": n}, {"payload": {}, "idempotency_key": "good"}
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["failed"][0]["index"], 0, "{answer}");
+    assert_eq!(answer["succeeded"][0]["index"], 1, "{answer}");
+}
+
+#[tokio::test]
+async fn a_nul_in_a_grpc_enqueue_is_an_invalid_argument() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let svc = grpc_on(Arc::clone(&db.pool));
+    let plain = || EnqueueRequest {
+        queue_name: "q".to_string(),
+        ..Default::default()
+    };
+    for (what, request) in [
+        (
+            "payload",
+            EnqueueRequest {
+                payload: Some(text_struct("t", "a\u{0}b")),
+                ..plain()
+            },
+        ),
+        (
+            "tags",
+            EnqueueRequest {
+                tags: [("t".to_string(), "a\u{0}".to_string())].into(),
+                ..plain()
+            },
+        ),
+        (
+            "key",
+            EnqueueRequest {
+                idempotency_key: "a\u{0}b".to_string(),
+                ..plain()
+            },
+        ),
+    ] {
+        let status = svc.enqueue(grpc(&t.key, request)).await.unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument, "{what}: {status}");
+    }
+    let status = svc
+        .dequeue(grpc(
+            &t.key,
+            DequeueRequest {
+                worker_id: "w\u{0}".to_string(),
+                ..dequeue_req("q", 1)
+            },
+        ))
+        .await
+        .err();
+    assert_eq!(
+        status.map(|s| s.code()),
+        Some(Code::InvalidArgument),
+        "worker id"
+    );
+    assert_eq!(count(db.pool(), ACTIVE, &t.org_id).await, 0);
+}

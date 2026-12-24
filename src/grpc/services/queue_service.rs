@@ -482,6 +482,9 @@ impl QueueServiceImpl {
                 "Idempotency key must be at most 255 characters",
             ));
         }
+        if req.idempotency_key.contains('\0') || crate::models::contains_nul(tags_json) {
+            return Err(Status::invalid_argument(crate::models::NUL_REFUSED));
+        }
         let tags_size = serde_json::to_string(tags_json).map_or(0, |s| s.len());
         if tags_size > MAX_TAGS_SIZE {
             return Err(Status::invalid_argument(format!(
@@ -611,6 +614,9 @@ impl QueueService for QueueServiceImpl {
 
         // Validate payload size
         let payload = struct_to_json_opt(req.payload.as_ref());
+        if crate::models::contains_nul(&payload) {
+            return Err(Status::invalid_argument(crate::models::NUL_REFUSED));
+        }
         let payload_str = serde_json::to_string(&payload).unwrap_or_default();
         if payload_str.len() > MAX_PAYLOAD_SIZE {
             return Err(Status::invalid_argument(format!(
@@ -949,9 +955,7 @@ impl QueueService for QueueServiceImpl {
             )));
         }
 
-        if req.worker_id.is_empty() {
-            return Err(Status::invalid_argument("Worker ID is required"));
-        }
+        validate_worker_id(&req.worker_id)?;
 
         let batch_size = req.batch_size.clamp(1, MAX_BATCH_SIZE) as usize;
         let lease_duration = self.lease_secs(req.lease_duration_secs);
@@ -1066,9 +1070,7 @@ impl QueueService for QueueServiceImpl {
         if req.job_id.is_empty() {
             return Err(Status::invalid_argument("Job ID is required"));
         }
-        if req.worker_id.is_empty() {
-            return Err(Status::invalid_argument("Worker ID is required"));
-        }
+        validate_worker_id(&req.worker_id)?;
 
         let lease_id = Self::require_lease_id(&req.lease_id)?;
 
@@ -1088,7 +1090,7 @@ impl QueueService for QueueServiceImpl {
             .await
             .map_err(|e| {
                 error!(error = %e, "Failed to complete job");
-                Status::internal("Failed to complete job")
+                internal_or_refused(&e, "Failed to complete job")
             })?;
         let job = match settled {
             Settled::Done(job) => job,
@@ -1126,9 +1128,7 @@ impl QueueService for QueueServiceImpl {
         if req.job_id.is_empty() {
             return Err(Status::invalid_argument("Job ID is required"));
         }
-        if req.worker_id.is_empty() {
-            return Err(Status::invalid_argument("Worker ID is required"));
-        }
+        validate_worker_id(&req.worker_id)?;
 
         let lease_id = Self::require_lease_id(&req.lease_id)?;
         let error_message = truncate_error_message(&req.error);
@@ -1146,7 +1146,7 @@ impl QueueService for QueueServiceImpl {
             .await
             .map_err(|e| {
                 error!(error = %e, "Failed to fail job");
-                Status::internal("Failed to update job")
+                internal_or_refused(&e, "Failed to update job")
             })?;
         let job = match settled {
             Settled::Done(job) => job,
@@ -1194,9 +1194,7 @@ impl QueueService for QueueServiceImpl {
         if req.job_id.is_empty() {
             return Err(Status::invalid_argument("Job ID is required"));
         }
-        if req.worker_id.is_empty() {
-            return Err(Status::invalid_argument("Worker ID is required"));
-        }
+        validate_worker_id(&req.worker_id)?;
 
         let lease_id = Self::require_lease_id(&req.lease_id)?;
         let lease = HeldLease {
@@ -1211,7 +1209,7 @@ impl QueueService for QueueServiceImpl {
             .await
             .map_err(|e| {
                 error!(error = %e, "Failed to renew lease");
-                Status::internal("Failed to renew lease")
+                internal_or_refused(&e, "Failed to renew lease")
             })?;
         let new_expires_at = match settled {
             Settled::Done(new_expires_at) => new_expires_at,
@@ -1342,9 +1340,7 @@ impl QueueService for QueueServiceImpl {
             )));
         }
 
-        if req.worker_id.is_empty() {
-            return Err(Status::invalid_argument("Worker ID is required"));
-        }
+        validate_worker_id(&req.worker_id)?;
 
         // Every open stream polls the database, so an org gets a bounded number of
         // them. The slot is freed when the stream's task ends.
@@ -1897,6 +1893,25 @@ async fn sleep_unless_closed<T>(tx: &mpsc::Sender<T>, delay: Duration) -> bool {
     }
 }
 
+/// INTERNAL with `message`, unless the database refused a NUL character: that is
+/// the caller's input, and repeating the call cannot help.
+fn internal_or_refused(e: &sqlx::Error, message: &str) -> Status {
+    if crate::error::is_nul_refusal(e) {
+        Status::invalid_argument(crate::models::NUL_REFUSED)
+    } else {
+        Status::internal(message)
+    }
+}
+
+/// A worker id is required, and a NUL in it is the caller's mistake.
+fn validate_worker_id(worker_id: &str) -> Result<(), Status> {
+    if worker_id.is_empty() {
+        return Err(Status::invalid_argument("Worker ID is required"));
+    }
+    crate::models::validate_no_nul(worker_id)
+        .map_err(|_| Status::invalid_argument(crate::models::NUL_REFUSED))
+}
+
 async fn refund_enqueue_quota(pool: &PgPool, org_id: &str, reserved: bool) {
     if !reserved {
         return;
@@ -1906,12 +1921,15 @@ async fn refund_enqueue_quota(pool: &PgPool, org_id: &str, reserved: bool) {
     }
 }
 
-/// Map an Enqueue INSERT error. A CHECK constraint (23514) or a value too big
-/// for an index row (54000) is the request's fault: INVALID_ARGUMENT, which
-/// SDKs do not retry, rather than INTERNAL.
+/// Map an Enqueue INSERT error. A CHECK constraint (23514), a value of the wrong
+/// kind (class 22) or one too big for an index row (54000) is the request's
+/// fault: INVALID_ARGUMENT, which SDKs do not retry, rather than INTERNAL.
 fn enqueue_db_error_status(e: &sqlx::Error) -> Status {
     if let Some(db) = e.as_database_error() {
-        if matches!(db.code().as_deref(), Some("23514") | Some("54000")) {
+        if db
+            .code()
+            .is_some_and(|code| code == "23514" || code == "54000" || code.starts_with("22"))
+        {
             return Status::invalid_argument(format!("Job rejected: {}", db.message()));
         }
     }
@@ -2132,15 +2150,8 @@ async fn handle_process_dequeue(
     lease_duration: i32,
     req: DequeueRequest,
 ) -> ProcessResponse {
-    if req.worker_id.is_empty() {
-        return ProcessResponse {
-            response: Some(crate::grpc::proto::process_response::Response::Error(
-                crate::grpc::proto::ErrorResponse {
-                    code: "INVALID_ARGUMENT".to_string(),
-                    message: "Worker ID is required".to_string(),
-                },
-            )),
-        };
+    if let Err(status) = validate_worker_id(&req.worker_id) {
+        return process_status_error(&status);
     }
 
     // Same queue-name rule as unary Dequeue. An illegal name used to come back
@@ -2389,7 +2400,7 @@ fn complete_result_text(result: Option<&prost_types::Struct>) -> Result<Option<S
     let Some(result) = result else {
         return Ok(None);
     };
-    let result_str = serde_json::to_string(&struct_to_json(result)).unwrap_or_default();
+    let result_str = crate::models::result_text(&struct_to_json(result));
     if result_str.len() > MAX_RESULT_SIZE {
         return Err(format!(
             "Result too large: {} bytes (max: {} bytes)",
@@ -2471,7 +2482,7 @@ async fn handle_process_complete(
         Ok(Err(status)) => process_status_error(&status),
         Err(e) => {
             error!(error = %e, "Failed to complete in ProcessJobs");
-            process_error("INTERNAL", "Failed to complete job")
+            process_status_error(&internal_or_refused(&e, "Failed to complete job"))
         }
     }
 }
@@ -2541,7 +2552,7 @@ async fn handle_process_fail(
         Ok(Err(status)) => process_status_error(&status),
         Err(e) => {
             error!(error = %e, "Failed to fail in ProcessJobs");
-            process_error("INTERNAL", "Failed to update job")
+            process_status_error(&internal_or_refused(&e, "Failed to update job"))
         }
     }
 }
@@ -2598,7 +2609,7 @@ async fn handle_process_renew(
         Ok(Err(status)) => process_status_error(&status),
         Err(e) => {
             error!(error = %e, "Failed to renew lease in ProcessJobs");
-            process_error("INTERNAL", "Failed to renew lease")
+            process_status_error(&internal_or_refused(&e, "Failed to renew lease"))
         }
     }
 }

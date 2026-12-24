@@ -96,9 +96,11 @@ fn validate_timezone(timezone: &str) -> Result<(), validator::ValidationError> {
 pub struct CreateScheduleRequest {
     /// Human-readable name
     #[validate(length(min = 1, max = 255, message = "Name must be 1-255 characters"))]
+    #[validate(custom(function = "super::job::validate_no_nul"))]
     pub name: String,
     /// Optional description
     #[validate(length(max = 1000, message = "Description must be at most 1000 characters"))]
+    #[validate(custom(function = "super::job::validate_no_nul"))]
     pub description: Option<String>,
     /// Cron expression
     #[validate(length(min = 9, max = 100, message = "Invalid cron expression length"))]
@@ -115,6 +117,7 @@ pub struct CreateScheduleRequest {
     /// Payload template (max 1MB)
     /// Now validated for size
     #[validate(custom(function = "validate_payload_template_size_required"))]
+    #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub payload_template: serde_json::Value,
     /// Priority (default 0)
     #[validate(range(min = -100, max = 100, message = "Priority must be -100 to 100"))]
@@ -126,8 +129,10 @@ pub struct CreateScheduleRequest {
     #[validate(range(min = 1, max = 86400, message = "Timeout must be 1-86400 seconds"))]
     pub timeout_seconds: Option<i32>,
     /// Tags for jobs
+    #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub tags: Option<serde_json::Value>,
     /// Additional metadata
+    #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub metadata: Option<serde_json::Value>,
 }
 
@@ -178,9 +183,11 @@ const MAX_ERROR_MESSAGE_LENGTH: usize = 4096;
 pub struct UpdateScheduleRequest {
     /// Human-readable name
     #[validate(length(min = 1, max = 255, message = "Name must be 1-255 characters"))]
+    #[validate(custom(function = "super::job::validate_no_nul"))]
     pub name: Option<String>,
     /// Optional description
     #[validate(length(max = 1000, message = "Description must be at most 1000 characters"))]
+    #[validate(custom(function = "super::job::validate_no_nul"))]
     pub description: Option<String>,
     /// Cron expression
     #[validate(length(min = 9, max = 100, message = "Invalid cron expression length"))]
@@ -192,6 +199,7 @@ pub struct UpdateScheduleRequest {
     /// Payload template
     /// Now validated for size
     #[validate(custom(function = "validate_payload_template_size"))]
+    #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub payload_template: Option<serde_json::Value>,
     /// Priority
     #[validate(range(min = -100, max = 100, message = "Priority must be -100 to 100"))]
@@ -205,8 +213,10 @@ pub struct UpdateScheduleRequest {
     /// Whether active
     pub is_active: Option<bool>,
     /// Tags
+    #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub tags: Option<serde_json::Value>,
     /// Metadata
+    #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub metadata: Option<serde_json::Value>,
 }
 

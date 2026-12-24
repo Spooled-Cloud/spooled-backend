@@ -175,9 +175,60 @@ fn validate_payload_size(payload: &serde_json::Value) -> Result<(), validator::V
     Ok(())
 }
 
-/// Whether any string or object key in `value` holds U+0000. Postgres `jsonb`
-/// rejects it, so such a payload failed the INSERT with a 500 (and took a whole
-/// bulk batch down with it) instead of being refused as invalid input.
+/// Refuse U+0000 in a text the caller wants stored. Postgres holds it neither in
+/// `text` nor in `jsonb`, so such a request failed with a 500 that asks for a
+/// repeat instead of being refused as invalid input.
+pub(crate) fn validate_no_nul(text: &str) -> Result<(), validator::ValidationError> {
+    if text.contains('\0') {
+        return Err(nul_error());
+    }
+    Ok(())
+}
+
+/// [`validate_no_nul`] for every string and object key of a JSON value.
+pub(crate) fn validate_json_no_nul(
+    value: &serde_json::Value,
+) -> Result<(), validator::ValidationError> {
+    if contains_nul(value) {
+        return Err(nul_error());
+    }
+    Ok(())
+}
+
+fn nul_error() -> validator::ValidationError {
+    let mut err = validator::ValidationError::new("contains_nul");
+    err.message = Some(std::borrow::Cow::Borrowed(NUL_REFUSED));
+    err
+}
+
+/// The message for a request the database refuses because of U+0000.
+pub const NUL_REFUSED: &str = "Text must not contain the NUL character (\\u0000)";
+
+/// JSON text of a job result as Postgres can store it: without U+0000 in its
+/// strings and keys. An ack is never refused for its wording. It used to fail
+/// every time, and the finished job ran again until its retries were used up.
+pub fn result_text(result: &serde_json::Value) -> String {
+    fn strip(value: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::String(s) => Value::String(s.replace('\0', "")),
+            Value::Array(items) => Value::Array(items.iter().map(strip).collect()),
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, item)| (key.replace('\0', ""), strip(item)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    if contains_nul(result) {
+        strip(result).to_string()
+    } else {
+        result.to_string()
+    }
+}
+
+/// Whether any string or object key in `value` holds U+0000.
 pub(crate) fn contains_nul(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::String(s) => s.contains('\0'),
@@ -305,6 +356,7 @@ pub struct CreateJobRequest {
     pub tags: Option<serde_json::Value>,
 
     /// Parent job ID for DAG workflows (optional)
+    #[validate(custom(function = "validate_no_nul"))]
     pub parent_job_id: Option<String>,
 
     /// Webhook URL for completion notification (optional)
@@ -317,10 +369,12 @@ pub struct CreateJobRequest {
         max = 255,
         message = "Completion webhook secret must be at most 255 characters"
     ))]
+    #[validate(custom(function = "validate_no_nul"))]
     pub completion_webhook_secret: Option<String>,
 
     /// Idempotency key for deduplication (optional)
     #[validate(length(max = 255, message = "Idempotency key must be at most 255 characters"))]
+    #[validate(custom(function = "validate_no_nul"))]
     pub idempotency_key: Option<String>,
 }
 
@@ -405,7 +459,7 @@ pub struct CompleteJobRequest {
     #[validate(length(min = 1, max = 255, message = "Worker ID must be 1-255 characters"))]
     pub worker_id: String,
 
-    /// Optional result payload
+    /// Optional result payload. NUL characters are removed (see [`result_text`]).
     pub result: Option<serde_json::Value>,
 
     /// Lease fencing token from the claim response; the completion succeeds
@@ -426,9 +480,11 @@ pub const FAILURE_TRUNCATION_SUFFIX: &str = "... [truncated]";
 /// The failure must always be recorded: REST used to reject an empty or
 /// over-long `error` with 400, and SDK workers that forwarded an exception's
 /// text unmodified then left the job `processing` until its lease expired.
-/// Empty text becomes "Job failed"; long text is cut at a character boundary.
+/// U+0000, which Postgres cannot store, is removed; empty text becomes "Job
+/// failed"; long text is cut at a character boundary.
 pub fn normalize_failure_message(raw: &str) -> String {
-    let message = raw.trim();
+    let message = raw.replace('\0', "");
+    let message = message.trim();
     if message.is_empty() {
         return "Job failed".to_string();
     }
@@ -453,8 +509,8 @@ pub struct FailJobRequest {
     pub worker_id: String,
 
     /// Error message. Any text is accepted and normalised with
-    /// [`normalize_failure_message`] (empty becomes "Job failed", long text is
-    /// truncated), so a failure is never rejected for its wording.
+    /// [`normalize_failure_message`] (NUL is removed, empty becomes "Job failed",
+    /// long text is truncated), so a failure is never rejected for its wording.
     pub error: String,
 
     /// Lease fencing token from the claim response; the failure succeeds only
@@ -798,6 +854,7 @@ pub struct BulkJobItem {
 
     /// Idempotency key for this job
     #[validate(length(max = 255, message = "Idempotency key must be at most 255 characters"))]
+    #[validate(custom(function = "validate_no_nul"))]
     pub idempotency_key: Option<String>,
 
     /// Schedule time for this job
