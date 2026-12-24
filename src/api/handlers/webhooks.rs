@@ -343,6 +343,9 @@ pub async fn custom(
             },
         )
         .await?;
+        if row.0 == job_id {
+            crate::api::handlers::jobs::enforce_active_jobs_on(&mut tx, &org_id, 1).await?;
+        }
         tx.commit().await?;
         Ok(row)
     }

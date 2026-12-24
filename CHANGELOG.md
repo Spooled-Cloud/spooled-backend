@@ -53,6 +53,11 @@ A fix for a way to stall the server, and library updates. No migration.
 - **A dead-letter queue retry wakes the workers and tells the dashboard.** `POST /jobs/dlq/retry` now publishes the queue wake-up and the `job.status_changed` event and moves the pending gauge, as the retry of a single job does.
 - **`POST /jobs/bulk` announces the real status.** The `job.created` webhook of an item with a future `scheduled_at` said `pending`; it says `scheduled` now, as for `POST /jobs`.
 - **`PUT /jobs/{id}/priority` no longer reports a change that came too late.** A job claimed in the same moment was answered with a 200; it is the `404` for a job that is no longer waiting.
+- **The active-jobs limit holds for retries, by one rule.** The retry of a single job and of a workflow did not check it, so a Free organization could have any number of active jobs. They answer `429 QUOTA_EXCEEDED` (resource
+  `active_jobs`) when the job and the steps it brings back do not fit, and change nothing. `POST /jobs/dlq/retry` now retries what fits, oldest first, and lists the rest in `skipped_jobs`; it refused the whole request before. It
+  answers `429` only when nothing fits. No job leaves the dead-letter queue without a place in the queue.
+- **Parallel requests no longer overshoot the active-jobs limit.** `POST /jobs`, `POST /jobs/bulk`, workflows, inbound webhooks, schedule triggers and gRPC `Enqueue` count again under a lock, in the transaction that stores the job.
+- **A paused schedule can no longer open a queue over the plan's limit.** Resuming it, setting it active or triggering it checks the queue limit, as creating it does.
 
 ### Added
 

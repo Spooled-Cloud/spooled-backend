@@ -22,9 +22,10 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, error, info, warn};
 
 use crate::api::middleware::limits::{
-    check_job_limits_generic, check_new_queue_limit_generic, check_new_queue_limit_generic_conn,
-    check_payload_size_generic, daily_jobs_limit, lock_resource, queue_job_defaults,
-    queue_name_exists, refund_daily_jobs, try_increment_daily_jobs, LimitCheckError,
+    check_active_jobs_added, check_job_limits_generic, check_new_queue_limit_generic,
+    check_new_queue_limit_generic_conn, check_payload_size_generic, daily_jobs_limit,
+    lock_resource, queue_job_defaults, queue_name_exists, refund_daily_jobs,
+    try_increment_daily_jobs, LimitCheckError,
 };
 use crate::cache::RedisCache;
 use crate::config::{PlanLimits, QueueSettings, WorkerSettings};
@@ -886,6 +887,22 @@ impl QueueService for QueueServiceImpl {
                 return Err(enqueue_db_error_status(&e));
             }
         };
+        if result.1 {
+            if let Err(e) = check_active_jobs_added(&mut tx, &auth.organization_id, 1).await {
+                drop(tx);
+                refund_enqueue_quota(self.pool.as_ref(), &auth.organization_id, quota_reserved)
+                    .await;
+                return Err(match e {
+                    LimitCheckError::LimitExceeded(err) => {
+                        Status::resource_exhausted(err.to_string())
+                    }
+                    other => {
+                        error!(error = %other, "Failed to check the active jobs limit");
+                        Status::internal("Failed to check limits")
+                    }
+                });
+            }
+        }
         if let Err(e) = tx.commit().await {
             refund_enqueue_quota(self.pool.as_ref(), &auth.organization_id, quota_reserved).await;
             return Err(enqueue_db_error_status(&e));

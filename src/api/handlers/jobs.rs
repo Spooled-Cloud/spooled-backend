@@ -15,10 +15,10 @@ use validator::Validate;
 
 use crate::api::handlers::require_queue_access;
 use crate::api::middleware::limits::{
-    check_job_limits, check_new_queue_limit, check_new_queue_limit_conn, check_payload_size,
-    check_resource_limit, check_resource_limit_conn, daily_jobs_limit, increment_daily_jobs,
-    lock_resource, queue_job_defaults, queue_name_exists, refund_daily_jobs, resource_room_conn,
-    try_increment_daily_jobs,
+    check_active_jobs_added, check_job_limits, check_new_queue_limit, check_new_queue_limit_conn,
+    check_payload_size, check_resource_limit_conn, daily_jobs_limit, increment_daily_jobs,
+    limit_response, lock_active_jobs, lock_resource, queue_job_defaults, queue_name_exists,
+    refund_daily_jobs, resource_room_conn, try_increment_daily_jobs,
 };
 use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
@@ -616,6 +616,18 @@ pub(crate) async fn enforce_new_queue_on(
     Ok(())
 }
 
+/// [`check_active_jobs_added`] as an [`AppError`]. The last step before the commit
+/// of a transaction that put jobs into the queue.
+pub(crate) async fn enforce_active_jobs_on(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    org_id: &str,
+    added: usize,
+) -> AppResult<()> {
+    check_active_jobs_added(&mut *tx, org_id, added as u64)
+        .await
+        .map_err(|e| AppError::LimitExceeded(Box::new(limit_response(e))))
+}
+
 pub(crate) enum EnqueueGuardError {
     Database(sqlx::Error),
     Limit(axum::response::Response),
@@ -959,11 +971,18 @@ pub async fn create(
             return Err(job_insert_error(e));
         }
     };
+    let created = returned_id == job_id;
+    if created {
+        if let Err(refused) = enforce_active_jobs_on(&mut tx, &org_id, 1).await {
+            drop(tx);
+            refund_reserved_quota(&state, &org_id, quota_reserved, 1).await;
+            return Err(refused);
+        }
+    }
     if let Err(e) = tx.commit().await {
         refund_reserved_quota(&state, &org_id, quota_reserved, 1).await;
         return Err(job_insert_error(e));
     }
-    let created = returned_id == job_id;
 
     // Update metrics and usage counters
     if created {
@@ -1803,14 +1822,11 @@ pub async fn retry(
     // One transaction: the retry, re-opening the dependents its failure
     // cancelled, and putting its workflow back to running apply together.
     let mut tx = state.db.pool().begin().await?;
-    if before
-        .as_ref()
-        .is_some_and(|(_, _, workflow, _)| workflow.is_some())
-    {
-        // Reviving a failed workflow pays a max_workflows slot; take the cap's
-        // lock before any row lock, in the order workflow create/retry use.
-        lock_resource(&mut tx, &ctx.organization_id, "workflows").await?;
-    }
+    // Reviving a failed workflow pays a max_workflows slot; take the cap's
+    // lock before any row lock, in the order workflow create/retry use. A job
+    // outside a workflow takes it too, so that the retries of an org follow one
+    // another (see lock_active_jobs).
+    lock_resource(&mut tx, &ctx.organization_id, "workflows").await?;
 
     let job = sqlx::query_as::<_, Job>(
         r#"
@@ -1860,6 +1876,8 @@ pub async fn retry(
     let reopened = reopen_cancelled_dependents(&mut tx, &ctx.organization_id, &retried).await?;
     reopen_workflows(&mut tx, &ctx.organization_id, &retried, &reopened).await?;
     record_retried(&mut tx, &retried, &reopened, events::RETRY_SOURCE_JOB).await?;
+    // At the cap the job stays where it is, with its dead-letter entry.
+    enforce_active_jobs_on(&mut tx, &ctx.organization_id, 1 + reopened.len()).await?;
     tx.commit().await?;
 
     let old_status = before.map_or_else(|| "failed".to_string(), |(status, ..)| status);
@@ -2391,6 +2409,15 @@ pub async fn bulk_enqueue(
         }
         return Err(job_insert_error(sqlx::Error::RowNotFound));
     }
+    let inserted = rows
+        .iter()
+        .filter(|(_, returned_id, input_id, _)| returned_id.as_ref() == Some(input_id))
+        .count();
+    if let Err(refused) = enforce_active_jobs_on(&mut tx, &org_id, inserted).await {
+        drop(tx);
+        refund_reserved_quota(&state, &org_id, quota_reserved, job_count as i64).await;
+        return Err(refused);
+    }
     if let Err(e) = tx.commit().await {
         refund_reserved_quota(&state, &org_id, quota_reserved, job_count as i64).await;
         return Err(job_insert_error(e));
@@ -2677,6 +2704,129 @@ async fn dlq_jobs_held_by_the_workflow_cap(
     Ok(qb.build_query_scalar().fetch_all(&mut *conn).await?)
 }
 
+/// Put these dead-lettered jobs back into the queue, with the dependents their
+/// failure cancelled. Returns the jobs that were still dead-lettered and the ids
+/// of the dependents.
+async fn retry_dead_letters(
+    conn: &mut sqlx::PgConnection,
+    org_id: &str,
+    ids: &[String],
+) -> Result<(Vec<RetriedJob>, Vec<String>), sqlx::Error> {
+    // In id order, as the dependency sweep locks them.
+    sqlx::query(
+        "SELECT 1 FROM jobs WHERE id = ANY($1) AND organization_id = $2 ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(ids)
+    .bind(org_id)
+    .execute(&mut *conn)
+    .await?;
+    let retried: Vec<RetriedJob> = sqlx::query_as(
+        r#"
+        UPDATE jobs
+        SET
+            status = 'pending',
+            retry_count = 0,
+            last_error = NULL,
+            -- As in the retry of a single job.
+            expires_at = CASE WHEN expires_at <= NOW() THEN NULL ELSE expires_at END,
+            updated_at = NOW()
+        WHERE id = ANY($1) AND organization_id = $2 AND status = 'deadletter'
+        RETURNING id, queue_name, workflow_id
+        "#,
+    )
+    .bind(ids)
+    .bind(org_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let retried_job_ids: Vec<String> = retried.iter().map(|job| job.id.clone()).collect();
+    if retried_job_ids.is_empty() {
+        return Ok((retried, Vec::new()));
+    }
+
+    // Remove the corresponding dead_letter_queue audit rows — the job is live
+    // again, and nothing else ever deletes them (no FK), so they would dangle.
+    sqlx::query("DELETE FROM dead_letter_queue WHERE job_id = ANY($1) AND organization_id = $2")
+        .bind(&retried_job_ids)
+        .bind(org_id)
+        .execute(&mut *conn)
+        .await?;
+
+    // Reset child jobs that were blocked due to parent failure
+    // When a parent job is retried from DLQ, its child jobs (with dependencies_met = false)
+    // should have their dependencies recalculated
+    // SECURITY: Must include organization_id to prevent cross-tenant modification
+    // Gate children that were waiting on this parent. An any-mode child
+    // that another dependency already satisfied stays runnable:
+    // check_job_dependencies_met is true, and forcing FALSE here made the
+    // parent-failure sweep cancel it the next time this parent dead-letters.
+    let reset_children = sqlx::query(
+        r#"
+        UPDATE jobs
+        SET dependencies_met = (
+                COALESCE(dependency_mode, 'all') = 'any'
+                AND check_job_dependencies_met(id)
+            ),
+            updated_at = NOW()
+        WHERE parent_job_id = ANY($1)
+          AND organization_id = $2
+          AND status IN ('pending', 'scheduled')
+        "#,
+    )
+    .bind(&retried_job_ids)
+    .bind(org_id)
+    .execute(&mut *conn)
+    .await?;
+    if reset_children.rows_affected() > 0 {
+        info!(
+            parent_jobs = ?retried_job_ids,
+            reset_children = reset_children.rows_affected(),
+            "Reset child jobs for retried DLQ jobs"
+        );
+    }
+
+    let reopened = reopen_cancelled_dependents(&mut *conn, org_id, &retried_job_ids).await?;
+    Ok((retried, reopened))
+}
+
+/// [`retry_dead_letters`] for as many of `ids` as fit into `room`, in their
+/// order: all at once when they do, else one by one, each with its dependents or
+/// not at all. The third list is what stayed.
+async fn retry_what_fits(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    org_id: &str,
+    ids: &[String],
+    mut room: u64,
+) -> Result<(Vec<RetriedJob>, Vec<String>, Vec<String>), sqlx::Error> {
+    if ids.len() as u64 <= room {
+        let mut attempt = sqlx::Connection::begin(&mut **tx).await?;
+        let (retried, reopened) = retry_dead_letters(&mut attempt, org_id, ids).await?;
+        if (retried.len() + reopened.len()) as u64 <= room {
+            attempt.commit().await?;
+            return Ok((retried, reopened, Vec::new()));
+        }
+        attempt.rollback().await?;
+    }
+    let (mut retried, mut reopened, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    for id in ids {
+        if room > 0 {
+            let mut attempt = sqlx::Connection::begin(&mut **tx).await?;
+            let (job, with_it) =
+                retry_dead_letters(&mut attempt, org_id, std::slice::from_ref(id)).await?;
+            let needed = (job.len() + with_it.len()) as u64;
+            if needed <= room {
+                attempt.commit().await?;
+                room -= needed;
+                retried.extend(job);
+                reopened.extend(with_it);
+                continue;
+            }
+            attempt.rollback().await?;
+        }
+        skipped.push(id.clone());
+    }
+    Ok((retried, reopened, skipped))
+}
+
 /// Retry jobs from dead-letter queue
 ///
 /// Now uses safe_limit method
@@ -2720,54 +2870,6 @@ pub async fn retry_dlq(
         }
     }
 
-    // First, count how many jobs would be retried (to check limits)
-    // Note: Using subquery with LIMIT since COUNT(*) ignores LIMIT clause
-    let job_count: i64 = if let Some(ref job_ids) = request.job_ids {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM jobs WHERE id = ANY($1) AND organization_id = $2 AND status = 'deadletter' \
-             AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = jobs.workflow_id AND w.organization_id = jobs.organization_id AND w.status = 'cancelled')"
-        )
-        .bind(job_ids)
-        .bind(&ctx.organization_id)
-        .fetch_one(state.db.pool())
-        .await?
-    } else if let Some(ref queue_name) = request.queue_name {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM jobs WHERE organization_id = $1 AND queue_name = $2 AND status = 'deadletter' \
-             AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = jobs.workflow_id AND w.organization_id = jobs.organization_id AND w.status = 'cancelled') LIMIT $3) sub"
-        )
-        .bind(&ctx.organization_id)
-        .bind(queue_name)
-        .bind(limit)
-        .fetch_one(state.db.pool())
-        .await?
-    } else {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM jobs WHERE organization_id = $1 AND status = 'deadletter' \
-             AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = jobs.workflow_id AND w.organization_id = jobs.organization_id AND w.status = 'cancelled') LIMIT $2) sub"
-        )
-        .bind(&ctx.organization_id)
-        .bind(limit)
-        .fetch_one(state.db.pool())
-        .await?
-    };
-
-    // A retry adds to the active jobs, so that cap applies. It creates no new
-    // job, so the daily cap does not: an org at its daily cap could not retry
-    // its DLQ at all.
-    if job_count > 0 {
-        if let Err(response) = check_resource_limit(
-            state.db.pool(),
-            &ctx.organization_id,
-            "active_jobs",
-            job_count as u64,
-        )
-        .await
-        {
-            return Err(AppError::LimitExceeded(Box::new(response)));
-        }
-    }
-
     // One transaction for the retry and everything it re-opens (see retry()).
     // The workflows cap lock comes first, before any row lock.
     let mut tx = state.db.pool().begin().await?;
@@ -2793,14 +2895,9 @@ pub async fn retry_dlq(
         Err(response) => return Err(AppError::LimitExceeded(Box::new(response))),
     };
 
-    // The ids are picked in a subquery, so the outer UPDATE checks the status
-    // again: a job retried (or purged) by a concurrent request after the pick
-    // must not be reset a second time.
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-        "UPDATE jobs SET status = 'pending', retry_count = 0, last_error = NULL, \
-         expires_at = CASE WHEN expires_at <= NOW() THEN NULL ELSE expires_at END, \
-         updated_at = NOW() WHERE id IN (SELECT j.id",
-    );
+    // Oldest first. The UPDATE checks the status again: a job retried (or purged)
+    // by a concurrent request after this pick must not be reset a second time.
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("SELECT j.id");
     scope.push_from(&mut qb, org_id);
     if let Some(revivable) = &revivable {
         qb.push(" AND (w.status IS DISTINCT FROM 'failed' OR w.id = ANY(");
@@ -2813,20 +2910,40 @@ pub async fn retry_dlq(
     qb.push(" AND w.status IS DISTINCT FROM 'cancelled'");
     qb.push(" ORDER BY j.created_at ASC, j.id LIMIT ");
     qb.push_bind(limit);
-    qb.push(") AND organization_id = ");
-    qb.push_bind(org_id);
-    qb.push(" AND status = 'deadletter' RETURNING id, queue_name, workflow_id");
-    let retried_rows: Vec<RetriedJob> = qb.build_query_as().fetch_all(&mut *tx).await?;
+    let picked: Vec<String> = qb.build_query_scalar().fetch_all(&mut *tx).await?;
+
+    // A retry adds to the active jobs, so that cap applies, by the rule of a
+    // single retry: a job goes back with all its dependents or stays in the DLQ.
+    // What fits goes, the rest is reported as skipped. It creates no new job, so
+    // the daily cap does not count: an org at its daily cap could not retry its
+    // DLQ at all.
+    let active = lock_active_jobs(&mut tx, org_id)
+        .await
+        .map_err(|e| AppError::LimitExceeded(Box::new(limit_response(e))))?;
+    let (retried_rows, reopened, mut skipped_jobs) = match &active {
+        None => {
+            let (retried, reopened) = retry_dead_letters(&mut tx, org_id, &picked).await?;
+            (retried, reopened, Vec::new())
+        }
+        Some(active) => retry_what_fits(&mut tx, org_id, &picked, active.room()).await?,
+    };
+    if let (Some(active), true, false) = (&active, retried_rows.is_empty(), skipped_jobs.is_empty())
+    {
+        // Nothing fits: the cap's own answer, as for a single retry.
+        active
+            .check(active.room() + 1)
+            .map_err(|e| AppError::LimitExceeded(Box::new(limit_response(e))))?;
+    }
     let retried_job_ids: Vec<String> = retried_rows.iter().map(|job| job.id.clone()).collect();
     let retried_count = retried_job_ids.len() as i64;
 
-    let skipped_jobs = match &revivable {
+    let held_by_workflow_cap = match &revivable {
         Some(revivable) => {
             dlq_jobs_held_by_the_workflow_cap(&mut tx, org_id, scope, revivable, limit).await?
         }
         None => Vec::new(),
     };
-    if !skipped_jobs.is_empty() {
+    if !held_by_workflow_cap.is_empty() {
         if retried_job_ids.is_empty() {
             // Nothing else to retry: answer with the cap that holds them, as
             // POST /jobs/{id}/retry does for one such step.
@@ -2836,58 +2953,14 @@ pub async fn retry_dlq(
         }
         info!(
             org_id = %org_id,
-            skipped = skipped_jobs.len(),
+            skipped = held_by_workflow_cap.len(),
             "DLQ retry left steps of failed workflows the max_workflows cap cannot revive"
         );
     }
 
-    if !retried_job_ids.is_empty() {
-        // Remove the corresponding dead_letter_queue audit rows — the job is live
-        // again, and nothing else ever deletes them (no FK), so they would dangle.
-        sqlx::query(
-            "DELETE FROM dead_letter_queue WHERE job_id = ANY($1) AND organization_id = $2",
-        )
-        .bind(&retried_job_ids)
-        .bind(&ctx.organization_id)
-        .execute(&mut *tx)
-        .await?;
+    skipped_jobs.extend(held_by_workflow_cap);
+    skipped_jobs.truncate(limit as usize);
 
-        // Reset child jobs that were blocked due to parent failure
-        // When a parent job is retried from DLQ, its child jobs (with dependencies_met = false)
-        // should have their dependencies recalculated
-        // SECURITY: Must include organization_id to prevent cross-tenant modification
-        // Gate children that were waiting on this parent. An any-mode child
-        // that another dependency already satisfied stays runnable:
-        // check_job_dependencies_met is true, and forcing FALSE here made the
-        // parent-failure sweep cancel it the next time this parent dead-letters.
-        let reset_children = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET dependencies_met = (
-                    COALESCE(dependency_mode, 'all') = 'any'
-                    AND check_job_dependencies_met(id)
-                ),
-                updated_at = NOW()
-            WHERE parent_job_id = ANY($1)
-              AND organization_id = $2
-              AND status IN ('pending', 'scheduled')
-            "#,
-        )
-        .bind(&retried_job_ids)
-        .bind(&ctx.organization_id)
-        .execute(&mut *tx)
-        .await?;
-        if reset_children.rows_affected() > 0 {
-            info!(
-                parent_jobs = ?retried_job_ids,
-                reset_children = reset_children.rows_affected(),
-                "Reset child jobs for retried DLQ jobs"
-            );
-        }
-    }
-
-    let reopened =
-        reopen_cancelled_dependents(&mut tx, &ctx.organization_id, &retried_job_ids).await?;
     reopen_workflows(&mut tx, &ctx.organization_id, &retried_job_ids, &reopened).await?;
     record_retried(
         &mut tx,

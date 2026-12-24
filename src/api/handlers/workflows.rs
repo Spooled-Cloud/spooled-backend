@@ -606,6 +606,12 @@ pub async fn create(
             }
         }
 
+        crate::api::handlers::jobs::enforce_active_jobs_on(
+            &mut tx,
+            &ctx.organization_id,
+            request.jobs.len(),
+        )
+        .await?;
         tx.commit().await?;
 
         Ok::<(HashMap<String, String>, Vec<WorkflowJobMapping>), AppError>((
@@ -857,6 +863,14 @@ pub async fn retry(
         .execute(&mut *tx)
         .await?;
 
+    // All steps come back or none: at the active-jobs cap the workflow stays
+    // failed and can be retried later.
+    crate::api::handlers::jobs::enforce_active_jobs_on(
+        &mut tx,
+        &ctx.organization_id,
+        retried.len(),
+    )
+    .await?;
     tx.commit().await?;
 
     info!(

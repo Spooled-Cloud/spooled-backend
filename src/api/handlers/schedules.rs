@@ -12,11 +12,12 @@ use chrono::Utc;
 use serde::Deserialize;
 use tracing::{error, info};
 
+use crate::api::handlers::jobs::{enforce_new_queue_on, EnqueueGuardError};
 use crate::api::handlers::require_queue_access;
 use crate::api::middleware::limits::{
-    check_job_limits, check_new_queue_limit_conn, check_payload_size, check_payload_size_generic,
-    check_resource_limit_conn, daily_jobs_limit, lock_resource, queue_name_exists,
-    refund_daily_jobs, try_increment_daily_jobs, LimitCheckError,
+    check_active_jobs_added, check_job_limits, check_new_queue_limit_conn, check_payload_size,
+    check_payload_size_generic, check_resource_limit_conn, daily_jobs_limit, limit_response,
+    lock_resource, queue_name_exists, refund_daily_jobs, try_increment_daily_jobs, LimitCheckError,
 };
 use crate::api::middleware::validation::ValidatedJson;
 use crate::api::AppState;
@@ -24,6 +25,32 @@ use crate::models::{
     ApiKeyContext, CreateScheduleRequest, CreateScheduleResponse, CronSchedule, Schedule,
     UpdateScheduleRequest,
 };
+
+/// Refuse to wake a paused schedule up when its queue is new and the plan has no
+/// room for another. A paused schedule holds no queue, so any number of them
+/// could be created one after another and then opened by a resume or a trigger.
+/// Holds the queues lock until `tx` ends, like `POST /jobs`.
+async fn enforce_schedule_queue(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+    queue_name: &str,
+) -> Result<(), Response> {
+    let known = queue_name_exists(&mut *tx, org_id, queue_name)
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Failed to look up the schedule's queue");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to check limits").into_response()
+        })?;
+    enforce_new_queue_on(tx, org_id, queue_name, !known)
+        .await
+        .map_err(|guard| match guard {
+            EnqueueGuardError::Database(e) => {
+                error!(error = %e, "Failed to check the queue limit for a schedule");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to check limits").into_response()
+            }
+            EnqueueGuardError::Limit(response) => response,
+        })
+}
 
 async fn require_schedule_access(
     state: &AppState,
@@ -440,6 +467,7 @@ pub async fn update(
         })?;
         if active_now == Some(false) {
             check_resource_limit_conn(&mut tx, org_id, "schedules", 1).await?;
+            enforce_schedule_queue(&mut tx, org_id, &current.queue_name).await?;
         }
     }
 
@@ -622,6 +650,7 @@ pub async fn resume(
                     .into_response()
             })?;
         check_resource_limit_conn(&mut tx, &ctx.organization_id, "schedules", 1).await?;
+        enforce_schedule_queue(&mut tx, &ctx.organization_id, &current.queue_name).await?;
     }
 
     let schedule: Option<Schedule> = sqlx::query_as(
@@ -758,28 +787,45 @@ pub async fn trigger(
         }
     };
 
-    let insert_result = sqlx::query(
-        r#"
-        INSERT INTO jobs (
-            id, organization_id, queue_name, status, payload, priority,
-            max_retries, timeout_seconds, tags, created_at, updated_at
+    // One transaction with both caps, as for POST /jobs: a trigger may open the
+    // queue of a paused schedule, and it puts one more job into the queue.
+    let failed = |e: sqlx::Error| {
+        // Don't expose database error details
+        error!(error = %e, "Failed to create job from schedule trigger");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to create job").into_response()
+    };
+    let inserted: Result<(), Response> = async {
+        let mut tx = state.db.pool().begin().await.map_err(failed)?;
+        enforce_schedule_queue(&mut tx, &ctx.organization_id, &schedule.queue_name).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO jobs (
+                id, organization_id, queue_name, status, payload, priority,
+                max_retries, timeout_seconds, tags, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8, $9, $9)
+            "#,
         )
-        VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8, $9, $9)
-        "#,
-    )
-    .bind(&job_id)
-    .bind(&schedule.organization_id) // Uses org from schedule (already verified)
-    .bind(&schedule.queue_name)
-    .bind(&schedule.payload_template)
-    .bind(schedule.priority)
-    .bind(schedule.max_retries)
-    .bind(schedule.timeout_seconds)
-    .bind(&schedule.tags)
-    .bind(now)
-    .execute(state.db.pool())
+        .bind(&job_id)
+        .bind(&schedule.organization_id) // Uses org from schedule (already verified)
+        .bind(&schedule.queue_name)
+        .bind(&schedule.payload_template)
+        .bind(schedule.priority)
+        .bind(schedule.max_retries)
+        .bind(schedule.timeout_seconds)
+        .bind(&schedule.tags)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        check_active_jobs_added(&mut tx, &ctx.organization_id, 1)
+            .await
+            .map_err(limit_response)?;
+        tx.commit().await.map_err(failed)
+    }
     .await;
 
-    if let Err(e) = insert_result {
+    if let Err(response) = inserted {
         // Hand the reservation back: no job exists, so keeping the slot would shrink the
         // org's day for every failed insert. Must go through refund_daily_jobs — a negative
         // increment_daily_jobs assigns rather than adds across the daily reset, so a refund
@@ -791,9 +837,7 @@ pub async fn trigger(
                 tracing::warn!(error = %refund_err, org_id = %ctx.organization_id, "Failed to refund reserved daily job quota after schedule trigger insert failed");
             }
         }
-        // Don't expose database error details
-        error!(error = %e, "Failed to create job from schedule trigger");
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, "Failed to create job").into_response());
+        return Err(response);
     }
 
     // Update schedule's last_run_at and run_count
