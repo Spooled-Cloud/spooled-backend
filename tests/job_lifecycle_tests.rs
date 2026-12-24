@@ -1024,3 +1024,150 @@ async fn a_nul_in_a_grpc_enqueue_is_an_invalid_argument() {
     );
     assert_eq!(count(db.pool(), ACTIVE, &t.org_id).await, 0);
 }
+
+// ---- expiry ----
+
+const EXPIRE: &str = "UPDATE jobs SET expires_at = NOW() - INTERVAL '1 second' WHERE id = $1";
+const EXPIRES_AT: &str = "SELECT expires_at::TEXT FROM jobs WHERE id = $1";
+
+/// `expires_at` says until when a job may start. It deletes only jobs that
+/// never did; one that already ran keeps its record.
+#[tokio::test]
+async fn expiry_removes_only_jobs_that_never_started() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let received = receive(db.pool(), &t.org_id, &["job.failed"]).await;
+    let never = insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    let dead = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let waiting = insert_job(db.pool(), &t.org_id, "q", "scheduled").await;
+    exec(
+        db.pool(),
+        "UPDATE jobs SET retry_count = 1, started_at = NOW() - INTERVAL '1 minute', last_error = 'boom', \
+                scheduled_at = NOW() + INTERVAL '30 seconds' WHERE id = $1",
+        &waiting,
+    )
+    .await;
+    // Its last claim was given back undelivered, but an attempt has run.
+    let released = insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    exec(
+        db.pool(),
+        "UPDATE jobs SET retry_count = 1 WHERE id = $1",
+        &released,
+    )
+    .await;
+    for id in [&never, &dead, &waiting, &released] {
+        exec(db.pool(), EXPIRE, id).await;
+    }
+
+    scheduler(&db).cleanup_stale_workers().await.unwrap();
+
+    assert_eq!(status_of(db.pool(), &never).await, None);
+    assert_eq!(status_of(db.pool(), &dead).await.unwrap(), "deadletter");
+    for id in [&waiting, &released] {
+        // It can never be claimed again, so it must not stay active for ever.
+        assert_eq!(
+            status_of(db.pool(), id).await.as_deref(),
+            Some("deadletter")
+        );
+        let rows = "SELECT COUNT(*) FROM dead_letter_queue WHERE job_id = $1";
+        assert_eq!(count(db.pool(), rows, id).await, 1);
+        assert_eq!(events_of(db.pool(), id).await, ["deadlettered"]);
+        let error = text_of(db.pool(), LAST_ERROR, id).await.unwrap();
+        assert!(error.contains("expired"), "{error}");
+    }
+    let event = delivered(&received).await;
+    assert_eq!(event["status"], "deadletter", "{event}");
+    // A second pass finds nothing left to do.
+    scheduler(&db).cleanup_stale_workers().await.unwrap();
+    assert_eq!(events_of(db.pool(), &waiting).await, ["deadlettered"]);
+}
+
+/// A retried job past its `expires_at` was answered with 200, could not be
+/// claimed, and was deleted minutes later.
+#[tokio::test]
+async fn retrying_an_expired_job_makes_it_runnable_again() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let app = app(&db);
+    let single = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let bulk = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let flow = insert_workflow(db.pool(), &t.org_id, "failed", 2).await;
+    let step = uuid::Uuid::new_v4().to_string();
+    let next = uuid::Uuid::new_v4().to_string();
+    insert_job_as(db.pool(), &t.org_id, &step, "q", "deadletter", Some(&flow)).await;
+    insert_job_as(db.pool(), &t.org_id, &next, "q", "cancelled", Some(&flow)).await;
+    depend(db.pool(), &next, &step).await;
+    let reason =
+        "UPDATE jobs SET last_error = 'Dependency job failed or was deadlettered' WHERE id = $1";
+    exec(db.pool(), reason, &next).await;
+    // A dependent of a single retry comes back with it, and has to be able to run.
+    let child = insert_job(db.pool(), &t.org_id, "q", "cancelled").await;
+    depend(db.pool(), &child, &single).await;
+    exec(db.pool(), reason, &child).await;
+    for id in [&single, &bulk, &step, &next, &child] {
+        exec(db.pool(), EXPIRE, id).await;
+    }
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/jobs/{single}/retry"),
+        &t.key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(
+        &app,
+        "/api/v1/jobs/dlq/retry",
+        &t.key,
+        json!({"job_ids": [bulk]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/workflows/{flow}/retry"),
+        &t.key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for id in [&single, &bulk, &step, &next, &child] {
+        assert_eq!(status_of(db.pool(), id).await.unwrap(), "pending");
+        assert_eq!(text_of(db.pool(), EXPIRES_AT, id).await, None);
+    }
+    scheduler(&db).cleanup_stale_workers().await.unwrap();
+    let (status, body) = post(
+        &app,
+        "/api/v1/jobs/claim",
+        &t.key,
+        json!({"queue_name": "q", "worker_id": WORKER, "limit": 10}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobs"].as_array().unwrap().len(), 3, "{body}");
+}
+
+/// A deadline that is still ahead is the owner's and stays.
+#[tokio::test]
+async fn retrying_a_job_keeps_a_deadline_that_is_still_ahead() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let id = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let later = "UPDATE jobs SET expires_at = NOW() + INTERVAL '1 hour' WHERE id = $1";
+    exec(db.pool(), later, &id).await;
+    let before = text_of(db.pool(), EXPIRES_AT, &id).await;
+    let (status, body) = call(
+        &app(&db),
+        "POST",
+        &format!("/api/v1/jobs/{id}/retry"),
+        &t.key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(text_of(db.pool(), EXPIRES_AT, &id).await, before);
+}

@@ -271,7 +271,7 @@ Authorization: Bearer <token>
 | `idempotency_key` | string | No | Prevent duplicate jobs |
 | `tags` | array | No | Searchable tags |
 | `completion_webhook` | string | No | URL to notify on completion |
-| `expires_at` | datetime | No | Job expiration time |
+| `expires_at` | datetime | No | Until when the job may start (see the [jobs guide](./jobs.md#expiry)) |
 
 Response:
 ```json

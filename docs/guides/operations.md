@@ -281,6 +281,7 @@ The scheduler removes old data every 5 minutes, per organization, using the plan
 |------|-----------|-------|
 | Completed and cancelled jobs | Job retention (Free 3 days, Starter 14, Pro 30, Enterprise 90) | A cancelled step of a workflow that still exists is kept |
 | Failed and dead-lettered jobs, and their `dead_letter_queue` rows | Job retention | Kept while a pending, scheduled or processing job waits on them, and while their workflow exists (a failed workflow stays retryable until it is purged) |
+| Jobs that did not start before their `expires_at` | None: removed on the next pass | A job that already ran and waits for a retry is dead-lettered instead |
 | Workflows | Job retention, after they finish | Their steps are removed in the same pass |
 | `schedule_runs`, job history, delivery history | History retention (Free 1 day, Starter 7, Pro 30, Enterprise 90) | |
 | Workers | 7 days after going `offline` | Kept while a job is still assigned to them |

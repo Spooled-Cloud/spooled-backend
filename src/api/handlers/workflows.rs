@@ -767,8 +767,10 @@ pub async fn retry(
         SET status = 'pending',
             retry_count = 0,
             last_error = NULL,
-            started_at = NULL,
             completed_at = NULL,
+            -- As in the retry of a single job. started_at stays too: it tells the
+            -- expiry sweep that this job has run before.
+            expires_at = CASE WHEN jobs.expires_at <= NOW() THEN NULL ELSE jobs.expires_at END,
             dependencies_met = check_job_dependencies_met(jobs.id),
             updated_at = NOW()
         FROM (

@@ -290,6 +290,19 @@ plan's workflow limit, so the retry answers `429 QUOTA_EXCEEDED` when no slot is
 `403 feature_disabled` on a plan without workflows. A dead-lettered step of a `cancelled`
 workflow cannot be retried (`409`); DLQ retry skips such jobs.
 
+### Expiry
+
+`expires_at` says until when a job may start. No worker gets it after that time, and what happens to
+it (within about 5 minutes) depends on whether it ever ran:
+
+- A job that never started is removed. Jobs that waited for it are cancelled.
+- A job that ran, failed and is still waiting for its retry moves to the dead-letter queue, with
+  the event `job.failed` and its completion webhook.
+- Finished, failed and dead-lettered jobs are not touched: they stay for your plan's job retention.
+
+Retrying a job whose `expires_at` has passed (`POST /jobs/{id}/retry`, the dead-letter queue retry or
+a workflow retry) clears it, so that the job can run. A time that is still ahead is kept.
+
 ### List Jobs
 
 ```bash
@@ -348,7 +361,7 @@ See the [API usage guide](./api-usage.md#job-history).
 | `tags` | array | Searchable tags |
 | `scheduled_at` | datetime | Schedule for future execution |
 | `completion_webhook` | string | URL to POST on completion |
-| `expires_at` | datetime | Job expiration time; must be in the future and later than `scheduled_at` (otherwise `400`) |
+| `expires_at` | datetime | Until when the job may start; must be in the future and later than `scheduled_at` (otherwise `400`). See [Expiry](#expiry) |
 
 ---
 

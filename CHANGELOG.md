@@ -36,6 +36,10 @@ A fix for a way to stall the server, and library updates. No migration.
   PHP class) was answered with a 500 every time, over REST and gRPC, and the finished job ran again until its retries were used up. The character is now removed from results and errors.
 - **A NUL character in any other request is invalid input.** It is a `400 VALIDATION_ERROR` (gRPC `INVALID_ARGUMENT`) instead of a 500 (`INTERNAL`) that asks for a repeat: idempotency keys, worker ids, workflow steps, schedules,
   worker, queue, organization and webhook settings, and the payload, tags and key of a gRPC `Enqueue`. In `POST /jobs/bulk` only the item with the bad key fails; it used to take the whole batch down.
+- **`expires_at` no longer deletes jobs that already ran.** Five minutes after the time had passed the sweep also removed dead-lettered jobs, against the plan's retention, and jobs waiting for a retry, with their history and
+  without an event or completion webhook. It now removes only jobs that never started. A job that expires while it waits for a retry moves to the dead-letter queue and is announced like any other failure.
+- **Retrying an expired job makes it runnable.** The retry of a single job, the dead-letter queue retry and the workflow retry answered `200`, but no worker could claim the job and the sweep deleted it. An `expires_at` that has
+  passed is now cleared, also for the dependents that come back with the job; one that is still ahead is kept.
 
 ---
 
