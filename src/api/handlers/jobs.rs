@@ -23,7 +23,7 @@ use crate::api::middleware::limits::{
 use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
-use crate::models::ApiKeyContext;
+use crate::models::{columns, ApiKeyContext};
 use crate::models::{
     normalize_idempotency_key, ClaimJobsRequest, ClaimJobsResponse, ClaimedJob, CompleteJobRequest,
     CreateJobRequest, CreateJobResponse, FailJobRequest, HeartbeatJobRequest, Job, JobHistory,
@@ -365,20 +365,27 @@ fn job_list_query(
     limit: i64,
     offset: i64,
 ) -> QueryBuilder<Postgres> {
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("SELECT *");
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(concat!("SELECT ", columns!(jobs)));
     match filters.search.as_deref() {
         Some(search) if !search_types.is_empty() => {
             let part_rows = offset.saturating_add(limit).saturating_add(1);
-            qb.push(" FROM ((SELECT *");
+            qb.push(concat!(" FROM ((SELECT ", columns!(jobs)));
             scope.push_from(&mut qb, filters, true);
             push_search_columns(&mut qb, search, false);
             push_job_order(&mut qb, column, direction);
             qb.push(" LIMIT ");
             qb.push_bind(part_rows);
-            qb.push(") UNION ALL (SELECT j.* FROM UNNEST(");
+            qb.push(concat!(
+                ") UNION ALL (SELECT ",
+                columns!(jobs),
+                " FROM UNNEST("
+            ));
             qb.push_bind(search_types.to_vec());
             // `search_types` already honours a `job_type` filter.
-            qb.push("::TEXT[]) AS t(job_type) CROSS JOIN LATERAL (SELECT *");
+            qb.push(concat!(
+                "::TEXT[]) AS t(job_type) CROSS JOIN LATERAL (SELECT ",
+                columns!(jobs)
+            ));
             scope.push_from(&mut qb, filters, false);
             qb.push(" AND payload->>'job_type' = t.job_type");
             qb.push(JOB_TYPE_INDEXED);
@@ -1429,13 +1436,17 @@ pub async fn get(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
 ) -> AppResult<Json<Job>> {
-    let job = sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE id = $1 AND organization_id = $2")
-        .bind(&id)
-        .bind(&ctx.organization_id)
-        .fetch_optional(state.db.pool())
-        .await?
-        // Don't expose job ID in error message
-        .ok_or_else(|| AppError::NotFound("Job not found".to_string()))?;
+    let job = sqlx::query_as::<_, Job>(concat!(
+        "SELECT ",
+        columns!(jobs),
+        " FROM jobs WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    // Don't expose job ID in error message
+    .ok_or_else(|| AppError::NotFound("Job not found".to_string()))?;
 
     // Queue-scope: a key restricted to certain queues must not read jobs in other
     // queues. Return the same not-found so out-of-scope job existence isn't revealed.
@@ -1838,7 +1849,7 @@ pub async fn retry(
     // another (see lock_active_jobs).
     lock_resource(&mut tx, &ctx.organization_id, "workflows").await?;
 
-    let job = sqlx::query_as::<_, Job>(
+    let job = sqlx::query_as::<_, Job>(concat!(
         r#"
         UPDATE jobs
         SET
@@ -1859,9 +1870,9 @@ pub async fn retry(
                 AND w.organization_id = jobs.organization_id
                 AND w.status = 'cancelled'
           )
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(jobs)
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(&mut *tx)
@@ -3499,7 +3510,7 @@ mod tests {
         job_list_query(&scope, &filters, &types, order, 50, 0)
             .sql()
             .as_str()
-            .to_string()
+            .replace(columns!(jobs), "[columns]")
     }
 
     // W8-R2: `q` never compares its text with a payload. Job types matching

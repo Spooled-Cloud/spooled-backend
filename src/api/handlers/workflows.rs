@@ -27,11 +27,11 @@ use crate::{
     },
     error::{AppError, AppResult},
     models::{
-        AddDependenciesRequest, AddDependenciesResponse, ApiKeyContext, CreateWorkflowRequest,
-        CreateWorkflowResponse, DependencyInfo, Job, JobErrorResponse, JobWithDependencies,
-        Workflow, WorkflowDependencyResponse, WorkflowDetailResponse, WorkflowJobMapping,
-        WorkflowJobResponse, WorkflowProgress, WorkflowResponse, WorkflowStatus,
-        DEPENDENCY_CANCEL_REASONS,
+        columns, AddDependenciesRequest, AddDependenciesResponse, ApiKeyContext,
+        CreateWorkflowRequest, CreateWorkflowResponse, DependencyInfo, Job, JobErrorResponse,
+        JobWithDependencies, Workflow, WorkflowDependencyResponse, WorkflowDetailResponse,
+        WorkflowJobMapping, WorkflowJobResponse, WorkflowProgress, WorkflowResponse,
+        WorkflowStatus, DEPENDENCY_CANCEL_REASONS,
     },
     outgoing_webhooks::events,
 };
@@ -84,9 +84,11 @@ pub async fn list(
 
     // Use validated status
     let workflows: Vec<Workflow> = if let Some(status) = query.safe_status() {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            columns!(workflows),
             r#"
-            SELECT * FROM workflows
+            FROM workflows
             WHERE organization_id = $1 AND status = $2
               AND NOT EXISTS (
                   SELECT 1 FROM jobs j
@@ -95,8 +97,8 @@ pub async fn list(
               )
             ORDER BY created_at DESC
             LIMIT $3 OFFSET $4
-            "#,
-        )
+            "#
+        ))
         .bind(&ctx.organization_id)
         .bind(status)
         .bind(limit)
@@ -105,9 +107,11 @@ pub async fn list(
         .fetch_all(state.db.pool())
         .await?
     } else {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
+            "SELECT ",
+            columns!(workflows),
             r#"
-            SELECT * FROM workflows
+            FROM workflows
             WHERE organization_id = $1
               AND NOT EXISTS (
                   SELECT 1 FROM jobs j
@@ -116,8 +120,8 @@ pub async fn list(
               )
             ORDER BY created_at DESC
             LIMIT $2 OFFSET $3
-            "#,
-        )
+            "#
+        ))
         .bind(&ctx.organization_id)
         .bind(limit)
         .bind(offset)
@@ -139,22 +143,27 @@ pub async fn get(
     require_workflow_access(state.db.pool(), &ctx, &workflow_id).await?;
 
     // Fetch the workflow
-    let workflow: Workflow =
-        sqlx::query_as("SELECT * FROM workflows WHERE id = $1 AND organization_id = $2")
-            .bind(&workflow_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
+    let workflow: Workflow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&workflow_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
 
     // Fetch all jobs belonging to this workflow
-    let jobs: Vec<Job> = sqlx::query_as(
+    let jobs: Vec<Job> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(jobs),
         r#"
-        SELECT * FROM jobs
+        FROM jobs
         WHERE workflow_id = $1 AND organization_id = $2
         ORDER BY workflow_step ASC, created_at ASC
-        "#,
-    )
+        "#
+    ))
     .bind(&workflow_id)
     .bind(&ctx.organization_id)
     .fetch_all(state.db.pool())
@@ -732,13 +741,16 @@ pub async fn retry(
     // first commits, then observes status='running' and is rejected — instead of both
     // reading 'failed' outside the tx (TOCTOU) and double-resetting the jobs. An early
     // Err return below drops the tx, rolling back with no changes applied.
-    let workflow: Workflow =
-        sqlx::query_as("SELECT * FROM workflows WHERE id = $1 AND organization_id = $2 FOR UPDATE")
-            .bind(&workflow_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
+    let workflow: Workflow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows WHERE id = $1 AND organization_id = $2 FOR UPDATE"
+    ))
+    .bind(&workflow_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
 
     // Only allow retry on failed workflows
     if workflow.status_enum() != crate::models::WorkflowStatus::Failed {
@@ -928,13 +940,16 @@ pub async fn retry(
     }
 
     // Fetch and return the updated workflow
-    let workflow: Workflow =
-        sqlx::query_as("SELECT * FROM workflows WHERE id = $1 AND organization_id = $2")
-            .bind(&workflow_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
+    let workflow: Workflow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&workflow_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
 
     Ok(Json(workflow.into()))
 }
@@ -1062,13 +1077,16 @@ async fn cancel_workflow_once(
     .await?;
 
     // Fetch the response inside the transaction so it reflects the committed state.
-    let workflow: Workflow =
-        sqlx::query_as("SELECT * FROM workflows WHERE id = $1 AND organization_id = $2")
-            .bind(&workflow_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
+    let workflow: Workflow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&workflow_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
 
     tx.commit().await?;
     Ok(workflow)

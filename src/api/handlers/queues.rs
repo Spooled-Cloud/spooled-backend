@@ -14,7 +14,7 @@ use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ApiKeyContext, PauseQueueRequest, PauseQueueResponse, QueueConfig, QueueConfigSummary,
+    columns, ApiKeyContext, PauseQueueRequest, PauseQueueResponse, QueueConfig, QueueConfigSummary,
     QueueStats, ResumeQueueResponse, UpsertQueueConfigRequest,
 };
 
@@ -32,9 +32,11 @@ pub async fn list(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
 ) -> AppResult<Json<Vec<QueueConfigSummary>>> {
-    let configs = sqlx::query_as::<_, QueueConfig>(
-        "SELECT * FROM queue_config WHERE organization_id = $1 ORDER BY queue_name ASC LIMIT $2",
-    )
+    let configs = sqlx::query_as::<_, QueueConfig>(concat!(
+        "SELECT ",
+        columns!(queue_config),
+        " FROM queue_config WHERE organization_id = $1 ORDER BY queue_name ASC LIMIT $2"
+    ))
     .bind(&ctx.organization_id)
     .bind(MAX_QUEUES_PER_PAGE)
     .fetch_all(state.db.pool())
@@ -130,9 +132,11 @@ pub async fn get(
     validate_queue_name_param(&name)?;
     require_queue_access(&ctx, &name)?;
 
-    if let Some(config) = sqlx::query_as::<_, QueueConfig>(
-        "SELECT * FROM queue_config WHERE queue_name = $1 AND organization_id = $2",
-    )
+    if let Some(config) = sqlx::query_as::<_, QueueConfig>(concat!(
+        "SELECT ",
+        columns!(queue_config),
+        " FROM queue_config WHERE queue_name = $1 AND organization_id = $2"
+    ))
     .bind(&name)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -195,12 +199,15 @@ pub async fn update_config(
     // Check if queue already exists (to distinguish create vs update).
     // Load the row so omitted upsert fields keep current values — unwrap_or(default)
     // would re-enable a paused queue and replace settings with {}.
-    let existing: Option<QueueConfig> =
-        sqlx::query_as("SELECT * FROM queue_config WHERE queue_name = $1 AND organization_id = $2")
-            .bind(&name)
-            .bind(&ctx.organization_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing: Option<QueueConfig> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(queue_config),
+        " FROM queue_config WHERE queue_name = $1 AND organization_id = $2"
+    ))
+    .bind(&name)
+    .bind(&ctx.organization_id)
+    .fetch_optional(&mut *tx)
+    .await?;
 
     // Only check the limit when this creates a NEW queue. A queue that already
     // exists implicitly (it holds jobs, or an active schedule targets it) is
@@ -239,7 +246,7 @@ pub async fn update_config(
         request.settings.as_ref(),
     );
 
-    let config = sqlx::query_as::<_, QueueConfig>(
+    let config = sqlx::query_as::<_, QueueConfig>(concat!(
         r#"
         INSERT INTO queue_config (
             id, organization_id, queue_name, max_retries, default_timeout,
@@ -254,9 +261,9 @@ pub async fn update_config(
             enabled = EXCLUDED.enabled,
             settings = COALESCE(EXCLUDED.settings, queue_config.settings),
             updated_at = NOW()
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(queue_config)
+    ))
     .bind(&ctx.organization_id) // Use authenticated org context
     .bind(&name)
     .bind(max_retries)

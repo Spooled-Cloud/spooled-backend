@@ -13,7 +13,7 @@ use tracing::{debug, error, info, warn};
 
 use super::events;
 use super::format::body_for;
-use crate::models::{OutgoingWebhook, WebhookFormat};
+use crate::models::{columns, OutgoingWebhook, WebhookFormat};
 use crate::security::{
     build_outbound_http_client, validate_webhook_url as validate_url_ssrf, UrlValidationOptions,
 };
@@ -585,14 +585,16 @@ impl Inner {
         organization_id: &str,
         mut carried: Option<OwnedSemaphorePermit>,
     ) -> Result<()> {
-        let webhooks = sqlx::query_as::<_, OutgoingWebhook>(
+        let webhooks = sqlx::query_as::<_, OutgoingWebhook>(concat!(
+            "SELECT ",
+            columns!(outgoing_webhooks),
             r#"
-            SELECT * FROM outgoing_webhooks
+            FROM outgoing_webhooks
             WHERE organization_id = $1
             AND enabled = true
             AND $2 = ANY(events)
-            "#,
-        )
+            "#
+        ))
         .bind(organization_id)
         .bind(event)
         .fetch_all(&self.pool)
@@ -730,10 +732,14 @@ impl Inner {
         // may have disabled it since the event was queued, and a new URL or
         // secret applies to the next attempt.
         let event = delivery.body["event"].as_str().unwrap_or_default();
-        match sqlx::query_as::<_, OutgoingWebhook>("SELECT * FROM outgoing_webhooks WHERE id = $1")
-            .bind(&delivery.webhook.id)
-            .fetch_optional(&self.pool)
-            .await
+        match sqlx::query_as::<_, OutgoingWebhook>(concat!(
+            "SELECT ",
+            columns!(outgoing_webhooks),
+            " FROM outgoing_webhooks WHERE id = $1"
+        ))
+        .bind(&delivery.webhook.id)
+        .fetch_optional(&self.pool)
+        .await
         {
             Ok(Some(current)) if current.enabled && current.events.iter().any(|e| e == event) => {
                 delivery.webhook = current

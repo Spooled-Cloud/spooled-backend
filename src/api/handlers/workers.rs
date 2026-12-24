@@ -13,8 +13,8 @@ use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    is_claimable_queue_name, ApiKeyContext, RegisterWorkerRequest, RegisterWorkerResponse, Worker,
-    WorkerHeartbeatRequest, WorkerResponse, WorkerSummary, WORKER_ID_UNAVAILABLE,
+    columns, is_claimable_queue_name, ApiKeyContext, RegisterWorkerRequest, RegisterWorkerResponse,
+    Worker, WorkerHeartbeatRequest, WorkerResponse, WorkerSummary, WORKER_ID_UNAVAILABLE,
 };
 
 /// Maximum workers per page
@@ -47,9 +47,11 @@ pub async fn list(
 ) -> AppResult<Json<Vec<WorkerSummary>>> {
     // Use constant instead of hardcoded value
     let workers = if ctx.is_unrestricted() {
-        sqlx::query_as::<_, Worker>(
-            "SELECT * FROM workers WHERE organization_id = $1 ORDER BY last_heartbeat DESC LIMIT $2",
-        )
+        sqlx::query_as::<_, Worker>(concat!(
+            "SELECT ",
+            columns!(workers),
+            " FROM workers WHERE organization_id = $1 ORDER BY last_heartbeat DESC LIMIT $2"
+        ))
         .bind(&ctx.organization_id)
         .bind(MAX_WORKERS_PER_PAGE)
         .fetch_all(state.db.pool())
@@ -58,9 +60,11 @@ pub async fn list(
         // Every queue the worker serves (`queue_names`, else `queue_name`) must be
         // in the key's scope, `prefix.*` entries included: the SQL form of
         // `ensure_worker_in_scope`.
-        sqlx::query_as::<_, Worker>(
+        sqlx::query_as::<_, Worker>(concat!(
+            "SELECT ",
+            columns!(workers),
             r#"
-            SELECT * FROM workers
+            FROM workers
             WHERE organization_id = $1
               AND NOT EXISTS (
                   SELECT 1
@@ -72,8 +76,8 @@ pub async fn list(
               )
             ORDER BY last_heartbeat DESC
             LIMIT $3
-            "#,
-        )
+            "#
+        ))
         .bind(&ctx.organization_id)
         .bind(&ctx.queues)
         .bind(MAX_WORKERS_PER_PAGE)
@@ -161,9 +165,11 @@ pub async fn register(
     // queues. Locked, and read under the advisory lock every registration of
     // this org takes, so the row cannot change before the upsert.
     if !ctx.is_unrestricted() {
-        let existing = sqlx::query_as::<_, Worker>(
-            "SELECT * FROM workers WHERE id = $1 AND organization_id = $2 FOR UPDATE",
-        )
+        let existing = sqlx::query_as::<_, Worker>(concat!(
+            "SELECT ",
+            columns!(workers),
+            " FROM workers WHERE id = $1 AND organization_id = $2 FOR UPDATE"
+        ))
         .bind(&worker_id)
         .bind(&ctx.organization_id)
         .fetch_optional(&mut *tx)
@@ -286,14 +292,17 @@ pub async fn get(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
 ) -> AppResult<Json<WorkerResponse>> {
-    let worker =
-        sqlx::query_as::<_, Worker>("SELECT * FROM workers WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            // Don't expose worker ID in error message
-            .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
+    let worker = sqlx::query_as::<_, Worker>(concat!(
+        "SELECT ",
+        columns!(workers),
+        " FROM workers WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    // Don't expose worker ID in error message
+    .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
 
     ensure_worker_in_scope(&ctx, &worker)?;
 
@@ -321,13 +330,16 @@ pub async fn heartbeat(
         "healthy".to_string()
     };
 
-    let worker =
-        sqlx::query_as::<_, Worker>("SELECT * FROM workers WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
+    let worker = sqlx::query_as::<_, Worker>(concat!(
+        "SELECT ",
+        columns!(workers),
+        " FROM workers WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
     ensure_worker_in_scope(&ctx, &worker)?;
 
     // Use validated status
@@ -367,13 +379,16 @@ pub async fn deregister(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     // Get worker's current status before updating (with org check)
-    let worker =
-        sqlx::query_as::<_, Worker>("SELECT * FROM workers WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
+    let worker = sqlx::query_as::<_, Worker>(concat!(
+        "SELECT ",
+        columns!(workers),
+        " FROM workers WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
     ensure_worker_in_scope(&ctx, &worker)?;
     let previous_status = worker.status;
 

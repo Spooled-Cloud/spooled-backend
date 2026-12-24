@@ -81,16 +81,19 @@ pub struct ResourceCounts {
     pub jobs_today: u64,
 }
 
+/// Everything the plan limits, counted. The columns are named: see `columns!`.
+const RESOURCE_COUNTS_SQL: &str = "SELECT active_jobs, queues, workers, api_keys, schedules, \
+     workflows, webhooks, jobs_today FROM get_org_resource_counts($1)";
+
 /// Get current resource counts for an organization
 pub async fn get_resource_counts(
     pool: &PgPool,
     org_id: &str,
 ) -> Result<ResourceCounts, sqlx::Error> {
-    let row: (i64, i64, i64, i64, i64, i64, i64, i64) =
-        sqlx::query_as("SELECT * FROM get_org_resource_counts($1)")
-            .bind(org_id)
-            .fetch_one(pool)
-            .await?;
+    let row: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(RESOURCE_COUNTS_SQL)
+        .bind(org_id)
+        .fetch_one(pool)
+        .await?;
 
     Ok(ResourceCounts {
         active_jobs: row.0 as u64,
@@ -280,15 +283,14 @@ async fn resource_count_conn(
     org_id: &str,
     resource: &str,
 ) -> Result<Option<u64>, Response> {
-    let row: (i64, i64, i64, i64, i64, i64, i64, i64) =
-        sqlx::query_as("SELECT * FROM get_org_resource_counts($1)")
-            .bind(org_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to get resource counts");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
-            })?;
+    let row: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(RESOURCE_COUNTS_SQL)
+        .bind(org_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to get resource counts");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+        })?;
 
     Ok(match resource {
         "jobs_per_day" => Some(row.7 as u64),
@@ -623,12 +625,11 @@ pub async fn check_new_queue_limit_generic_conn(
     if limits.max_queues.is_none() {
         return Ok(());
     }
-    let row: (i64, i64, i64, i64, i64, i64, i64, i64) =
-        sqlx::query_as("SELECT * FROM get_org_resource_counts($1)")
-            .bind(org_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| LimitCheckError::Database(e.to_string()))?;
+    let row: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(RESOURCE_COUNTS_SQL)
+        .bind(org_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| LimitCheckError::Database(e.to_string()))?;
     limits
         .check_limit("queues", row.1 as u64, new_queues)
         .map_err(LimitCheckError::LimitExceeded)

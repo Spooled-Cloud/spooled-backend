@@ -9,6 +9,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A release that adds a column to a table no longer breaks the servers still running the version before it.** Statements read `SELECT *` and `RETURNING *`, and Postgres refuses a prepared statement whose
+  result columns have changed. During a rolling upgrade every claim, job list and queue or schedule call of the old servers failed with a 500 until their connections were replaced, up to an hour, while
+  `/health/ready` stayed green. Every statement now names its columns. This helps from this version on: see "Upgrading several servers from 0.1.133 or older" in the deployment guide.
+
 ---
 
 ## [0.1.133] - 2026-12-24

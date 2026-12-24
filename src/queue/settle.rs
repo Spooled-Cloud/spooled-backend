@@ -218,7 +218,8 @@ pub async fn fail(
               AND lease_expires_at > NOW()
               AND lease_id = $6
               AND queue_in_key_scope(queue_name, $7::TEXT[])
-            RETURNING *
+            RETURNING id, organization_id, queue_name, status, payload, retry_count,
+                      scheduled_at, completion_webhook, completion_webhook_secret
         ),
         audit AS (
             INSERT INTO dead_letter_queue (

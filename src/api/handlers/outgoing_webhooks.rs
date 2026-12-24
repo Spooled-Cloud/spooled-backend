@@ -25,7 +25,7 @@ use crate::api::middleware::limits::{check_resource_limit_conn, lock_resource};
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    validate_webhook_format, ApiKeyContext, CreateOutgoingWebhookRequest, OutgoingWebhook,
+    columns, validate_webhook_format, ApiKeyContext, CreateOutgoingWebhookRequest, OutgoingWebhook,
     OutgoingWebhookDelivery, OutgoingWebhookSummary, TestWebhookResponse,
     UpdateOutgoingWebhookRequest, WebhookFormat, VALID_WEBHOOK_EVENTS,
 };
@@ -575,21 +575,26 @@ pub async fn retry_delivery(
         .map_err(|_| AppError::Validation("Invalid delivery ID format".to_string()))?;
 
     // Verify webhook belongs to organization
-    let webhook: Option<OutgoingWebhook> =
-        sqlx::query_as("SELECT * FROM outgoing_webhooks WHERE id = $1 AND organization_id = $2")
-            .bind(&webhook_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?;
+    let webhook: Option<OutgoingWebhook> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(outgoing_webhooks),
+        " FROM outgoing_webhooks WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&webhook_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?;
 
     if webhook.is_none() {
         return Err(AppError::NotFound("Webhook not found".to_string()));
     }
 
     // Verify delivery exists and belongs to webhook
-    let delivery: Option<OutgoingWebhookDelivery> = sqlx::query_as(
-        "SELECT * FROM outgoing_webhook_deliveries WHERE id = $1 AND webhook_id = $2",
-    )
+    let delivery: Option<OutgoingWebhookDelivery> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(outgoing_webhook_deliveries),
+        " FROM outgoing_webhook_deliveries WHERE id = $1 AND webhook_id = $2"
+    ))
     .bind(&delivery_id)
     .bind(&webhook_id)
     .fetch_optional(state.db.pool())

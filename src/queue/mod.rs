@@ -14,7 +14,7 @@ pub mod settle;
 
 use self::settle::{HeldLease, Settled};
 use crate::cache::RedisCache;
-use crate::models::Job;
+use crate::models::{columns, Job};
 
 /// Outcome of a worker-scoped job operation (complete / fail / heartbeat).
 ///
@@ -65,9 +65,10 @@ pub struct FailByWorkerOutcome {
 ///
 /// Binds: `$1` worker id, `$2` lease id prefix, `$3` org id, `$4` queue,
 /// `$5` batch size, `$6` lease length in seconds.
-pub const CLAIM_BATCH_SQL: &str = r#"
+pub const CLAIM_BATCH_SQL: &str = concat!(
+    r#"
     WITH eligible_jobs AS (
-        SELECT id
+        SELECT id AS eligible_id
         FROM jobs
         WHERE
             organization_id = $3
@@ -84,15 +85,16 @@ pub const CLAIM_BATCH_SQL: &str = r#"
     SET
         status = 'processing',
         assigned_worker_id = $1,
-        lease_id = $2 || '-' || jobs.id,
+        lease_id = $2 || '-' || id,
         lease_expires_at = NOW() + make_interval(secs => $6::INT),
         lease_duration_secs = $6::INT,
         started_at = NOW(),
         updated_at = NOW()
     FROM eligible_jobs
-    WHERE jobs.id = eligible_jobs.id
-    RETURNING jobs.*
-"#;
+    WHERE id = eligible_id
+    RETURNING "#,
+    columns!(jobs)
+);
 
 /// The job that already holds an idempotency key, found after an
 /// `INSERT ... ON CONFLICT DO NOTHING` that inserted nothing.
@@ -565,7 +567,7 @@ impl QueueManager {
         let lease_id = Uuid::new_v4().to_string();
 
         // Also added expires_at check to skip expired jobs
-        let job = sqlx::query_as::<_, Job>(
+        let job = sqlx::query_as::<_, Job>(concat!(
             r#"
             UPDATE jobs
             SET
@@ -589,9 +591,9 @@ impl QueueManager {
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
-            RETURNING *
-            "#,
-        )
+            RETURNING "#,
+            columns!(jobs)
+        ))
         .bind(worker_id)
         .bind(&lease_id)
         .bind(org_id)
@@ -952,12 +954,15 @@ impl QueueManager {
     )]
     pub async fn fail(&self, job_id: &str, organization_id: &str, error: &str) -> Result<()> {
         // Get job to check retry count - NOW INCLUDES organization_id check
-        let job =
-            sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE id = $1 AND organization_id = $2")
-                .bind(job_id)
-                .bind(organization_id)
-                .fetch_optional(&*self.db)
-                .await?;
+        let job = sqlx::query_as::<_, Job>(concat!(
+            "SELECT ",
+            columns!(jobs),
+            " FROM jobs WHERE id = $1 AND organization_id = $2"
+        ))
+        .bind(job_id)
+        .bind(organization_id)
+        .fetch_optional(&*self.db)
+        .await?;
 
         let Some(job) = job else {
             warn!(job_id = %job_id, organization_id = %organization_id, "Job not found for failure or belongs to different organization");

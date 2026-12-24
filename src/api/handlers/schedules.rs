@@ -22,7 +22,7 @@ use crate::api::middleware::limits::{
 use crate::api::middleware::validation::ValidatedJson;
 use crate::api::AppState;
 use crate::models::{
-    ApiKeyContext, CreateScheduleRequest, CreateScheduleResponse, CronSchedule, Schedule,
+    columns, ApiKeyContext, CreateScheduleRequest, CreateScheduleResponse, CronSchedule, Schedule,
     UpdateScheduleRequest,
 };
 
@@ -105,9 +105,10 @@ pub async fn list(
     // are what the Go and Python SDKs send; they used to be ignored, so a filtered
     // call returned every schedule and an offset loop re-read page one forever.
     // `id` breaks created_at ties so offset pages neither repeat nor skip rows.
-    let schedules: Vec<Schedule> = sqlx::query_as(
+    let schedules: Vec<Schedule> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
         r#"
-        SELECT *
         FROM schedules
         WHERE organization_id = $1
           AND queue_in_key_scope(queue_name, $3::TEXT[])
@@ -115,8 +116,8 @@ pub async fn list(
           AND ($5::BOOLEAN IS NULL OR is_active = $5)
         ORDER BY created_at DESC, id DESC
         LIMIT $2 OFFSET $6
-        "#,
-    )
+        "#
+    ))
     .bind(org_id)
     .bind(params.safe_limit()) // Use bounded limit
     .bind(ctx.queue_scope_filter())
@@ -148,20 +149,23 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> Result<Json<Schedule>, (StatusCode, String)> {
     require_schedule_access(&state, &ctx, &id).await?;
-    let schedule: Option<Schedule> =
-        sqlx::query_as("SELECT * FROM schedules WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await
-            // Don't leak database error details
-            .map_err(|e| {
-                error!(error = %e, "Failed to get schedule");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to get schedule".to_string(),
-                )
-            })?;
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
+        " FROM schedules WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await
+    // Don't leak database error details
+    .map_err(|e| {
+        error!(error = %e, "Failed to get schedule");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to get schedule".to_string(),
+        )
+    })?;
 
     schedule
         .map(Json)
@@ -372,16 +376,19 @@ pub async fn update(
         .await
         .map_err(IntoResponse::into_response)?;
 
-    let current: Option<Schedule> =
-        sqlx::query_as("SELECT * FROM schedules WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(org_id)
-            .fetch_optional(state.db.pool())
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to load schedule for update");
-                internal("Failed to update schedule")
-            })?;
+    let current: Option<Schedule> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
+        " FROM schedules WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(org_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to load schedule for update");
+        internal("Failed to update schedule")
+    })?;
     let current = current
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Schedule not found".to_string()).into_response())?;
 
@@ -471,7 +478,7 @@ pub async fn update(
         }
     }
 
-    let schedule: Option<Schedule> = sqlx::query_as(
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
         r#"
         UPDATE schedules
         SET
@@ -489,9 +496,9 @@ pub async fn update(
             metadata = COALESCE($14, metadata),
             updated_at = NOW()
         WHERE id = $1 AND organization_id = $2
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(schedules)
+    ))
     .bind(&id)
     .bind(org_id)
     .bind(&req.name)
@@ -566,14 +573,14 @@ pub async fn pause(
     Path(id): Path<String>,
 ) -> Result<Json<Schedule>, (StatusCode, String)> {
     require_schedule_access(&state, &ctx, &id).await?;
-    let schedule: Option<Schedule> = sqlx::query_as(
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
         r#"
         UPDATE schedules
         SET is_active = FALSE, updated_at = NOW()
         WHERE id = $1 AND organization_id = $2
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(schedules)
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -605,21 +612,24 @@ pub async fn resume(
         .await
         .map_err(|(status, msg)| (status, msg).into_response())?;
     // Get current cron expression to calculate next run
-    let current: Option<Schedule> =
-        sqlx::query_as("SELECT * FROM schedules WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await
-            // Don't expose database error details
-            .map_err(|e| {
-                error!(error = %e, "Failed to get schedule for resume");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to get schedule".to_string(),
-                )
-                    .into_response()
-            })?;
+    let current: Option<Schedule> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
+        " FROM schedules WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await
+    // Don't expose database error details
+    .map_err(|e| {
+        error!(error = %e, "Failed to get schedule for resume");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to get schedule".to_string(),
+        )
+            .into_response()
+    })?;
 
     let current = current
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Schedule not found".to_string()).into_response())?;
@@ -653,14 +663,14 @@ pub async fn resume(
         enforce_schedule_queue(&mut tx, &ctx.organization_id, &current.queue_name).await?;
     }
 
-    let schedule: Option<Schedule> = sqlx::query_as(
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
         r#"
         UPDATE schedules
         SET is_active = TRUE, next_run_at = $2, updated_at = NOW()
         WHERE id = $1 AND organization_id = $3
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(schedules)
+    ))
     .bind(&id)
     .bind(next_run)
     .bind(&ctx.organization_id)
@@ -700,17 +710,20 @@ pub async fn trigger(
     Path(id): Path<String>,
 ) -> Result<Json<TriggerResponse>, Response> {
     // Get schedule with org check
-    let schedule: Option<Schedule> =
-        sqlx::query_as("SELECT * FROM schedules WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await
-            // Don't expose database error details
-            .map_err(|e| {
-                error!(error = %e, "Failed to get schedule for trigger");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Failed to get schedule").into_response()
-            })?;
+    let schedule: Option<Schedule> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(schedules),
+        " FROM schedules WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await
+    // Don't expose database error details
+    .map_err(|e| {
+        error!(error = %e, "Failed to get schedule for trigger");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to get schedule").into_response()
+    })?;
 
     let schedule =
         schedule.ok_or_else(|| (StatusCode::NOT_FOUND, "Schedule not found").into_response())?;

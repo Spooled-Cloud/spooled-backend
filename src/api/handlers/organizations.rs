@@ -15,7 +15,7 @@ use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ApiKeyContext, CreateOrganizationRequest, Organization, OrganizationSummary,
+    columns, ApiKeyContext, CreateOrganizationRequest, Organization, OrganizationSummary,
     UpdateOrganizationRequest,
 };
 
@@ -404,11 +404,14 @@ pub async fn list(
     Extension(ctx): Extension<ApiKeyContext>,
 ) -> AppResult<Json<Vec<OrganizationSummary>>> {
     // Users can only see their own organization
-    let organizations =
-        sqlx::query_as::<_, Organization>("SELECT * FROM organizations WHERE id = $1")
-            .bind(&ctx.organization_id)
-            .fetch_all(state.db.pool())
-            .await?;
+    let organizations = sqlx::query_as::<_, Organization>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&ctx.organization_id)
+    .fetch_all(state.db.pool())
+    .await?;
 
     let summaries: Vec<OrganizationSummary> = organizations.into_iter().map(Into::into).collect();
     Ok(Json(summaries))
@@ -597,11 +600,10 @@ pub async fn create(
     // an organization that nobody could authenticate to.
     let mut tx = state.db.pool().begin().await?;
     let org = sqlx::query_as::<_, Organization>(
-        r#"
+        concat!(r#"
         INSERT INTO organizations (id, name, slug, plan_tier, billing_email, settings, created_at, updated_at)
         VALUES ($1, $2, $3, $7, $4, $5, $6, $6)
-        RETURNING *
-        "#,
+        RETURNING "#, columns!(organizations)),
     )
     .bind(&org_id)
     .bind(&request.name)
@@ -678,9 +680,11 @@ pub async fn get(
         return Err(AppError::NotFound(format!("Organization {} not found", id)));
     }
 
-    let mut org = sqlx::query_as::<_, OrganizationWithPendingEmail>(
-        "SELECT * FROM organizations WHERE id = $1",
-    )
+    let mut org = sqlx::query_as::<_, OrganizationWithPendingEmail>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        ", pending_billing_email FROM organizations WHERE id = $1"
+    ))
     .bind(&id)
     .fetch_optional(state.db.pool())
     .await?
@@ -711,11 +715,15 @@ pub async fn members(
         return Err(AppError::NotFound(format!("Organization {} not found", id)));
     }
 
-    let org = sqlx::query_as::<_, Organization>("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    let org = sqlx::query_as::<_, Organization>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
 
     #[derive(sqlx::FromRow)]
     struct ApiKeyRow {
@@ -780,11 +788,15 @@ pub async fn update(
     }
 
     // Check if org exists
-    let existing = sqlx::query_as::<_, Organization>("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    let existing = sqlx::query_as::<_, Organization>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
 
     // No duplicate check: a 409 here would let any API key holder test which
     // addresses have an account (email enumeration). The address is stored
@@ -821,7 +833,7 @@ pub async fn update(
     // one waits in `pending_billing_email`, and sending the active address
     // again withdraws it. Without a verified address there is nothing to keep,
     // and the new one replaces it, unverified. Every CASE reads the old row.
-    let org = sqlx::query_as::<_, OrganizationWithPendingEmail>(
+    let org = sqlx::query_as::<_, OrganizationWithPendingEmail>(concat!(
         r#"
         UPDATE organizations
         SET name = $1,
@@ -849,9 +861,10 @@ pub async fn update(
             settings = $3,
             updated_at = NOW()
         WHERE id = $4
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(organizations),
+        ", pending_billing_email"
+    ))
     .bind(&name)
     .bind(&billing_email)
     .bind(&settings)
@@ -925,11 +938,15 @@ pub async fn delete(
     }
 
     // Stop billing first: if the subscription cannot be canceled, keep the org.
-    let org = sqlx::query_as::<_, Organization>("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    let org = sqlx::query_as::<_, Organization>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
     crate::api::handlers::billing::cancel_subscription_before_org_delete(&state, &org).await?;
 
     // CRITICAL: Get API key hashes BEFORE deleting, for cache invalidation
@@ -1002,11 +1019,15 @@ pub async fn get_webhook_token(
 ) -> AppResult<Json<WebhookTokenResponse>> {
     require_unrestricted_key(&ctx, "read organization webhook tokens")?;
 
-    let org: Organization = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&ctx.organization_id)
-        .fetch_one(state.db.pool())
-        .await
-        .map_err(|_| AppError::NotFound("Organization not found".to_string()))?;
+    let org: Organization = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&ctx.organization_id)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(|_| AppError::NotFound("Organization not found".to_string()))?;
 
     let webhook_token = org
         .settings
@@ -1050,11 +1071,15 @@ pub async fn regenerate_webhook_token(
     let new_token = generate_webhook_token();
 
     // Get current settings and update webhook_token
-    let org: Organization = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&ctx.organization_id)
-        .fetch_one(state.db.pool())
-        .await
-        .map_err(|_| AppError::NotFound("Organization not found".to_string()))?;
+    let org: Organization = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&ctx.organization_id)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(|_| AppError::NotFound("Organization not found".to_string()))?;
 
     let settings = settings_with_webhook_token(org.settings, &new_token);
 

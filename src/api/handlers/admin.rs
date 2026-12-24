@@ -21,7 +21,7 @@ use crate::api::middleware::plan_rate_limit::invalidate_org_rate_limits;
 use crate::api::AppState;
 use crate::config::PlanLimits;
 use crate::error::{AppError, AppResult};
-use crate::models::Organization;
+use crate::models::{columns, Organization};
 
 // ============================================================================
 // Organizations List
@@ -176,7 +176,7 @@ pub async fn list_organizations(
             .fetch_one(state.db.pool())
             .await?;
             let orgs = sqlx::query_as::<_, Organization>(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM organizations WHERE plan_tier = $1 AND (name ILIKE $2 OR slug ILIKE $2) {} LIMIT $3 OFFSET $4",
+                concat!("SELECT ", columns!(organizations), " FROM organizations WHERE plan_tier = $1 AND (name ILIKE $2 OR slug ILIKE $2) {} LIMIT $3 OFFSET $4"),
                 order_clause
             )))
             .bind(plan)
@@ -194,7 +194,11 @@ pub async fn list_organizations(
                     .fetch_one(state.db.pool())
                     .await?;
             let orgs = sqlx::query_as::<_, Organization>(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM organizations WHERE plan_tier = $1 {} LIMIT $2 OFFSET $3",
+                concat!(
+                    "SELECT ",
+                    columns!(organizations),
+                    " FROM organizations WHERE plan_tier = $1 {} LIMIT $2 OFFSET $3"
+                ),
                 order_clause
             )))
             .bind(plan)
@@ -213,7 +217,7 @@ pub async fn list_organizations(
             .fetch_one(state.db.pool())
             .await?;
             let orgs = sqlx::query_as::<_, Organization>(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM organizations WHERE name ILIKE $1 OR slug ILIKE $1 {} LIMIT $2 OFFSET $3",
+                concat!("SELECT ", columns!(organizations), " FROM organizations WHERE name ILIKE $1 OR slug ILIKE $1 {} LIMIT $2 OFFSET $3"),
                 order_clause
             )))
             .bind(&search_pattern)
@@ -228,7 +232,11 @@ pub async fn list_organizations(
                 .fetch_one(state.db.pool())
                 .await?;
             let orgs = sqlx::query_as::<_, Organization>(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM organizations {} LIMIT $1 OFFSET $2",
+                concat!(
+                    "SELECT ",
+                    columns!(organizations),
+                    " FROM organizations {} LIMIT $1 OFFSET $2"
+                ),
                 order_clause
             )))
             .bind(limit)
@@ -299,11 +307,15 @@ pub async fn get_organization(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> AppResult<Json<AdminOrganizationDetail>> {
-    let org: Organization = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    let org: Organization = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
 
     let usage_info = get_usage_info(state.db.pool(), &id).await?;
 
@@ -375,11 +387,15 @@ pub async fn update_organization(
     Json(request): Json<UpdateOrgRequest>,
 ) -> AppResult<Json<Organization>> {
     // Verify org exists
-    let existing: Organization = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    let existing: Organization = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
 
     // Validate plan tier if provided
     if let Some(ref tier) = request.plan_tier {
@@ -495,7 +511,7 @@ pub async fn update_organization(
         }
     }
     let mut tx = state.db.pool().begin().await?;
-    let mut updated: Organization = sqlx::query_as(
+    let mut updated: Organization = sqlx::query_as(concat!(
         r#"
         UPDATE organizations
         SET
@@ -516,9 +532,9 @@ pub async fn update_organization(
             stripe_subscription_id = $6,
             updated_at = NOW()
         WHERE id = $7
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(organizations)
+    ))
     .bind(&plan_tier)
     .bind(&billing_email)
     .bind(&settings)
@@ -562,10 +578,14 @@ pub async fn update_organization(
                 }
                 // Reconcile may have overwritten plan_tier/status from Stripe. Re-read so the
                 // response reflects the actual persisted state, not the pre-reconcile snapshot.
-                updated = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-                    .bind(&id)
-                    .fetch_one(state.db.pool())
-                    .await?;
+                updated = sqlx::query_as(concat!(
+                    "SELECT ",
+                    columns!(organizations),
+                    " FROM organizations WHERE id = $1"
+                ))
+                .bind(&id)
+                .fetch_one(state.db.pool())
+                .await?;
             }
         }
     }
@@ -599,11 +619,14 @@ pub async fn delete_organization(
     Query(query): Query<DeleteOrgQuery>,
 ) -> AppResult<StatusCode> {
     // Check org exists
-    let existing: Option<Organization> =
-        sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-            .bind(&id)
-            .fetch_optional(state.db.pool())
-            .await?;
+    let existing: Option<Organization> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(state.db.pool())
+    .await?;
 
     let Some(existing) = existing else {
         return Err(AppError::NotFound(format!("Organization {} not found", id)));
@@ -1052,12 +1075,11 @@ pub async fn create_organization(
 
     // Create organization with specified plan tier
     let org = sqlx::query_as::<_, Organization>(
-        r#"
+        concat!(r#"
         INSERT INTO organizations (id, name, slug, plan_tier, billing_email, billing_email_verified_at, settings, created_at, updated_at)
         -- An operator creating the org vouches for the address (see update_organization).
         VALUES ($1, $2, $3, $4, $5, CASE WHEN $5::TEXT IS NULL THEN NULL ELSE $7 END, $6, $7, $7)
-        RETURNING *
-        "#,
+        RETURNING "#, columns!(organizations)),
     )
     .bind(&org_id)
     .bind(&request.name)
@@ -1169,10 +1191,14 @@ pub async fn create_api_key(
     use uuid::Uuid;
 
     // Verify organization exists
-    let org: Option<Organization> = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&org_id)
-        .fetch_optional(state.db.pool())
-        .await?;
+    let org: Option<Organization> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&org_id)
+    .fetch_optional(state.db.pool())
+    .await?;
 
     let org = org.ok_or_else(|| AppError::NotFound("Organization not found".to_string()))?;
 
@@ -1274,10 +1300,14 @@ pub async fn reset_usage(
     Path(org_id): Path<String>,
 ) -> AppResult<StatusCode> {
     // Verify organization exists
-    let org: Option<Organization> = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&org_id)
-        .fetch_optional(state.db.pool())
-        .await?;
+    let org: Option<Organization> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&org_id)
+    .fetch_optional(state.db.pool())
+    .await?;
 
     let org = org.ok_or_else(|| AppError::NotFound("Organization not found".to_string()))?;
 

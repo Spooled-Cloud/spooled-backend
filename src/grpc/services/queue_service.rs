@@ -49,7 +49,7 @@ use crate::grpc::proto::{
     ProcessResponse, RenewLeaseRequest, RenewLeaseResponse, StreamJobsRequest,
 };
 use crate::grpc::validation::lease_duration_or_default;
-use crate::models::Job as DbJob;
+use crate::models::{columns, Job as DbJob};
 use crate::observability::Metrics;
 use crate::outgoing_webhooks::service::OutgoingWebhookService;
 use crate::queue::settle::{self, CompletedJob, FailedJob, HeldLease, Settled};
@@ -524,7 +524,7 @@ impl QueueServiceImpl {
     ) -> Result<Option<DbJob>, Status> {
         let lease_id = uuid::Uuid::new_v4().to_string();
 
-        let job: Option<DbJob> = sqlx::query_as(
+        let job: Option<DbJob> = sqlx::query_as(concat!(
             r#"
             UPDATE jobs
             SET
@@ -555,9 +555,9 @@ impl QueueServiceImpl {
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
-            RETURNING *
-            "#,
-        )
+            RETURNING "#,
+            columns!(jobs)
+        ))
         .bind(worker_id)
         .bind(&lease_id)
         .bind(lease_duration)
@@ -1272,7 +1272,7 @@ impl QueueService for QueueServiceImpl {
 
         let allowed_queues = queue_scope_filter(&auth);
         let job: Option<DbJob> = sqlx::query_as(
-            "SELECT * FROM jobs WHERE id = $1 AND organization_id = $2 AND queue_in_key_scope(queue_name, $3::TEXT[])",
+            concat!("SELECT ", columns!(jobs), " FROM jobs WHERE id = $1 AND organization_id = $2 AND queue_in_key_scope(queue_name, $3::TEXT[])"),
         )
                 .bind(&req.job_id)
                 .bind(&auth.organization_id)
@@ -1646,7 +1646,7 @@ impl QueueServiceImpl {
 
             // Try to claim a job
             let lease_id = uuid::Uuid::new_v4().to_string();
-            let job_result: Result<Option<DbJob>, _> = sqlx::query_as(
+            let job_result: Result<Option<DbJob>, _> = sqlx::query_as(concat!(
                 r#"
                 UPDATE jobs
                 SET
@@ -1689,9 +1689,9 @@ impl QueueServiceImpl {
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                 )
-                RETURNING *
-                "#,
-            )
+                RETURNING "#,
+                columns!(jobs)
+            ))
             .bind(&worker_id)
             .bind(&lease_id)
             .bind(lease_duration)
@@ -2199,7 +2199,7 @@ async fn handle_process_dequeue(
             };
         let lease_id = uuid::Uuid::new_v4().to_string();
 
-        let job: Result<Option<DbJob>, _> = sqlx::query_as(
+        let job: Result<Option<DbJob>, _> = sqlx::query_as(concat!(
             r#"
             UPDATE jobs
             SET
@@ -2230,9 +2230,9 @@ async fn handle_process_dequeue(
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
-            RETURNING *
-            "#,
-        )
+            RETURNING "#,
+            columns!(jobs)
+        ))
         .bind(&req.worker_id)
         .bind(&lease_id)
         .bind(lease_duration)

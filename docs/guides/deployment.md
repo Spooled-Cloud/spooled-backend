@@ -136,6 +136,9 @@ The backend also applies pending migrations itself at startup, so `sqlx migrate 
 2. Start the file with `SET LOCAL lock_timeout = '5s';` so it fails fast instead of queueing every other statement behind a long-running transaction. The migration runs in one transaction, so `LOCAL` applies to all of it.
 3. Add foreign keys `NOT VALID`, then run `ALTER TABLE ... VALIDATE CONSTRAINT ...` as a separate statement (ideally a later migration): validation then holds only a `SHARE UPDATE EXCLUSIVE` lock instead of blocking reads and writes of the table during the full scan. Same idea for big indexes: avoid holding `ACCESS EXCLUSIVE` while scanning.
 4. `build.rs` tracks the `migrations/` directory, so a new `.sql` file alone triggers a rebuild that embeds it.
+5. A new column needs no special care: servers of the version before keep running beside it, because every statement names its columns (`columns!` in `src/models/table_columns.rs`, checked by `tests/added_column_tests.rs`). Changing the type of a column, or dropping one, still needs two releases.
+
+**Upgrading several servers from 0.1.133 or older.** These versions read `SELECT *`, and Postgres refuses a prepared statement whose result columns have changed. Once a newer release has added a column to a table, every server of such a version that is still running answers claims and lists with a 500 (`cached plan must not change result type`) until it is replaced or its connections are an hour old. Either go through the first release after 0.1.133, which adds no column, or replace all servers at once. PgBouncer keeps such statements for all its clients, the new servers included: after the migration run `RECONNECT;` on its admin console (`psql -p 6432 pgbouncer`). From the next upgrade on neither is needed.
 
 #### 0.1.120 checks
 

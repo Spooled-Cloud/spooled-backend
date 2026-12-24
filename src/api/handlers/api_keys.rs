@@ -15,7 +15,7 @@ use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ApiKey, ApiKeyContext, ApiKeySummary, CreateApiKeyRequest, CreateApiKeyResponse,
+    columns, ApiKey, ApiKeyContext, ApiKeySummary, CreateApiKeyRequest, CreateApiKeyResponse,
     UpdateApiKeyRequest,
 };
 
@@ -69,10 +69,12 @@ pub async fn list(
         "Listing API keys for organization"
     );
 
-    let keys = sqlx::query_as::<_, ApiKey>(
-        "SELECT * FROM api_keys WHERE organization_id = $1 \
-         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
-    )
+    let keys = sqlx::query_as::<_, ApiKey>(concat!(
+        "SELECT ",
+        columns!(api_keys),
+        " FROM api_keys WHERE organization_id = $1 \
+         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"
+    ))
     .bind(&ctx.organization_id)
     .bind(limit + 1)
     .bind(offset)
@@ -197,9 +199,11 @@ pub async fn get(
 ) -> AppResult<Json<ApiKeySummary>> {
     require_unrestricted_key(&ctx)?;
 
-    let key = sqlx::query_as::<_, ApiKey>(
-        "SELECT * FROM api_keys WHERE id = $1 AND organization_id = $2",
-    )
+    let key = sqlx::query_as::<_, ApiKey>(concat!(
+        "SELECT ",
+        columns!(api_keys),
+        " FROM api_keys WHERE id = $1 AND organization_id = $2"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -220,9 +224,11 @@ pub async fn update(
     require_unrestricted_key(&ctx)?;
 
     // Check if key exists (with org check)
-    let existing = sqlx::query_as::<_, ApiKey>(
-        "SELECT * FROM api_keys WHERE id = $1 AND organization_id = $2",
-    )
+    let existing = sqlx::query_as::<_, ApiKey>(concat!(
+        "SELECT ",
+        columns!(api_keys),
+        " FROM api_keys WHERE id = $1 AND organization_id = $2"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
@@ -269,14 +275,14 @@ pub async fn update(
         }
     }
 
-    let key = sqlx::query_as::<_, ApiKey>(
+    let key = sqlx::query_as::<_, ApiKey>(concat!(
         r#"
         UPDATE api_keys
         SET name = $1, queues = $2, rate_limit = $3, is_active = $4
         WHERE id = $5 AND organization_id = $6
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(api_keys)
+    ))
     .bind(&name)
     .bind(&queues)
     .bind(request.rate_limit.or(existing.rate_limit))
@@ -307,9 +313,11 @@ pub async fn revoke(
     require_unrestricted_key(&ctx)?;
 
     // Get the key first to get its hash for cache invalidation (with org check)
-    let existing = sqlx::query_as::<_, ApiKey>(
-        "SELECT * FROM api_keys WHERE id = $1 AND organization_id = $2",
-    )
+    let existing = sqlx::query_as::<_, ApiKey>(concat!(
+        "SELECT ",
+        columns!(api_keys),
+        " FROM api_keys WHERE id = $1 AND organization_id = $2"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
     .fetch_optional(state.db.pool())
