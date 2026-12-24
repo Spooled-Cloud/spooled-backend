@@ -9,6 +9,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+---
+
+## [0.1.134] - 2026-12-24
+
+Prepares later database changes. No API change, no migration. Installs with several servers should run this version before a later one.
+
 ### Fixed
 
 - **A release that adds a column to a table no longer breaks the servers still running the version before it.** Statements read `SELECT *` and `RETURNING *`, and Postgres refuses a prepared statement whose
