@@ -164,6 +164,23 @@ struct DeadletteredJob {
     completion_webhook_secret: Option<String>,
 }
 
+/// The `cancelled` history rows of jobs a sweep has just cancelled.
+async fn record_cancelled<T>(
+    conn: &mut sqlx::PgConnection,
+    jobs: &[T],
+    id: impl Fn(&T) -> &String,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<String> = jobs.iter().map(|job| id(job).clone()).collect();
+    crate::queue::record_job_events(
+        conn,
+        &ids,
+        "cancelled",
+        serde_json::json!({ "reason": reason }),
+    )
+    .await
+}
+
 /// `Some(message)` when this cron insert would open a queue the plan does not
 /// allow. Holds the same queues lock as `POST /jobs` until `tx` commits, and
 /// re-checks after the lock. An active schedule already counts as its queue,
@@ -1800,8 +1817,9 @@ impl Scheduler {
             .bind(&ids)
             .execute(&mut *tx)
             .await?;
-        let cancelled = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"
+        let cancelled: Vec<(String, String, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                r#"
             UPDATE jobs child
             SET
                 status = 'cancelled',
@@ -1811,11 +1829,12 @@ impl Scheduler {
             WHERE child.id = ANY($2) AND {doomed}
             RETURNING child.id, child.organization_id, child.queue_name
             "#
-        )))
-        .bind(reason)
-        .bind(&ids)
-        .fetch_all(&mut *tx)
-        .await?;
+            )))
+            .bind(reason)
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        record_cancelled(&mut tx, &cancelled, |(id, ..)| id, reason).await?;
         tx.commit().await?;
         Ok(cancelled)
     }
@@ -2427,6 +2446,13 @@ impl Scheduler {
             .fetch_all(&mut *tx)
             .await?;
             expired_children.extend(expired_dependents);
+            record_cancelled(
+                &mut tx,
+                &expired_children,
+                |(id, ..)| id,
+                "A job it waits for expired before it completed",
+            )
+            .await?;
 
             // Captured before the delete: the rows are gone afterwards, and a
             // workflow with no jobs left never gets a status UPDATE.

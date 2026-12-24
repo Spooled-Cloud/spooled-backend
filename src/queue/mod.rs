@@ -59,21 +59,25 @@ pub struct FailByWorkerOutcome {
 /// `idx_jobs_claim` (migration 20261013100000): a partial index is only used
 /// when the query implies its predicate, so change the two together.
 ///
-/// Binds: `$1` worker id, `$2` lease id prefix, `$3` lease expiry, `$4` now,
-/// `$5` org id, `$6` queue, `$7` batch size, `$8` lease length in seconds.
+/// Times come from the database clock, which every later check of the lease
+/// uses. The application's was read before the wait for a connection, and on a
+/// host whose clock is behind a short lease was over when it was granted.
+///
+/// Binds: `$1` worker id, `$2` lease id prefix, `$3` org id, `$4` queue,
+/// `$5` batch size, `$6` lease length in seconds.
 pub const CLAIM_BATCH_SQL: &str = r#"
     WITH eligible_jobs AS (
         SELECT id
         FROM jobs
         WHERE
-            organization_id = $5
-            AND queue_name = $6
+            organization_id = $3
+            AND queue_name = $4
             AND status IN ('pending', 'scheduled')
-            AND (scheduled_at IS NULL OR scheduled_at <= $4)
-            AND (expires_at IS NULL OR expires_at > $4)
+            AND (scheduled_at IS NULL OR scheduled_at <= NOW())
+            AND (expires_at IS NULL OR expires_at > NOW())
             AND (dependencies_met IS NULL OR dependencies_met = TRUE)
         ORDER BY priority DESC, created_at ASC
-        LIMIT $7
+        LIMIT $5
         FOR UPDATE SKIP LOCKED
     )
     UPDATE jobs
@@ -81,10 +85,10 @@ pub const CLAIM_BATCH_SQL: &str = r#"
         status = 'processing',
         assigned_worker_id = $1,
         lease_id = $2 || '-' || jobs.id,
-        lease_expires_at = $3,
-        lease_duration_secs = $8,
-        started_at = $4,
-        updated_at = $4
+        lease_expires_at = NOW() + make_interval(secs => $6::INT),
+        lease_duration_secs = $6::INT,
+        started_at = NOW(),
+        updated_at = NOW()
     FROM eligible_jobs
     WHERE jobs.id = eligible_jobs.id
     RETURNING jobs.*
@@ -170,6 +174,37 @@ pub async fn record_job_history(
             "Failed to record job history - continuing with main operation"
         );
     }
+}
+
+/// Append the same `job_history` event for several jobs, in the transaction that
+/// changed them.
+pub async fn record_job_events(
+    conn: &mut sqlx::PgConnection,
+    job_ids: &[String],
+    event_type: &str,
+    details: serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    if job_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO job_history (id, job_id, event_type, details, created_at)
+        SELECT
+            gen_random_uuid()::TEXT,
+            id,
+            $2,
+            $3::jsonb || jsonb_build_object('organization_id', organization_id),
+            NOW()
+        FROM jobs WHERE id = ANY($1)
+        "#,
+    )
+    .bind(job_ids)
+    .bind(event_type)
+    .bind(details)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The history row of a reported failure: `retry_scheduled` for a retry, else
@@ -437,9 +472,6 @@ impl QueueManager {
             }
         }
 
-        let now = Utc::now();
-        let lease_expires = now + Duration::seconds(safe_lease_duration);
-
         // Use CTE to select and update multiple jobs atomically
         // Each job gets the same lease_id prefix with a unique suffix
         let lease_id_prefix = Uuid::new_v4().to_string();
@@ -447,8 +479,6 @@ impl QueueManager {
         let jobs: Vec<Job> = sqlx::query_as(CLAIM_BATCH_SQL)
             .bind(worker_id)
             .bind(&lease_id_prefix)
-            .bind(lease_expires)
-            .bind(now)
             .bind(org_id)
             .bind(queue_name)
             .bind(safe_batch_size)
@@ -533,8 +563,6 @@ impl QueueManager {
         }
 
         let lease_id = Uuid::new_v4().to_string();
-        let now = Utc::now();
-        let lease_expires = now + Duration::seconds(safe_lease_duration); // Use bounded value
 
         // Also added expires_at check to skip expired jobs
         let job = sqlx::query_as::<_, Job>(
@@ -544,18 +572,18 @@ impl QueueManager {
                 status = 'processing',
                 assigned_worker_id = $1,
                 lease_id = $2,
-                lease_expires_at = $3,
-                lease_duration_secs = $7,
-                started_at = $4,
-                updated_at = $4
+                lease_expires_at = NOW() + make_interval(secs => $5::INT),
+                lease_duration_secs = $5::INT,
+                started_at = NOW(),
+                updated_at = NOW()
             WHERE id = (
                 SELECT id FROM jobs
                 WHERE
-                    organization_id = $5
-                    AND queue_name = $6
+                    organization_id = $3
+                    AND queue_name = $4
                     AND status IN ('pending', 'scheduled')
-                    AND (scheduled_at IS NULL OR scheduled_at <= $4)
-                    AND (expires_at IS NULL OR expires_at > $4)
+                    AND (scheduled_at IS NULL OR scheduled_at <= NOW())
+                    AND (expires_at IS NULL OR expires_at > NOW())
                     AND (dependencies_met IS NULL OR dependencies_met = TRUE)
                 ORDER BY priority DESC, created_at ASC
                 LIMIT 1
@@ -566,8 +594,6 @@ impl QueueManager {
         )
         .bind(worker_id)
         .bind(&lease_id)
-        .bind(lease_expires)
-        .bind(now)
         .bind(org_id)
         .bind(queue_name)
         .bind(safe_lease_duration as i32)

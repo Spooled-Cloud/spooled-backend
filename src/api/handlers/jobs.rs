@@ -29,6 +29,7 @@ use crate::models::{
     CreateJobRequest, CreateJobResponse, FailJobRequest, HeartbeatJobRequest, Job, JobHistory,
     JobHistoryQuery, JobStats, JobStatsQuery, JobSummary, ListJobsQuery, DEPENDENCY_CANCEL_REASONS,
 };
+use crate::outgoing_webhooks::events;
 use crate::queue::settle::{CompletedJob, FailedJob, HeldLease, Settled};
 use crate::queue::{QueueManager, WorkerOpOutcome};
 use axum::extract::Extension;
@@ -1523,6 +1524,14 @@ pub async fn cancel(
         }
     }
 
+    crate::queue::record_job_history(
+        state.db.pool(),
+        &id,
+        "cancelled",
+        serde_json::json!({ "source": "job_cancel" }),
+    )
+    .await;
+
     // Decrement jobs_pending only - the metric will be corrected by scheduler
     // The cancelled job was either pending or scheduled, both contribute to "pending" queue depth
     state.metrics.jobs_pending.dec();
@@ -1791,8 +1800,6 @@ pub async fn retry(
             "Job belongs to a cancelled workflow and cannot be retried".to_string(),
         ));
     }
-    let before_status: Option<(String,)> = before.as_ref().map(|(s, _, _, _)| (s.clone(),));
-
     // One transaction: the retry, re-opening the dependents its failure
     // cancelled, and putting its workflow back to running apply together.
     let mut tx = state.db.pool().begin().await?;
@@ -1852,46 +1859,102 @@ pub async fn retry(
     let retried = [id.clone()];
     let reopened = reopen_cancelled_dependents(&mut tx, &ctx.organization_id, &retried).await?;
     reopen_workflows(&mut tx, &ctx.organization_id, &retried, &reopened).await?;
+    record_retried(&mut tx, &retried, &reopened, events::RETRY_SOURCE_JOB).await?;
     tx.commit().await?;
 
-    state.metrics.jobs_retried.inc();
-    state.metrics.jobs_pending.add(1 + reopened.len() as i64);
+    let old_status = before.map_or_else(|| "failed".to_string(), |(status, ..)| status);
+    let announced = RetriedJob {
+        id: job.id.clone(),
+        queue_name: job.queue_name.clone(),
+        workflow_id: job.workflow_id.clone(),
+    };
+    announce_retried(
+        &state,
+        &ctx.organization_id,
+        &[announced],
+        reopened.len(),
+        &old_status,
+        events::RETRY_SOURCE_JOB,
+    )
+    .await;
 
-    state.outgoing_webhooks.spawn_dispatch(
-        ctx.organization_id.clone(),
-        crate::outgoing_webhooks::events::JOB_RETRIED.to_string(),
-        job.id.clone(),
-        crate::outgoing_webhooks::events::job_retried_payload(
-            &job.id,
-            &job.queue_name,
-            before_status
-                .as_ref()
-                .map(|(s,)| s.as_str())
-                .unwrap_or("failed"),
-            crate::outgoing_webhooks::events::RETRY_SOURCE_JOB,
-            job.workflow_id.as_deref(),
-        ),
-    );
+    Ok(Json(job))
+}
 
-    // Notify Redis about job being available for workers
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:queue:{}", ctx.organization_id, job.queue_name),
+/// A job a retry put back into the queue.
+#[derive(sqlx::FromRow)]
+struct RetriedJob {
+    id: String,
+    queue_name: String,
+    workflow_id: Option<String>,
+}
+
+/// The history rows of a retry, for the jobs it names and the dependents that
+/// come back with them.
+async fn record_retried(
+    conn: &mut sqlx::PgConnection,
+    retried: &[String],
+    reopened: &[String],
+    source: &str,
+) -> Result<(), sqlx::Error> {
+    let details = serde_json::json!({ "source": source });
+    crate::queue::record_job_events(&mut *conn, retried, "retried", details).await?;
+    let details = serde_json::json!({ "source": source, "reopened": true });
+    crate::queue::record_job_events(&mut *conn, reopened, "retried", details).await
+}
+
+/// Everything that follows the commit of a retry, single or in bulk: metrics,
+/// one `job.retried` webhook per job, the wake-up of each queue's workers and
+/// the status change for realtime subscribers. `reopened` dependents wait for
+/// the retried jobs, so they only count.
+async fn announce_retried(
+    state: &AppState,
+    org_id: &str,
+    jobs: &[RetriedJob],
+    reopened: usize,
+    old_status: &str,
+    source: &str,
+) {
+    state.metrics.jobs_retried.inc_by(jobs.len() as u64);
+    state
+        .metrics
+        .jobs_pending
+        .add((jobs.len() + reopened) as i64);
+
+    for job in jobs {
+        state.outgoing_webhooks.spawn_dispatch(
+            org_id.to_string(),
+            events::JOB_RETRIED.to_string(),
+            job.id.clone(),
+            events::job_retried_payload(
                 &job.id,
-            )
-            .await;
+                &job.queue_name,
+                old_status,
+                source,
+                job.workflow_id.as_deref(),
+            ),
+        );
+    }
 
-        // Best-effort realtime publish
+    let Some(ref cache) = state.cache else {
+        return;
+    };
+    let mut woken = std::collections::HashSet::new();
+    for job in jobs {
+        if woken.insert(job.queue_name.as_str()) {
+            let _ = cache
+                .publish(&format!("org:{}:queue:{}", org_id, job.queue_name), &job.id)
+                .await;
+        }
         publish_realtime_event(
             cache,
-            &ctx.organization_id,
+            org_id,
             serde_json::json!({
                 "type": "JobStatusChange",
                 "data": {
                     "job_id": job.id,
                     "queue_name": job.queue_name,
-                    "old_status": before_status.map(|(s,)| s).unwrap_or_else(|| "failed".to_string()),
+                    "old_status": old_status,
                     "new_status": "pending",
                     "timestamp": Utc::now().to_rfc3339()
                 }
@@ -1899,8 +1962,6 @@ pub async fn retry(
         )
         .await;
     }
-
-    Ok(Json(job))
 }
 
 /// Get job statistics
@@ -2356,6 +2417,7 @@ pub async fn bulk_enqueue(
     // Update metrics and usage counters
     if successful_count > 0 {
         state.metrics.jobs_enqueued.inc_by(successful_count);
+        state.metrics.jobs_pending.add(successful_count as i64);
     }
 
     // Reconcile the daily counter so it reflects the jobs actually created: the
@@ -2377,6 +2439,13 @@ pub async fn bulk_enqueue(
         }
     }
 
+    // The initial status of a request item, as it was stored.
+    let status_of = |index: usize| {
+        indexes
+            .iter()
+            .position(|i| *i as usize == index)
+            .map_or("pending", |at| statuses[at].as_str())
+    };
     // Priority of a request item, for the job.created events below.
     let priority_of = |index: usize| {
         request
@@ -2428,7 +2497,7 @@ pub async fn bulk_enqueue(
                         "job_id": item.job_id,
                         "queue_name": request.queue_name,
                         "priority": priority_of(item.index),
-                        "status": "pending",
+                        "status": status_of(item.index),
                     }),
                 );
             }
@@ -2483,14 +2552,23 @@ pub async fn boost_priority(
 
     // Update priority - with organization check
     // Use clamped priority value
-    sqlx::query(
-        "UPDATE jobs SET priority = $1, updated_at = NOW() WHERE id = $2 AND organization_id = $3",
+    // A worker may claim the job between the two statements; then its priority
+    // no longer matters and it must not be reported as changed.
+    let updated = sqlx::query(
+        "UPDATE jobs SET priority = $1, updated_at = NOW() \
+         WHERE id = $2 AND organization_id = $3 AND status IN ('pending', 'scheduled')",
     )
     .bind(new_priority)
     .bind(&id)
     .bind(&ctx.organization_id)
     .execute(state.db.pool())
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!(
+            "Job {} not found or not in pending/scheduled state",
+            id
+        )));
+    }
 
     Ok(Json(crate::models::BoostPriorityResponse {
         job_id: id,
@@ -2738,9 +2816,8 @@ pub async fn retry_dlq(
     qb.push(") AND organization_id = ");
     qb.push_bind(org_id);
     qb.push(" AND status = 'deadletter' RETURNING id, queue_name, workflow_id");
-    let retried_rows: Vec<(String, String, Option<String>)> =
-        qb.build_query_as().fetch_all(&mut *tx).await?;
-    let retried_job_ids: Vec<String> = retried_rows.iter().map(|(id, _, _)| id.clone()).collect();
+    let retried_rows: Vec<RetriedJob> = qb.build_query_as().fetch_all(&mut *tx).await?;
+    let retried_job_ids: Vec<String> = retried_rows.iter().map(|job| job.id.clone()).collect();
     let retried_count = retried_job_ids.len() as i64;
 
     let skipped_jobs = match &revivable {
@@ -2812,25 +2889,24 @@ pub async fn retry_dlq(
     let reopened =
         reopen_cancelled_dependents(&mut tx, &ctx.organization_id, &retried_job_ids).await?;
     reopen_workflows(&mut tx, &ctx.organization_id, &retried_job_ids, &reopened).await?;
+    record_retried(
+        &mut tx,
+        &retried_job_ids,
+        &reopened,
+        events::RETRY_SOURCE_DLQ,
+    )
+    .await?;
     tx.commit().await?;
 
-    state.metrics.jobs_retried.inc_by(retried_count as u64);
-
-    // One job.retried per job that left the DLQ, after the commit.
-    for (job_id, queue_name, workflow_id) in &retried_rows {
-        state.outgoing_webhooks.spawn_dispatch(
-            ctx.organization_id.clone(),
-            crate::outgoing_webhooks::events::JOB_RETRIED.to_string(),
-            job_id.clone(),
-            crate::outgoing_webhooks::events::job_retried_payload(
-                job_id,
-                queue_name,
-                "deadletter",
-                crate::outgoing_webhooks::events::RETRY_SOURCE_DLQ,
-                workflow_id.as_deref(),
-            ),
-        );
-    }
+    announce_retried(
+        &state,
+        &ctx.organization_id,
+        &retried_rows,
+        reopened.len(),
+        "deadletter",
+        events::RETRY_SOURCE_DLQ,
+    )
+    .await;
 
     Ok(Json(crate::models::RetryDlqResponse {
         retried_count,

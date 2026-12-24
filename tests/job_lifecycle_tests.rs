@@ -1594,3 +1594,308 @@ async fn a_repeated_inbound_delivery_is_answered_at_the_cap() {
     let (status, refused) = send(&app, "POST", &uri, &headers, Some(new)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
 }
+
+// ---- the clock, and what is recorded about an attempt ----
+
+/// Leases are judged by the database clock, so a claim and a backoff are
+/// stamped by it too: with the application behind, a lease was born expired.
+#[tokio::test]
+async fn an_application_clock_that_is_behind_costs_no_lease() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let app = app_on(shifted_clock(&db, "40 seconds").await);
+    for _ in 0..2 {
+        insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    }
+    let (status, body) = post(
+        &app,
+        "/api/v1/jobs/claim",
+        &t.key,
+        json!({"queue_name": "q", "worker_id": WORKER, "lease_duration_secs": 30, "limit": 2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let jobs = body["jobs"].as_array().unwrap().clone();
+    assert_eq!(jobs.len(), 2, "{body}");
+    let ack = |job: &Value, extra: Value| {
+        let mut body = json!({"worker_id": WORKER, "lease_id": job["lease_id"]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let uri = |job: &Value, op: &str| format!("/api/v1/jobs/{}/{op}", job["id"].as_str().unwrap());
+    let (status, answer) = post(
+        &app,
+        &uri(&jobs[0], "complete"),
+        &t.key,
+        ack(&jobs[0], json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = post(
+        &app,
+        &uri(&jobs[1], "fail"),
+        &t.key,
+        ack(&jobs[1], json!({"error": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let wait = "SELECT EXTRACT(EPOCH FROM (scheduled_at - (NOW() + INTERVAL '40 seconds')))::BIGINT FROM jobs WHERE id = $1";
+    let wait = count(db.pool(), wait, jobs[1]["id"].as_str().unwrap()).await;
+    assert!(
+        (-5..=2).contains(&wait),
+        "backoff on the database clock: {wait}"
+    );
+}
+
+/// With the application ahead, a job was claimed before it was due.
+#[tokio::test]
+async fn an_application_clock_that_is_ahead_claims_nothing_early() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let app = app_on(shifted_clock(&db, "-40 seconds").await);
+    let id = insert_job(db.pool(), &t.org_id, "q", "scheduled").await;
+    // Due in 25 s by the database's clock, 15 s ago by the application's.
+    let due = "UPDATE jobs SET scheduled_at = NOW() - INTERVAL '15 seconds' WHERE id = $1";
+    exec(db.pool(), due, &id).await;
+    let claim = json!({"queue_name": "q", "worker_id": WORKER});
+    let (status, body) = post(&app, "/api/v1/jobs/claim", &t.key, claim).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["jobs"], json!([]), "{body}");
+}
+
+const RAN_SINCE: &str =
+    "SELECT EXTRACT(EPOCH FROM (NOW() - started_at))::BIGINT FROM jobs WHERE id = $1";
+
+/// `started_at` is the start of the current attempt over gRPC as over REST, so
+/// the processing time of a retried job leaves the waiting out.
+#[tokio::test]
+async fn a_grpc_claim_starts_a_new_attempt() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let svc = grpc_on(Arc::clone(&db.pool));
+    let hour_ago =
+        "UPDATE jobs SET retry_count = 1, started_at = NOW() - INTERVAL '1 hour' WHERE id = $1";
+    for via in ["unary", "process", "stream"] {
+        let id = insert_job(db.pool(), &t.org_id, via, "pending").await;
+        exec(db.pool(), hour_ago, &id).await;
+        match via {
+            "unary" => {
+                let jobs = svc
+                    .dequeue(grpc(&t.key, dequeue_req(via, 1)))
+                    .await
+                    .unwrap();
+                assert_eq!(jobs.into_inner().jobs.len(), 1);
+            }
+            "process" => {
+                let answer = process(&svc, &t.key, Op::Dequeue(dequeue_req(via, 1))).await;
+                assert!(matches!(answer, Answer::Job(_)), "{answer:?}");
+            }
+            _ => {
+                let request = StreamJobsRequest {
+                    queue_name: via.to_string(),
+                    worker_id: WORKER.to_string(),
+                    lease_duration_secs: 60,
+                };
+                let mut jobs = svc
+                    .stream_jobs(grpc(&t.key, request))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let job = tokio::time::timeout(Duration::from_secs(60), jobs.next()).await;
+                assert_eq!(job.unwrap().unwrap().unwrap().id, id);
+            }
+        }
+        let since = count(db.pool(), RAN_SINCE, &id).await;
+        assert!(since < 1800, "{via}: started {since} s ago");
+    }
+}
+
+/// A claimed job that did not fit into the answer was never started.
+#[tokio::test]
+async fn a_claim_given_back_leaves_no_start_time() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let svc = grpc_on(Arc::clone(&db.pool));
+    for _ in 0..4 {
+        let id = insert_job(db.pool(), &t.org_id, "big", "pending").await;
+        let fill =
+            "UPDATE jobs SET payload = jsonb_build_object('t', repeat('x', 1000000)) WHERE id = $1";
+        exec(db.pool(), fill, &id).await;
+    }
+    let jobs = svc
+        .dequeue(grpc(&t.key, dequeue_req("big", 4)))
+        .await
+        .unwrap();
+    assert_eq!(jobs.into_inner().jobs.len(), 3);
+    let waiting: Vec<Option<DateTime<Utc>>> = sqlx::query_scalar(
+        "SELECT started_at FROM jobs WHERE organization_id = $1 AND status = 'pending'",
+    )
+    .bind(&t.org_id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(waiting, vec![None]);
+}
+
+/// A bulk retry wakes the workers and tells the subscribers, as a single one does.
+#[tokio::test]
+async fn a_bulk_retry_announces_its_jobs() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let redis = common::TestRedis::new().await;
+    let cache =
+        spooled_backend::cache::RedisCache::connect(&spooled_backend::config::RedisSettings {
+            url: redis.url.clone(),
+            pool_size: 4,
+        })
+        .await
+        .expect("connect redis");
+    let state = AppState::new(
+        Database::from_pool(Arc::clone(&db.pool)),
+        Some(cache.clone()),
+        Metrics::new(),
+        Settings::load_for_testing(),
+    );
+    let metrics = Arc::clone(&state.metrics);
+    let app = router(state);
+    let id = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let mut wake = cache
+        .subscribe(&format!("org:{}:queue:q", t.org_id))
+        .await
+        .unwrap();
+    let mut events = cache
+        .subscribe(&format!("org:{}:events", t.org_id))
+        .await
+        .unwrap();
+    let before = metrics.jobs_pending.get();
+
+    let (status, body) = post(
+        &app,
+        "/api/v1/jobs/dlq/retry",
+        &t.key,
+        json!({"job_ids": [id]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(metrics.jobs_pending.get(), before + 1);
+    let message = tokio::time::timeout(Duration::from_secs(10), async {
+        wake.on_message().next().await
+    })
+    .await
+    .expect("the queue's workers are woken")
+    .unwrap();
+    assert!(!message.get_payload::<String>().unwrap().is_empty());
+    let message = tokio::time::timeout(Duration::from_secs(10), async {
+        events.on_message().next().await
+    })
+    .await
+    .expect("subscribers hear of the change")
+    .unwrap();
+    let event: Value = serde_json::from_str(&message.get_payload::<String>().unwrap()).unwrap();
+    assert_eq!(event["type"], "JobStatusChange", "{event}");
+    assert_eq!(event["data"]["job_id"], id.as_str(), "{event}");
+    assert_eq!(event["data"]["old_status"], "deadletter", "{event}");
+    assert_eq!(event["data"]["new_status"], "pending", "{event}");
+}
+
+#[tokio::test]
+async fn a_bulk_item_for_later_is_announced_as_scheduled() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let received = receive(db.pool(), &t.org_id, &["job.created"]).await;
+    let later = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let (status, body) = post(
+        &app(&db),
+        "/api/v1/jobs/bulk",
+        &t.key,
+        json!({"queue_name": "q", "jobs": [{"payload": {}, "scheduled_at": later}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(delivered(&received).await["status"], "scheduled");
+}
+
+/// A job claimed while its priority was being changed is not "changed".
+#[tokio::test]
+async fn a_priority_change_that_comes_too_late_says_so() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let id = insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    let mut claim = db.pool().begin().await.unwrap();
+    sqlx::query("UPDATE jobs SET status = 'processing' WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *claim)
+        .await
+        .unwrap();
+    let (app, key, uri) = (
+        app(&db),
+        t.key.clone(),
+        format!("/api/v1/jobs/{id}/priority"),
+    );
+    let task =
+        tokio::spawn(
+            async move { call(&app, "PUT", &uri, &key, Some(json!({"priority": 50}))).await },
+        );
+    blocked_or_done(db.pool(), &task).await;
+    claim.commit().await.unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let priority = "SELECT priority::BIGINT FROM jobs WHERE id = $1";
+    assert_eq!(count(db.pool(), priority, &id).await, 0);
+}
+
+/// What a person or a sweep did to a job is part of its history.
+#[tokio::test]
+async fn retries_and_cancellations_are_in_the_history() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let app = app(&db);
+    let single = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let bulk = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let flow = insert_workflow(db.pool(), &t.org_id, "failed", 1).await;
+    let step = uuid::Uuid::new_v4().to_string();
+    insert_job_as(db.pool(), &t.org_id, &step, "q", "deadletter", Some(&flow)).await;
+    let gone = insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    let open = insert_workflow(db.pool(), &t.org_id, "running", 1).await;
+    let stopped = uuid::Uuid::new_v4().to_string();
+    insert_job_as(db.pool(), &t.org_id, &stopped, "q", "pending", Some(&open)).await;
+    let dead = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let swept = insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    depend(db.pool(), &swept, &dead).await;
+
+    let uri = format!("/api/v1/jobs/{single}/retry");
+    assert_eq!(
+        call(&app, "POST", &uri, &t.key, None).await.0,
+        StatusCode::OK
+    );
+    let body = json!({"job_ids": [bulk]});
+    assert_eq!(
+        post(&app, "/api/v1/jobs/dlq/retry", &t.key, body).await.0,
+        StatusCode::OK
+    );
+    let uri = format!("/api/v1/workflows/{flow}/retry");
+    assert_eq!(
+        call(&app, "POST", &uri, &t.key, None).await.0,
+        StatusCode::OK
+    );
+    for id in [&single, &bulk, &step] {
+        assert_eq!(events_of(db.pool(), id).await, ["retried"]);
+    }
+
+    let uri = format!("/api/v1/jobs/{gone}");
+    assert_eq!(
+        call(&app, "DELETE", &uri, &t.key, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let uri = format!("/api/v1/workflows/{open}/cancel");
+    assert_eq!(
+        call(&app, "POST", &uri, &t.key, None).await.0,
+        StatusCode::OK
+    );
+    scheduler(&db).update_job_dependencies().await.unwrap();
+    for id in [&gone, &stopped, &swept] {
+        assert_eq!(events_of(db.pool(), id).await, ["cancelled"]);
+    }
+}

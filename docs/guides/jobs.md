@@ -342,9 +342,9 @@ curl "https://api.spooled.cloud/api/v1/jobs/job_xxx/history?order_dir=desc" \
 ```
 
 The recorded lifecycle events of one job (`processing`, `completed`, `retry_scheduled` including
-a requeue after a lease expiry, an offline worker or a deregister, `deadlettered`), oldest first unless `order_dir=desc`, `limit` 1 to 500 (default 100), `offset` and
-an `X-Has-More` header. Jobs handled over gRPC record few events, and a job has no `created` event.
-See the [API usage guide](./api-usage.md#job-history).
+a requeue after a lease expiry, an offline worker or a deregister, `deadlettered`, `retried`,
+`cancelled`), oldest first unless `order_dir=desc`, `limit` 1 to 500 (default 100), `offset` and
+an `X-Has-More` header. See the [API usage guide](./api-usage.md#job-history).
 
 ---
 
