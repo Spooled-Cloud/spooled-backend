@@ -165,8 +165,9 @@ one message is dead-lettered with the reason `Job too large for a gRPC message`.
 while another claim holds the job, "lease_id does not match the job's current lease; this worker no
 longer holds it" (inside `ProcessJobs`: error code `LEASE_EXPIRED`), like REST's `409 LEASE_EXPIRED`.
 That is the answer whatever became of the job since: requeued, claimed again, finished or
-dead-lettered. Stop working on it. Repeating a `Complete` that was applied returns
-`FAILED_PRECONDITION` `Job is already completed` (`CONFLICT`). `NOT_FOUND` means there is no such job
+dead-lettered. Stop working on it. Repeating a `Complete` or `Fail` that was applied, with the same
+`lease_id`, succeeds and changes nothing; another call for a job this lease has settled is
+`FAILED_PRECONDITION` `Job is already <status>` (`CONFLICT`). `NOT_FOUND` means there is no such job
 in the organization and the key's queues.
 
 **`ProcessJobs` queue names**: a `dequeue` message validates its queue name like unary `Dequeue`

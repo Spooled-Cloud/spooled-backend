@@ -1705,7 +1705,9 @@ paths:
     post:
       tags: [Jobs]
       summary: Complete job
-      description: Mark a claimed job as successfully completed
+      description: |
+        Mark a claimed job as successfully completed. Repeating the call with the same `lease_id`,
+        for example because the first answer was lost, succeeds and changes nothing.
       operationId: completeJob
       requestBody:
         required: true
@@ -1732,8 +1734,8 @@ paths:
             is not the job's current lease because the job was put back into the queue, claimed
             again, finished by another worker or dead-lettered since. Stop working on it.
 
-            `CONFLICT`: this lease has completed the job before ("Job is already completed"), for
-            example when the answer to the first call was lost.
+            `CONFLICT`: this lease has settled the job in another way before ("Job is already
+            deadletter").
           content:
             application/json:
               schema:
@@ -1762,6 +1764,9 @@ paths:
         `scheduled` until the backoff elapses (`scheduled_at`), then it is claimable again
         (before 0.1.126 it read `pending` meanwhile). If no retries remain, job moves to
         dead-letter queue.
+
+        Repeating the call with the same `lease_id` succeeds and changes nothing, until another
+        worker has claimed the retry.
       operationId: failJob
       requestBody:
         required: true
@@ -1787,7 +1792,8 @@ paths:
             `LEASE_EXPIRED`: this worker no longer holds the job. The lease ran out, or `lease_id`
             is not the job's current lease because the job was put back into the queue, claimed
             again, finished by another worker or dead-lettered since. Stop working on it.
-            A repeated `fail` whose first call was applied gets this answer too.
+
+            `CONFLICT`: this lease has completed the job before ("Job is already completed").
           content:
             application/json:
               schema:

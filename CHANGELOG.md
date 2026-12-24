@@ -29,6 +29,8 @@ A fix for a way to stall the server, and library updates. No migration.
 - **A worker that lost its lease is always told so.** `complete`, `fail` and `heartbeat` answered `409 LEASE_EXPIRED` only until the lease sweep ran (at most 10 seconds after the lease ended). As soon as the
   job was back in the queue, claimed by another worker or dead-lettered, the answer was `404`, on which the Node, Python and Go workers do not stop the handler: it ran on beside the new one. They now answer
   `409 LEASE_EXPIRED` whenever the `lease_id` is not the job's current one, and gRPC `FAILED_PRECONDITION` (`LEASE_EXPIRED` in `ProcessJobs`). A job that does not exist stays a `404`.
+- **Repeating a `complete` or `fail` that was applied succeeds.** A worker whose answer got lost sends the call again with the same `lease_id`. It got a `409` ("Job is already completed") or, for a `fail`, a `404`, which most clients
+  report as an error. It is a `200` now (gRPC success), and nothing happens twice. A failed job keeps the `lease_id` it was failed under until the next claim, as a completed one does.
 - **A gRPC lease renewal without a length keeps the granted one.** `RenewLease` with `extension_secs` 0, which is what a client sends when it leaves the field out, renewed for 300 seconds and so cut a longer lease
   short. The job now keeps the length of its lease, as over REST. A claim without a length still gets 300 seconds.
 - **A gRPC lease renewal counts as a sign of life of its worker**, as a REST heartbeat does. A worker busy in one long job was marked offline when it sent nothing else.

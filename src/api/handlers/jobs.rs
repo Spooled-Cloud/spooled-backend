@@ -557,13 +557,20 @@ fn lease_mismatch_error() -> AppError {
     )
 }
 
+/// The answer to a worker whose complete or fail is applied, now or by an
+/// earlier call.
+fn settled_response() -> (StatusCode, Json<serde_json::Value>) {
+    (StatusCode::OK, Json(serde_json::json!({ "success": true })))
+}
+
 /// Why a worker's complete, fail or heartbeat changed nothing. `expired` is the
 /// message for a lease that is over.
 fn worker_miss_error(outcome: WorkerOpOutcome, expired: &str) -> AppError {
     match outcome {
         WorkerOpOutcome::LeaseExpired => AppError::LeaseExpired(expired.to_string()),
         WorkerOpOutcome::LeaseMismatch => lease_mismatch_error(),
-        // A duplicate `complete`, for example: 409 rather than a misleading 404.
+        // A heartbeat after the `complete`, for example: 409 rather than a
+        // misleading 404.
         WorkerOpOutcome::AlreadyFinished(status) => {
             AppError::Conflict(format!("Job is already {}", status))
         }
@@ -1179,6 +1186,7 @@ pub async fn complete(
         .await?
     {
         Settled::Done(job) => job,
+        Settled::Repeated(_) => return Ok(settled_response()),
         Settled::Missed(outcome) => {
             return Err(worker_miss_error(
                 outcome,
@@ -1255,7 +1263,7 @@ pub async fn complete(
         );
     }
 
-    Ok((StatusCode::OK, Json(serde_json::json!({ "success": true }))))
+    Ok(settled_response())
 }
 
 /// Fail a job as the worker that leased it (triggers retry or DLQ)
@@ -1292,6 +1300,7 @@ pub async fn fail(
         ..
     } = match queue.fail_leased(lease, &error).await? {
         Settled::Done(job) => job,
+        Settled::Repeated(_) => return Ok(settled_response()),
         Settled::Missed(outcome) => {
             return Err(worker_miss_error(
                 outcome,
@@ -1372,7 +1381,7 @@ pub async fn fail(
         }
     }
 
-    Ok((StatusCode::OK, Json(serde_json::json!({ "success": true }))))
+    Ok(settled_response())
 }
 
 /// Extend a lease on an in-flight job (heartbeat)
