@@ -187,6 +187,67 @@ async fn cron_new_queue_refusal(
     }
 }
 
+/// A waiting job (`child`) whose `parent_job_id` can no longer complete.
+const PARENT_CANNOT_COMPLETE: &str = r#"
+    child.parent_job_id IS NOT NULL
+    AND child.status IN ('pending', 'scheduled')
+    AND (child.dependencies_met = FALSE OR child.dependencies_met IS NULL)
+    AND EXISTS (
+        SELECT 1 FROM jobs parent
+        WHERE parent.id = child.parent_job_id
+          AND parent.organization_id = child.organization_id
+          AND parent.status IN ('failed', 'deadletter', 'cancelled')
+    )
+    -- dependency_mode any: another job_dependencies alternative that
+    -- can still complete means this parent failing is not fatal.
+    AND (
+        COALESCE(child.dependency_mode, 'all') <> 'any'
+        OR NOT EXISTS (
+            SELECT 1
+            FROM job_dependencies jd
+            JOIN jobs dep ON dep.id = jd.depends_on_job_id
+            WHERE jd.job_id = child.id
+              AND dep.organization_id = child.organization_id
+              AND dep.id IS DISTINCT FROM child.parent_job_id
+              AND dep.status NOT IN ('failed', 'deadletter', 'cancelled')
+        )
+    )
+"#;
+
+/// A waiting job (`child`) whose `job_dependencies` can no longer be met.
+const DEPENDENCIES_CANNOT_COMPLETE: &str = r#"
+    child.status IN ('pending', 'scheduled')
+    AND (child.dependencies_met = FALSE OR child.dependencies_met IS NULL)
+    AND EXISTS (
+        SELECT 1 FROM job_dependencies jd WHERE jd.job_id = child.id
+    )
+    AND (
+        (
+            COALESCE(child.dependency_mode, 'all') != 'any'
+            AND EXISTS (
+                SELECT 1
+                FROM job_dependencies jd
+                JOIN jobs dep ON dep.id = jd.depends_on_job_id
+                WHERE jd.job_id = child.id
+                  AND dep.organization_id = child.organization_id
+                  AND dep.status IN ('failed', 'deadletter', 'cancelled')
+            )
+        )
+        OR
+        (
+            COALESCE(child.dependency_mode, 'all') = 'any'
+            AND NOT EXISTS (
+                SELECT 1
+                FROM job_dependencies jd
+                JOIN jobs dep ON dep.id = jd.depends_on_job_id
+                WHERE jd.job_id = child.id
+                  AND dep.organization_id = child.organization_id
+                  AND dep.status NOT IN ('failed', 'deadletter', 'cancelled')
+            )
+        )
+    )
+"#;
+
 impl Scheduler {
     /// Create a new scheduler
     pub fn new(
@@ -1253,46 +1314,9 @@ impl Scheduler {
         // Also handle jobs where parent failed/deadlettered - these should be cancelled
         // or marked as blocked (policy decision - here we cancel them)
         // SECURITY: Include organization_id filter to ensure cross-tenant isolation
-        let cancelled_children: Vec<(String, String, String)> = sqlx::query_as(
-            r#"
-            UPDATE jobs child
-            SET
-                status = 'cancelled',
-                last_error = $1,
-                completed_at = NOW(),
-                updated_at = NOW()
-            WHERE
-                child.parent_job_id IS NOT NULL
-                AND child.status IN ('pending', 'scheduled')
-                AND (child.dependencies_met = FALSE OR child.dependencies_met IS NULL)
-                AND EXISTS (
-                    SELECT 1 FROM jobs parent
-                    WHERE parent.id = child.parent_job_id
-                      AND parent.organization_id = child.organization_id
-                      AND parent.status IN ('failed', 'deadletter', 'cancelled')
-                )
-                -- dependency_mode any: another job_dependencies alternative that
-                -- can still complete means this parent failing is not fatal.
-                -- The edge sweep below already has this test; this one did not,
-                -- so an any-join was cancelled when its parent_job_id failed.
-                AND (
-                    COALESCE(child.dependency_mode, 'all') <> 'any'
-                    OR NOT EXISTS (
-                        SELECT 1
-                        FROM job_dependencies jd
-                        JOIN jobs dep ON dep.id = jd.depends_on_job_id
-                        WHERE jd.job_id = child.id
-                          AND dep.organization_id = child.organization_id
-                          AND dep.id IS DISTINCT FROM child.parent_job_id
-                          AND dep.status NOT IN ('failed', 'deadletter', 'cancelled')
-                    )
-                )
-            RETURNING child.id, child.organization_id, child.queue_name
-            "#,
-        )
-        .bind(PARENT_FAILED_CANCEL_REASON)
-        .fetch_all(&*self.db)
-        .await?;
+        let cancelled_children = self
+            .cancel_doomed_jobs(PARENT_CANNOT_COMPLETE, PARENT_FAILED_CANCEL_REASON)
+            .await?;
 
         if !cancelled_children.is_empty() {
             warn!(
@@ -1324,58 +1348,19 @@ impl Scheduler {
         // Looped so multi-level chains cascade within one sweep.
         let mut workflow_cancelled = 0u64;
         // Loop invariants that make this safe, stated because they are load
-        // bearing and not obvious: (a) each iteration's statement is
-        // self-committing, so the rows it returns are durable before we dispatch
+        // bearing and not obvious: (a) each iteration commits before it
+        // returns, so the rows it returns are durable before we dispatch
         // their webhooks; (b) a cancelled row leaves the `status IN
         // ('pending','scheduled')` predicate, so no row can be selected twice and
         // no duplicate `job.cancelled` webhook can fire. Relaxing either — e.g.
         // widening the status filter — reintroduces duplicate deliveries.
         for _ in 0..10 {
-            let cancelled_batch: Vec<(String, String, String)> = sqlx::query_as(
-                r#"
-                UPDATE jobs child
-                SET
-                    status = 'cancelled',
-                    last_error = $1,
-                    completed_at = NOW(),
-                    updated_at = NOW()
-                WHERE
-                    child.status IN ('pending', 'scheduled')
-                    AND (child.dependencies_met = FALSE OR child.dependencies_met IS NULL)
-                    AND EXISTS (
-                        SELECT 1 FROM job_dependencies jd WHERE jd.job_id = child.id
-                    )
-                    AND (
-                        (
-                            COALESCE(child.dependency_mode, 'all') != 'any'
-                            AND EXISTS (
-                                SELECT 1
-                                FROM job_dependencies jd
-                                JOIN jobs dep ON dep.id = jd.depends_on_job_id
-                                WHERE jd.job_id = child.id
-                                  AND dep.organization_id = child.organization_id
-                                  AND dep.status IN ('failed', 'deadletter', 'cancelled')
-                            )
-                        )
-                        OR
-                        (
-                            COALESCE(child.dependency_mode, 'all') = 'any'
-                            AND NOT EXISTS (
-                                SELECT 1
-                                FROM job_dependencies jd
-                                JOIN jobs dep ON dep.id = jd.depends_on_job_id
-                                WHERE jd.job_id = child.id
-                                  AND dep.organization_id = child.organization_id
-                                  AND dep.status NOT IN ('failed', 'deadletter', 'cancelled')
-                            )
-                        )
-                    )
-                RETURNING child.id, child.organization_id, child.queue_name
-                "#,
-            )
-            .bind(DEPENDENCY_FAILED_CANCEL_REASON)
-            .fetch_all(&*self.db)
-            .await?;
+            let cancelled_batch = self
+                .cancel_doomed_jobs(
+                    DEPENDENCIES_CANNOT_COMPLETE,
+                    DEPENDENCY_FAILED_CANCEL_REASON,
+                )
+                .await?;
 
             let batch = cancelled_batch.len() as u64;
             for (job_id, org_id, queue_name) in &cancelled_batch {
@@ -1768,6 +1753,71 @@ impl Scheduler {
         }
 
         Ok(())
+    }
+
+    /// Cancel the waiting jobs `doomed` describes (a condition on `child`) and
+    /// return their id, organization and queue.
+    ///
+    /// The jobs they wait for are locked before the condition counts. A retry of
+    /// such a job may be committing at this moment: judged by the state before
+    /// it, the dependent was cancelled just after the retry had looked for
+    /// cancelled dependents to bring back, and stayed cancelled for good. Now
+    /// the retry comes first and the job is no longer doomed, or it waits, and
+    /// then finds the dependent cancelled.
+    async fn cancel_doomed_jobs(
+        &self,
+        doomed: &'static str,
+        reason: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT child.id FROM jobs child WHERE {doomed} LIMIT 10000"
+        )))
+        .fetch_all(&*self.db)
+        .await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tx = self.db.begin().await?;
+        sqlx::query(
+            r#"
+            SELECT 1 FROM jobs
+            WHERE id IN (
+                SELECT parent_job_id FROM jobs WHERE id = ANY($1)
+                UNION
+                SELECT depends_on_job_id FROM job_dependencies WHERE job_id = ANY($1)
+            )
+              AND status IN ('failed', 'deadletter', 'cancelled')
+            ORDER BY id
+            FOR SHARE
+            "#,
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+        // In id order, like a completion that releases its dependents.
+        sqlx::query("SELECT 1 FROM jobs WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        let cancelled = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE jobs child
+            SET
+                status = 'cancelled',
+                last_error = $1,
+                completed_at = NOW(),
+                updated_at = NOW()
+            WHERE child.id = ANY($2) AND {doomed}
+            RETURNING child.id, child.organization_id, child.queue_name
+            "#
+        )))
+        .bind(reason)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(cancelled)
     }
 
     /// Dead-letter jobs whose `expires_at` passed while they waited for a retry.

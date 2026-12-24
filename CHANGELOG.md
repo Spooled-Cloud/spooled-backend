@@ -40,6 +40,13 @@ A fix for a way to stall the server, and library updates. No migration.
   without an event or completion webhook. It now removes only jobs that never started. A job that expires while it waits for a retry moves to the dead-letter queue and is announced like any other failure.
 - **Retrying an expired job makes it runnable.** The retry of a single job, the dead-letter queue retry and the workflow retry answered `200`, but no worker could claim the job and the sweep deleted it. An `expires_at` that has
   passed is now cleared, also for the dependents that come back with the job; one that is still ahead is kept.
+- **Steps of one workflow that finish at the same time no longer get a 500.** Two completions that shared several dependents, or a completion and a cancel of the workflow, locked the same rows in opposite orders. Postgres stopped
+  one of them, the worker got an error for finished work, and the step ran again after its lease. The rows are now locked in one order (migration `20261224120000_dependents_lock_order` replaces `update_dependent_jobs`), and a
+  completion or failure that still meets a deadlock is repeated by the server, over REST and gRPC.
+- **A job that is retried while the dependency sweep runs keeps its dependents.** The sweep could cancel them just after the retry had looked for cancelled ones to bring back, and they stayed cancelled for good.
+- **The events of a completed or failed job no longer depend on a second read.** When that read failed, `job.completed` named the queue `unknown` and the job's completion webhook was never sent.
+- **A failed inbound webhook delivery leaves no job behind.** The job was stored before the delivery log, so an error in between was answered with a 500 for a job that existed, and the repeated delivery made a second one.
+- **A repeated inbound webhook delivery is answered at a full plan limit.** With an `idempotency_key` whose job exists it got a `429`, although it creates nothing; now it is the `200` with that job, as on `POST /jobs`.
 
 ---
 

@@ -2703,7 +2703,8 @@ paths:
         ## Security
 
         - In production, HTTPS is required (HTTP webhooks are rejected)
-        - Use idempotency keys to handle retries from external services. An empty or
+        - Use idempotency keys to handle retries from external services. A repeated delivery is
+          answered with the existing job, also when a plan limit is full. An empty or
           whitespace-only `idempotency_key` is no key: each delivery creates its own job (before
           0.1.126 all blank keys of an organization shared one job)
         - The payload is stored as-is, validate in your worker. A payload that contains the NUL

@@ -1171,3 +1171,426 @@ async fn retrying_a_job_keeps_a_deadline_that_is_still_ahead() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(text_of(db.pool(), EXPIRES_AT, &id).await, before);
 }
+
+// ---- settling under load ----
+
+/// The three ways to settle a job that touches a workflow.
+#[derive(Clone, Copy, Debug)]
+enum Via {
+    Rest,
+    Unary,
+    Stream,
+}
+
+async fn settle(
+    app: Router,
+    svc: QueueServiceImpl,
+    key: String,
+    via: Via,
+    id: String,
+    ok: bool,
+) -> String {
+    let done = match (via, ok) {
+        (Via::Rest, _) => {
+            let (op, body) = if ok {
+                ("complete", json!({"worker_id": WORKER, "lease_id": LEASE}))
+            } else {
+                (
+                    "fail",
+                    json!({"worker_id": WORKER, "lease_id": LEASE, "error": "no"}),
+                )
+            };
+            let (status, body) = post(&app, &format!("/api/v1/jobs/{id}/{op}"), &key, body).await;
+            if status == StatusCode::OK {
+                Ok(())
+            } else {
+                Err(format!("{status} {body}"))
+            }
+        }
+        (Via::Unary, true) => svc
+            .complete(grpc(&key, complete_req(&id, LEASE)))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        (Via::Unary, false) => svc
+            .fail(grpc(&key, fail_req(&id, LEASE, "no")))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        (Via::Stream, _) => {
+            let op = if ok {
+                Op::Complete(complete_req(&id, LEASE))
+            } else {
+                Op::Fail(fail_req(&id, LEASE, "no"))
+            };
+            match process(&svc, &key, op).await {
+                Answer::Error(e) => Err(format!("{}: {}", e.code, e.message)),
+                _ => Ok(()),
+            }
+        }
+    };
+    done.err().unwrap_or_default()
+}
+
+/// Postgres stops one side of a deadlock. When that is a worker's finished
+/// job, the server repeats the transaction instead of answering with an error.
+#[tokio::test]
+async fn settling_survives_being_the_deadlock_victim() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let pool = own_pool(&db, 10, &[]).await;
+    let (app, svc) = (app_on(Arc::clone(&pool)), grpc_on(Arc::clone(&pool)));
+    let mut wrong = Vec::new();
+    for via in [Via::Rest, Via::Unary, Via::Stream] {
+        for ok in [true, false] {
+            let flow = insert_workflow(db.pool(), &t.org_id, "running", 2).await;
+            let id = uuid::Uuid::new_v4().to_string();
+            let next = uuid::Uuid::new_v4().to_string();
+            insert_job_as(db.pool(), &t.org_id, &id, "q", "processing", Some(&flow)).await;
+            insert_job_as(db.pool(), &t.org_id, &next, "q", "pending", Some(&flow)).await;
+            exec(
+                db.pool(),
+                "UPDATE jobs SET retry_count = 3 WHERE id = $1",
+                &id,
+            )
+            .await;
+            depend(db.pool(), &next, &id).await;
+
+            // The other side holds the workflow and then wants a job the
+            // settling transaction holds.
+            let mut other = db.pool().begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+                .bind(&flow)
+                .execute(&mut *other)
+                .await
+                .unwrap();
+            let task = tokio::spawn(settle(
+                app.clone(),
+                svc.clone(),
+                t.key.clone(),
+                via,
+                id.clone(),
+                ok,
+            ));
+            blocked_or_done(db.pool(), &task).await;
+            sqlx::query("UPDATE jobs SET priority = 1 WHERE id = $1")
+                .bind(if ok { &next } else { &id })
+                .execute(&mut *other)
+                .await
+                .expect("the request waited first, so it is the victim");
+            other.commit().await.unwrap();
+
+            let error = task.await.unwrap();
+            let status = status_of(db.pool(), &id).await.unwrap();
+            let expected = if ok { "completed" } else { "deadletter" };
+            if !error.is_empty() || status != expected {
+                wrong.push(format!("{via:?}, ok {ok}: {status}, {error}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+async fn is_free(pool: &PgPool, sql: &'static str, id: &str) -> bool {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(sql).bind(id).execute(&mut *tx).await.is_ok()
+}
+
+/// Two steps with shared dependents lock them in one order.
+#[tokio::test]
+async fn a_completion_locks_its_dependents_in_id_order() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let parent = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    // Stored in the opposite order.
+    for id in ["b-second", "a-first"] {
+        insert_job_as(db.pool(), &t.org_id, id, "q", "pending", None).await;
+        depend(db.pool(), id, &parent).await;
+    }
+    let mut other = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM jobs WHERE id = 'a-first' FOR UPDATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let app = app(&db);
+    let task = tokio::spawn(settle(
+        app,
+        grpc_on(Arc::clone(&db.pool)),
+        t.key.clone(),
+        Via::Rest,
+        parent.clone(),
+        true,
+    ));
+    blocked_or_done(db.pool(), &task).await;
+    let free = is_free(
+        db.pool(),
+        "SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE NOWAIT",
+        "b-second",
+    )
+    .await;
+    other.rollback().await.unwrap();
+    assert_eq!(task.await.unwrap(), "");
+    assert!(free, "the second dependent was locked before the first");
+    for id in ["a-first", "b-second"] {
+        let met = "SELECT dependencies_met::TEXT FROM jobs WHERE id = $1";
+        assert_eq!(text_of(db.pool(), met, id).await.unwrap(), "true");
+    }
+}
+
+/// Cancelling a workflow takes the steps before the workflow, as a completion
+/// does, so the two wait for each other in one direction only.
+#[tokio::test]
+async fn cancelling_a_workflow_locks_the_steps_first() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let flow = insert_workflow(db.pool(), &t.org_id, "running", 1).await;
+    let step = uuid::Uuid::new_v4().to_string();
+    insert_job_as(db.pool(), &t.org_id, &step, "q", "pending", Some(&flow)).await;
+    let mut completion = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE")
+        .bind(&step)
+        .execute(&mut *completion)
+        .await
+        .unwrap();
+    let (app, key, uri) = (
+        app(&db),
+        t.key.clone(),
+        format!("/api/v1/workflows/{flow}/cancel"),
+    );
+    let task = tokio::spawn(async move { call(&app, "POST", &uri, &key, None).await });
+    blocked_or_done(db.pool(), &task).await;
+    let free = is_free(
+        db.pool(),
+        "SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE NOWAIT",
+        &flow,
+    )
+    .await;
+    completion.rollback().await.unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        free,
+        "the workflow was locked while a step was still waited for"
+    );
+    assert_eq!(status_of(db.pool(), &step).await.unwrap(), "cancelled");
+}
+
+/// Many steps of one workflow that finish together: every worker gets its 200.
+#[tokio::test]
+async fn parallel_completions_in_one_workflow_all_succeed() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let pool = own_pool(&db, 12, &[]).await;
+    let (app, svc) = (app_on(Arc::clone(&pool)), grpc_on(Arc::clone(&pool)));
+    let mut wrong = Vec::new();
+    for _ in 0..6 {
+        let flow = insert_workflow(db.pool(), &t.org_id, "running", 20).await;
+        let mut parents = Vec::new();
+        for _ in 0..8 {
+            let id = uuid::Uuid::new_v4().to_string();
+            insert_job_as(db.pool(), &t.org_id, &id, "q", "processing", Some(&flow)).await;
+            parents.push(id);
+        }
+        for n in 0..12usize {
+            let id = uuid::Uuid::new_v4().to_string();
+            insert_job_as(db.pool(), &t.org_id, &id, "q", "pending", Some(&flow)).await;
+            for (m, parent) in parents.iter().enumerate() {
+                if (n * 7 + m * 5) % 3 != 0 {
+                    depend(db.pool(), &id, parent).await;
+                }
+            }
+        }
+        let tasks: Vec<_> = parents
+            .iter()
+            .enumerate()
+            .map(|(n, id)| {
+                let via = [Via::Rest, Via::Unary, Via::Stream][n % 3];
+                tokio::spawn(settle(
+                    app.clone(),
+                    svc.clone(),
+                    t.key.clone(),
+                    via,
+                    id.clone(),
+                    true,
+                ))
+            })
+            .collect();
+        for task in tasks {
+            let error = task.await.unwrap();
+            if !error.is_empty() {
+                wrong.push(error);
+            }
+        }
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM jobs WHERE workflow_id = $1 AND status = 'pending' AND NOT dependencies_met",
+        )
+        .bind(&flow)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        if blocked > 0 {
+            wrong.push(format!("{blocked} dependents still blocked"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The dependency sweep judges a parent whose retry is being committed by its
+/// new state, so the dependents of a retried job stay in the queue.
+#[tokio::test]
+async fn the_dependency_sweep_waits_for_a_retry_in_flight() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    for link in ["dependency", "parent_job_id"] {
+        let parent = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+        let child = insert_job(db.pool(), &t.org_id, "q", "pending").await;
+        if link == "dependency" {
+            depend(db.pool(), &child, &parent).await;
+        } else {
+            sqlx::query(
+                "UPDATE jobs SET parent_job_id = $2, dependencies_met = FALSE WHERE id = $1",
+            )
+            .bind(&child)
+            .bind(&parent)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        let mut retry = db.pool().begin().await.unwrap();
+        sqlx::query("UPDATE jobs SET status = 'pending', last_error = NULL WHERE id = $1")
+            .bind(&parent)
+            .execute(&mut *retry)
+            .await
+            .unwrap();
+        let sweeper = scheduler(&db);
+        let task = tokio::spawn(async move { sweeper.update_job_dependencies().await });
+        blocked_or_done(db.pool(), &task).await;
+        retry.commit().await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            status_of(db.pool(), &child).await.unwrap(),
+            "pending",
+            "{link}"
+        );
+
+        // A parent that stays dead still takes its dependents with it.
+        exec(
+            db.pool(),
+            "UPDATE jobs SET status = 'deadletter' WHERE id = $1",
+            &parent,
+        )
+        .await;
+        scheduler(&db).update_job_dependencies().await.unwrap();
+        assert_eq!(
+            status_of(db.pool(), &child).await.unwrap(),
+            "cancelled",
+            "{link}"
+        );
+    }
+}
+
+/// The events of a settled job are made from the settling statement itself. A
+/// second read that failed, or came too late, sent `queue_name: "unknown"`.
+#[tokio::test]
+async fn the_events_of_a_settled_job_need_no_second_read() {
+    let db = TestDatabase::new().await;
+    let pool = own_pool(&db, 10, &[]).await;
+    let (app, svc) = (app_on(Arc::clone(&pool)), grpc_on(Arc::clone(&pool)));
+    // The row is gone as soon as the settling transaction commits.
+    sqlx::raw_sql(
+        "CREATE FUNCTION vanish() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+         BEGIN DELETE FROM jobs WHERE id = NEW.id; RETURN NULL; END $$; \
+         CREATE CONSTRAINT TRIGGER vanish AFTER UPDATE ON jobs DEFERRABLE INITIALLY DEFERRED \
+         FOR EACH ROW WHEN (NEW.status IN ('completed', 'deadletter')) EXECUTE FUNCTION vanish();",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let mut wrong = Vec::new();
+    for via in [Via::Rest, Via::Unary, Via::Stream] {
+        for ok in [true, false] {
+            let t = seed_tenant(db.pool(), json!({})).await;
+            let event = if ok { "job.completed" } else { "job.failed" };
+            let received = receive(db.pool(), &t.org_id, &[event]).await;
+            let id = insert_job(db.pool(), &t.org_id, "mails", "processing").await;
+            exec(
+                db.pool(),
+                "UPDATE jobs SET retry_count = 3 WHERE id = $1",
+                &id,
+            )
+            .await;
+            let error = settle(app.clone(), svc.clone(), t.key.clone(), via, id, ok).await;
+            assert_eq!(error, "", "{via:?}, ok {ok}");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while received.lock().unwrap().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let got = received
+                .lock()
+                .unwrap()
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            if got["data"]["queue_name"] != "mails" {
+                wrong.push(format!("{via:?}, ok {ok}: {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The sender of an inbound webhook repeats a delivery that got an error. The
+/// job and the delivery log are one transaction, so the repeat makes no second job.
+#[tokio::test]
+async fn a_failed_inbound_delivery_leaves_no_job_behind() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let app = app(&db);
+    let uri = format!("/api/v1/webhooks/{}/custom", t.org_id);
+    let headers = [("X-Webhook-Token", "hook-token")];
+    let body = json!({"queue_name": "in", "payload": {"event": 1}});
+    let jobs = "SELECT COUNT(*) FROM jobs WHERE organization_id = $1";
+    let daily = "SELECT get_daily_jobs($1)";
+    sqlx::raw_sql("ALTER TABLE webhook_deliveries ADD CONSTRAINT broken CHECK (FALSE) NOT VALID")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let (status, answer) = send(&app, "POST", &uri, &headers, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+    assert_eq!(count(db.pool(), jobs, &t.org_id).await, 0);
+    assert_eq!(count(db.pool(), daily, &t.org_id).await, 0);
+    sqlx::raw_sql("ALTER TABLE webhook_deliveries DROP CONSTRAINT broken")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let (status, answer) = send(&app, "POST", &uri, &headers, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(count(db.pool(), jobs, &t.org_id).await, 1);
+    let log = "SELECT COUNT(*) FROM webhook_deliveries WHERE organization_id = $1";
+    assert_eq!(count(db.pool(), log, &t.org_id).await, 1);
+}
+
+/// A repeated delivery creates nothing, so no cap may refuse it.
+#[tokio::test]
+async fn a_repeated_inbound_delivery_is_answered_at_the_cap() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(
+        db.pool(),
+        json!({"max_active_jobs": 1, "max_jobs_per_day": 1}),
+    )
+    .await;
+    let app = app(&db);
+    let uri = format!("/api/v1/webhooks/{}/custom", t.org_id);
+    let headers = [("X-Webhook-Token", "hook-token")];
+    let body = json!({"queue_name": "in", "payload": {}, "idempotency_key": "event-1"});
+    let (status, first) = send(&app, "POST", &uri, &headers, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, again) = send(&app, "POST", &uri, &headers, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["job_id"], first["job_id"]);
+    let duplicates = "SELECT COUNT(*) FROM webhook_deliveries WHERE organization_id = $1 AND status = 'duplicate'";
+    assert_eq!(count(db.pool(), duplicates, &t.org_id).await, 1);
+    let new = json!({"queue_name": "in", "payload": {}, "idempotency_key": "event-2"});
+    let (status, refused) = send(&app, "POST", &uri, &headers, Some(new)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+}

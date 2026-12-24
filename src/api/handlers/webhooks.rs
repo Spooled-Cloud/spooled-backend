@@ -87,6 +87,35 @@ fn sanitize_queue_name(name: &str) -> String {
 //   work for multi-tenant. The /billing/webhook endpoint handles platform billing.
 // See git history for implementation details
 
+/// Write the inbound webhook log entry of a delivery: the `(id, queue)` of the
+/// job it resolved to, and whether it created that job
+/// (`GET /webhooks/deliveries` shows both).
+async fn record_delivery<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    org_id: &str,
+    event_type: &str,
+    payload_json: &str,
+    (job_id, queue_name): (&str, &str),
+    status: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        INSERT INTO webhook_deliveries (id, organization_id, provider, event_type, payload, matched_queue, created_at, job_id, status)
+        VALUES ($1, $2, 'custom', $3, $4::JSONB, $5, NOW(), $6, $7)
+        "#,
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(org_id)
+    .bind(event_type)
+    .bind(payload_json)
+    .bind(queue_name)
+    .bind(job_id)
+    .bind(status)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 /// Handle custom webhook
 ///
 /// Now requires organization_id in path
@@ -144,6 +173,35 @@ pub async fn custom(
             payload_json.len(),
             MAX_WEBHOOK_PAYLOAD_SIZE
         )));
+    }
+
+    let event_type = request
+        .event_type
+        .clone()
+        .unwrap_or_else(|| "custom".to_string());
+
+    // A repeated delivery creates nothing, so it is answered before any limit,
+    // as POST /jobs does. At a full cap it got a 429 although its job existed,
+    // and the provider kept repeating it or gave the endpoint up.
+    if let Some(ref key) = idempotency_key {
+        if let Some(existing) =
+            crate::queue::find_idempotent_replay(state.db.pool(), &org_id, key, None).await?
+        {
+            record_delivery(
+                state.db.pool(),
+                &org_id,
+                &event_type,
+                &payload_json,
+                (&existing.id, &existing.queue_name),
+                INBOUND_DELIVERY_DUPLICATE,
+            )
+            .await?;
+            return Ok(Json(CustomWebhookResponse {
+                job_id: existing.id,
+                queue_name: existing.queue_name,
+                status: existing.status,
+            }));
+        }
     }
 
     if let Err(response) = check_payload_size(state.db.pool(), &org_id, payload_json.len()).await {
@@ -269,6 +327,22 @@ pub async fn custom(
                 (replay.id, replay.queue_name, replay.status)
             }
         };
+        // The log entry is part of the delivery. Written after the commit, a
+        // failure answered 500 for a job that existed: the sender repeated the
+        // event, and without a key it ran twice.
+        record_delivery(
+            &mut *tx,
+            &org_id,
+            &event_type,
+            &payload_json,
+            (&row.0, &row.1),
+            if row.0 == job_id {
+                INBOUND_DELIVERY_CREATED
+            } else {
+                INBOUND_DELIVERY_DUPLICATE
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -301,30 +375,6 @@ pub async fn custom(
                 "Failed to refund daily job quota for deduplicated webhook delivery");
         }
     }
-
-    // Record webhook delivery, with the job it resolved to and whether it
-    // created that job (GET /webhooks/deliveries shows both).
-    let event_type = request.event_type.unwrap_or_else(|| "custom".to_string());
-    sqlx::query(
-        r#"
-        INSERT INTO webhook_deliveries (id, organization_id, provider, event_type, payload, matched_queue, created_at, job_id, status)
-        VALUES ($1, $2, 'custom', $3, $4::JSONB, $5, $6, $7, $8)
-        "#,
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(&org_id) // Use org_id from path
-    .bind(&event_type)
-    .bind(serde_json::to_string(&request.payload).unwrap_or_default())
-    .bind(&returned_queue)
-    .bind(now)
-    .bind(&returned_id)
-    .bind(if created {
-        INBOUND_DELIVERY_CREATED
-    } else {
-        INBOUND_DELIVERY_DUPLICATE
-    })
-    .execute(state.db.pool())
-    .await?;
 
     if created {
         // Quota was already accounted for by the reservation above.
