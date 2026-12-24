@@ -771,6 +771,13 @@ impl Settings {
             );
         }
 
+        // Tokens cannot be signed with an empty key: every login would fail.
+        if self.jwt.secret.is_empty() {
+            anyhow::bail!(
+                "JWT_SECRET is empty: set it, or unset it to use the development default"
+            );
+        }
+
         // Validate port ranges
         if self.server.port == 0 {
             anyhow::bail!("PORT cannot be 0");
@@ -1168,6 +1175,21 @@ mod tests {
             let mut settings = production_settings(EmailProvider::Console);
             settings.server.environment = environment;
             settings.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_empty_jwt_secret_is_refused_in_every_environment() {
+        for environment in [
+            Environment::Development,
+            Environment::Staging,
+            Environment::Production,
+        ] {
+            let mut settings = production_settings(EmailProvider::Smtp);
+            settings.server.environment = environment;
+            settings.jwt.secret = String::new();
+            let error = settings.validate().unwrap_err().to_string();
+            assert!(error.contains("JWT_SECRET"), "{error}");
         }
     }
 
