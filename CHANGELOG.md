@@ -9,6 +9,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+---
+
+## [0.1.133] - 2026-12-24
+
+Fixes in the life of a job: leases, results, retries, expiry and limits, over REST and gRPC. One migration replaces a trigger function and touches no table.
+
 ### Fixed
 
 - **A worker that lost its lease is always told so.** `complete`, `fail` and `heartbeat` answered `409 LEASE_EXPIRED` only until the lease sweep ran (at most 10 seconds after the lease ended). As soon as the
