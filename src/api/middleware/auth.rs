@@ -323,15 +323,12 @@ pub(crate) async fn authenticate_jwt_token(
     token: &str,
 ) -> Result<ApiKeyContext, (StatusCode, String)> {
     // Decode and validate JWT
-    let token_data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|e| {
-        tracing::debug!(error = %e, "JWT validation failed");
-        (StatusCode::UNAUTHORIZED, "Invalid token".to_string())
-    })?;
+    let token_data = DecodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+        .and_then(|key| decode::<Claims>(token, &key, &Validation::default()))
+        .map_err(|e| {
+            tracing::debug!(error = %e, "JWT validation failed");
+            (StatusCode::UNAUTHORIZED, "Invalid token".to_string())
+        })?;
 
     // Verify it's an access token (not a refresh token)
     if token_data.claims.token_type != "access" {

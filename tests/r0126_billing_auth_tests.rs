@@ -189,12 +189,9 @@ async fn redis_cache() -> (TestRedis, RedisCache) {
 }
 
 fn mint_token(claims: &Claims) -> String {
-    jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        claims,
-        &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
-    )
-    .expect("mint jwt")
+    jsonwebtoken::EncodingKey::from_secret(b"test-secret")
+        .and_then(|key| jsonwebtoken::encode(&jsonwebtoken::Header::default(), claims, &key))
+        .expect("mint jwt")
 }
 
 fn access_claims(org_id: &str, api_key_id: &str, token_type: &str) -> Claims {
@@ -898,12 +895,11 @@ async fn auth02_logout_survives_redis_eviction() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
-    let data = jsonwebtoken::decode::<Claims>(
-        &access,
-        &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
-        &jsonwebtoken::Validation::default(),
-    )
-    .expect("decode access token");
+    let data = jsonwebtoken::DecodingKey::from_secret(b"test-secret")
+        .and_then(|key| {
+            jsonwebtoken::decode::<Claims>(&access, &key, &jsonwebtoken::Validation::default())
+        })
+        .expect("decode access token");
     let sid = data.claims.sid.expect("sid");
     cache
         .delete(&format!("session_revoked:{sid}"))

@@ -351,31 +351,25 @@ async fn login_inner(
         sid: Some(sid),
     };
 
-    let access_token = encode(
-        &Header::default(),
-        &access_claims,
-        &EncodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-    )
-    .map_err(|e| {
-        error!(error = %e, "Failed to encode access token");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse::internal()),
-        )
-    })?;
+    let access_token = EncodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+        .and_then(|key| encode(&Header::default(), &access_claims, &key))
+        .map_err(|e| {
+            error!(error = %e, "Failed to encode access token");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::internal()),
+            )
+        })?;
 
-    let refresh_token = encode(
-        &Header::default(),
-        &refresh_claims,
-        &EncodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-    )
-    .map_err(|e| {
-        error!(error = %e, "Failed to encode refresh token");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse::internal()),
-        )
-    })?;
+    let refresh_token = EncodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+        .and_then(|key| encode(&Header::default(), &refresh_claims, &key))
+        .map_err(|e| {
+            error!(error = %e, "Failed to encode refresh token");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::internal()),
+            )
+        })?;
 
     // Update last_used timestamp
     let key_id = api_key.id.clone();
@@ -406,18 +400,16 @@ pub async fn refresh_token(
     ValidatedJson(req): ValidatedJson<RefreshTokenRequest>,
 ) -> Result<Json<RefreshTokenResponse>, (StatusCode, Json<ErrorResponse>)> {
     // Decode and validate refresh token
-    let token_data: TokenData<Claims> = decode(
-        &req.refresh_token,
-        &DecodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|e| {
-        warn!(error = %e, "Invalid refresh token");
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse::unauthorized()),
-        )
-    })?;
+    let token_data: TokenData<Claims> =
+        DecodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+            .and_then(|key| decode(&req.refresh_token, &key, &Validation::default()))
+            .map_err(|e| {
+                warn!(error = %e, "Invalid refresh token");
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorResponse::unauthorized()),
+                )
+            })?;
 
     // Verify it's a refresh token
     if token_data.claims.token_type != "refresh" {
@@ -537,18 +529,15 @@ pub async fn refresh_token(
         sid: token_data.claims.sid,
     };
 
-    let access_token = encode(
-        &Header::default(),
-        &access_claims,
-        &EncodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-    )
-    .map_err(|e| {
-        error!(error = %e, "Failed to encode access token");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse::internal()),
-        )
-    })?;
+    let access_token = EncodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+        .and_then(|key| encode(&Header::default(), &access_claims, &key))
+        .map_err(|e| {
+            error!(error = %e, "Failed to encode access token");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::internal()),
+            )
+        })?;
 
     info!(org_id = %access_claims.org_id, "Token refreshed successfully");
 
@@ -595,17 +584,15 @@ pub async fn logout(
     ))?;
 
     // Decode token to get JTI
-    let token_data: TokenData<Claims> = decode(
-        token,
-        &DecodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse::unauthorized()),
-        )
-    })?;
+    let token_data: TokenData<Claims> =
+        DecodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+            .and_then(|key| decode(token, &key, &Validation::default()))
+            .map_err(|_| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorResponse::unauthorized()),
+                )
+            })?;
 
     // Durable session revocation first. Redis is only a cache of this row:
     // eviction or a later Redis outage must not resurrect the refresh token.
@@ -691,11 +678,9 @@ pub async fn logout(
                 refresh_token: Some(refresh_token),
             }) = logout_body
             {
-                match decode::<Claims>(
-                    &refresh_token,
-                    &DecodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-                    &Validation::default(),
-                ) {
+                match DecodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+                    .and_then(|key| decode::<Claims>(&refresh_token, &key, &Validation::default()))
+                {
                     Ok(refresh_data) if refresh_data.claims.token_type == "refresh" => {
                         let key = format!("token_blacklist:{}", refresh_data.claims.jti);
                         let ttl = (refresh_data.claims.exp - Utc::now().timestamp()).max(1) as u64;
@@ -768,17 +753,15 @@ pub async fn me(
             (status, Json(body))
         })?;
 
-    let token_data: TokenData<Claims> = decode(
-        token,
-        &DecodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse::unauthorized()),
-        )
-    })?;
+    let token_data: TokenData<Claims> =
+        DecodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+            .and_then(|key| decode(token, &key, &Validation::default()))
+            .map_err(|_| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorResponse::unauthorized()),
+                )
+            })?;
 
     // Fetch organization details
     let org_info: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
@@ -830,17 +813,14 @@ pub async fn validate_token(
     // 500/503 stay errors: reporting them as valid:false would log the user out.
     match crate::api::middleware::auth::authenticate_jwt_token(&state, &body.token).await {
         Ok(_) => {
-            let token_data = decode::<Claims>(
-                &body.token,
-                &DecodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-                &Validation::default(),
-            )
-            .map_err(|_| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(ErrorResponse::unauthorized()),
-                )
-            })?;
+            let token_data = DecodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+                .and_then(|key| decode::<Claims>(&body.token, &key, &Validation::default()))
+                .map_err(|_| {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(ErrorResponse::unauthorized()),
+                    )
+                })?;
             Ok(Json(ValidateTokenResponse {
                 valid: true,
                 error: None,
