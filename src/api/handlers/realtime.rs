@@ -517,19 +517,16 @@ fn stream_session(
         return Ok(StreamSession::default());
     };
     let validation = Validation::default();
-    let claims = decode::<Claims>(
-        &token,
-        &DecodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-        &validation,
-    )
-    .map(|data| data.claims)
-    .ok()
-    .filter(|claims| {
-        claims.token_type == "access"
-            && claims.api_key_id == ctx.api_key_id
-            && claims.org_id == ctx.organization_id
-    })
-    .ok_or("Invalid token")?;
+    let claims = DecodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+        .and_then(|key| decode::<Claims>(&token, &key, &validation))
+        .map(|data| data.claims)
+        .ok()
+        .filter(|claims| {
+            claims.token_type == "access"
+                && claims.api_key_id == ctx.api_key_id
+                && claims.org_id == ctx.organization_id
+        })
+        .ok_or("Invalid token")?;
     Ok(StreamSession {
         valid_until: Some(claims.exp.saturating_add(validation.leeway as i64)),
         jti: Some(claims.jti),

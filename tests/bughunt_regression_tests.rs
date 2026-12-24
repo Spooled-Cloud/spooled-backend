@@ -9365,14 +9365,9 @@ mod w5_realtime {
             token_type: "access".to_string(),
             sid: Some(uuid::Uuid::new_v4().to_string()),
         };
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(
-                Settings::load_for_testing().jwt.secret.as_bytes(),
-            ),
-        )
-        .unwrap()
+        jsonwebtoken::EncodingKey::from_secret(Settings::load_for_testing().jwt.secret.as_bytes())
+            .and_then(|key| jsonwebtoken::encode(&jsonwebtoken::Header::default(), &claims, &key))
+            .unwrap()
     }
 
     async fn login(app: &Router, key: &str) -> String {

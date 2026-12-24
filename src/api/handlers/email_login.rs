@@ -818,25 +818,19 @@ pub async fn verify(
                 sid: Some(sid),
             };
 
-            let access_token = encode(
-                &Header::default(),
-                &access_claims,
-                &EncodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-            )
-            .map_err(|e| {
-                error!(error = %e, "Failed to encode access token");
-                AppError::Internal("Failed to generate token".to_string())
-            })?;
+            let access_token = EncodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+                .and_then(|key| encode(&Header::default(), &access_claims, &key))
+                .map_err(|e| {
+                    error!(error = %e, "Failed to encode access token");
+                    AppError::Internal("Failed to generate token".to_string())
+                })?;
 
-            let refresh_token = encode(
-                &Header::default(),
-                &refresh_claims,
-                &EncodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-            )
-            .map_err(|e| {
-                error!(error = %e, "Failed to encode refresh token");
-                AppError::Internal("Failed to generate token".to_string())
-            })?;
+            let refresh_token = EncodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+                .and_then(|key| encode(&Header::default(), &refresh_claims, &key))
+                .map_err(|e| {
+                    error!(error = %e, "Failed to encode refresh token");
+                    AppError::Internal("Failed to generate token".to_string())
+                })?;
 
             info!(email = %mask_email(&email), org_id = %existing_org_id, "Email login successful");
 
@@ -1276,25 +1270,19 @@ pub async fn complete_signup(
         sid: Some(sid),
     };
 
-    let access_token = encode(
-        &Header::default(),
-        &access_claims,
-        &EncodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-    )
-    .map_err(|e| {
-        error!(error = %e, "Failed to encode access token");
-        AppError::Internal("Failed to generate token".to_string())
-    })?;
+    let access_token = EncodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+        .and_then(|key| encode(&Header::default(), &access_claims, &key))
+        .map_err(|e| {
+            error!(error = %e, "Failed to encode access token");
+            AppError::Internal("Failed to generate token".to_string())
+        })?;
 
-    let refresh_token = encode(
-        &Header::default(),
-        &refresh_claims,
-        &EncodingKey::from_secret(state.settings.jwt.secret.as_bytes()),
-    )
-    .map_err(|e| {
-        error!(error = %e, "Failed to encode refresh token");
-        AppError::Internal("Failed to generate token".to_string())
-    })?;
+    let refresh_token = EncodingKey::from_secret(state.settings.jwt.secret.as_bytes())
+        .and_then(|key| encode(&Header::default(), &refresh_claims, &key))
+        .map_err(|e| {
+            error!(error = %e, "Failed to encode refresh token");
+            AppError::Internal("Failed to generate token".to_string())
+        })?;
 
     info!(email = %mask_email(&email), org_id = %org_id, "Signup completed");
 
