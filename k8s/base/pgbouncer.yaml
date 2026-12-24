@@ -32,80 +32,86 @@ spec:
         app: pgbouncer
         app.kubernetes.io/name: pgbouncer
     spec:
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1001
-        fsGroup: 1001
-      
+        # "postgres" in the image
+        runAsUser: 70
+        runAsGroup: 70
+
       containers:
         - name: pgbouncer
-          # bitnami/pgbouncer no longer publishes tags on Docker Hub; the same image
-          # (same env interface) is frozen under bitnamilegacy. Replace it with a
-          # maintained PgBouncer image when you can.
-          image: bitnamilegacy/pgbouncer:1.24.1-debian-12-r10
+          # The same maintained image as docker-compose.yml.
+          image: edoburu/pgbouncer:v1.26.2-p0
           imagePullPolicy: IfNotPresent
           ports:
             - name: pgbouncer
               containerPort: 5432
               protocol: TCP
-          
+
           env:
-            # PostgreSQL connection settings
-            - name: POSTGRESQL_HOST
+            # The database behind the pooler
+            - name: DB_HOST
               valueFrom:
                 secretKeyRef:
                   name: pgbouncer-secrets
                   key: POSTGRESQL_HOST
-            - name: POSTGRESQL_PORT
+            - name: DB_PORT
               valueFrom:
                 secretKeyRef:
                   name: pgbouncer-secrets
                   key: POSTGRESQL_PORT
-            - name: POSTGRESQL_DATABASE
+            - name: DB_NAME
               valueFrom:
                 secretKeyRef:
                   name: pgbouncer-secrets
                   key: POSTGRESQL_DATABASE
-            - name: POSTGRESQL_USERNAME
+            - name: DB_USER
               valueFrom:
                 secretKeyRef:
                   name: pgbouncer-secrets
                   key: POSTGRESQL_USERNAME
-            - name: POSTGRESQL_PASSWORD
+            - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: pgbouncer-secrets
                   key: POSTGRESQL_PASSWORD
-            
-            # PgBouncer pool settings
-            - name: PGBOUNCER_POOL_MODE
+
+            # Clients log in with the same user and password
+            - name: LISTEN_PORT
+              value: "5432"
+            - name: AUTH_TYPE
+              value: "scram-sha-256"
+
+            # Pool settings
+            - name: POOL_MODE
               value: "transaction"
-            - name: PGBOUNCER_MAX_CLIENT_CONN
+            - name: MAX_CLIENT_CONN
               value: "1000"
-            - name: PGBOUNCER_DEFAULT_POOL_SIZE
+            - name: DEFAULT_POOL_SIZE
               value: "50"
-            - name: PGBOUNCER_MIN_POOL_SIZE
+            - name: MIN_POOL_SIZE
               value: "10"
-            - name: PGBOUNCER_RESERVE_POOL_SIZE
+            - name: RESERVE_POOL_SIZE
               value: "10"
-            - name: PGBOUNCER_RESERVE_POOL_TIMEOUT
+            - name: RESERVE_POOL_TIMEOUT
               value: "5"
-            - name: PGBOUNCER_MAX_DB_CONNECTIONS
+            - name: MAX_DB_CONNECTIONS
               value: "100"
-            - name: PGBOUNCER_QUERY_WAIT_TIMEOUT
+            - name: QUERY_WAIT_TIMEOUT
               value: "120"
-            - name: PGBOUNCER_SERVER_IDLE_TIMEOUT
+            - name: SERVER_IDLE_TIMEOUT
               value: "600"
             # sqlx uses named prepared statements; transaction pooling must track them
-            - name: PGBOUNCER_MAX_PREPARED_STATEMENTS
+            - name: MAX_PREPARED_STATEMENTS
               value: "200"
-            
-            # Stats and logging
-            - name: PGBOUNCER_STATS_USERS
+
+            # Stats
+            - name: STATS_USERS
               value: "spooled"
-            - name: PGBOUNCER_IGNORE_STARTUP_PARAMETERS
+            - name: IGNORE_STARTUP_PARAMETERS
               value: "extra_float_digits"
-          
+
           resources:
             requests:
               cpu: 50m

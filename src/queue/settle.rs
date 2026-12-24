@@ -1,4 +1,4 @@
-//! Settling a leased job: complete, fail and renew.
+//! Settling a leased job: complete, fail, renew and release.
 //!
 //! REST, the unary gRPC calls and ProcessJobs run these statements, so all of
 //! them agree on what a lease is worth. [`complete`], [`fail`] and [`renew`]
@@ -8,7 +8,9 @@
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 
-use super::{record_job_history, WorkerOpOutcome};
+use super::{
+    cancel_steps_of_cancelled_workflows, record_job_history, RequeuedJob, WorkerOpOutcome,
+};
 use crate::db::repeat_on_conflict;
 
 /// The lease a worker acts under.
@@ -73,7 +75,9 @@ pub struct CompletedJob {
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct FailedJob {
     pub queue_name: String,
-    /// `scheduled` for a retry, else `deadletter`.
+    pub workflow_id: Option<String>,
+    /// `scheduled` for a retry, `cancelled` for a step of a cancelled workflow
+    /// that would have had one, else `deadletter`.
     pub status: String,
     pub retry_count: i32,
     /// When the retry is due; only the past start time of a dead-lettered job.
@@ -86,6 +90,10 @@ pub struct FailedJob {
 impl FailedJob {
     pub fn will_retry(&self) -> bool {
         self.status == "scheduled"
+    }
+
+    pub fn is_dead_lettered(&self) -> bool {
+        self.status == "deadletter"
     }
 }
 
@@ -175,7 +183,8 @@ pub async fn complete(
 
 /// Fail the job: a retry after a backoff (1, 2, 4 ... 60 s and up to half a
 /// second) while retries are left and `may_retry`, else the dead-letter queue
-/// with its audit row, in one statement.
+/// with its audit row, in one statement. A step of a cancelled workflow is
+/// cancelled instead of tried again.
 pub async fn fail(
     conn: &mut PgConnection,
     lease: HeldLease<'_>,
@@ -218,7 +227,8 @@ pub async fn fail(
               AND lease_expires_at > NOW()
               AND lease_id = $6
               AND queue_in_key_scope(queue_name, $7::TEXT[])
-            RETURNING *
+            RETURNING id, organization_id, queue_name, workflow_id, status, payload, retry_count,
+                      scheduled_at, completion_webhook, completion_webhook_secret
         ),
         audit AS (
             INSERT INTO dead_letter_queue (
@@ -239,6 +249,7 @@ pub async fn fail(
         )
         SELECT
             queue_name,
+            workflow_id,
             status,
             retry_count,
             scheduled_at,
@@ -260,10 +271,21 @@ pub async fn fail(
     .bind(lease.queues)
     .fetch_optional(&mut *conn)
     .await?;
-    match failed {
-        Some(failed) => Ok(Settled::Done(failed)),
-        None => classify_miss(conn, lease, Operation::Fail).await,
+    let Some(mut failed) = failed else {
+        return classify_miss(conn, lease, Operation::Fail).await;
+    };
+    if failed.will_retry() && failed.workflow_id.is_some() {
+        let step = [lease.job_id.to_string()];
+        if !cancel_steps_of_cancelled_workflows(conn, &step)
+            .await?
+            .is_empty()
+        {
+            failed.status = "cancelled".to_string();
+            failed.scheduled_at = None;
+            failed.retry_delay_secs = None;
+        }
     }
+    Ok(Settled::Done(failed))
 }
 
 /// Renew the lease for `requested` seconds and return its new end. Without a
@@ -312,6 +334,79 @@ pub async fn renew(
     }
 }
 
+/// Give the job back unfinished: it waits again at once, in its old place in the
+/// queue, and no retry is counted. A step of a cancelled workflow is cancelled.
+///
+/// The lease goes with it, so a repeat of the call finds it lost.
+pub async fn release(
+    conn: &mut PgConnection,
+    lease: HeldLease<'_>,
+) -> Result<Settled<RequeuedJob>, sqlx::Error> {
+    let released: Option<RequeuedJob> = sqlx::query_as(
+        r#"
+        UPDATE jobs
+        SET
+            status = 'pending',
+            assigned_worker_id = NULL,
+            lease_id = NULL,
+            lease_expires_at = NULL,
+            updated_at = NOW()
+        WHERE id = $1
+          AND assigned_worker_id = $2
+          AND organization_id = $3
+          AND status = 'processing'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at > NOW()
+          AND lease_id = $4
+          AND queue_in_key_scope(queue_name, $5::TEXT[])
+        RETURNING id, organization_id, queue_name, workflow_id, status
+        "#,
+    )
+    .bind(lease.job_id)
+    .bind(lease.worker_id)
+    .bind(lease.org_id)
+    .bind(lease.lease_id)
+    .bind(lease.queues)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(mut released) = released else {
+        return classify_miss(conn, lease, Operation::Release).await;
+    };
+    let job = [released.id.clone()];
+    if released.workflow_id.is_some()
+        && !cancel_steps_of_cancelled_workflows(conn, &job)
+            .await?
+            .is_empty()
+    {
+        released.status = "cancelled".to_string();
+    }
+    Ok(Settled::Done(released))
+}
+
+/// [`release`] in a transaction of its own, with its history row.
+pub async fn release_in(
+    pool: &PgPool,
+    lease: HeldLease<'_>,
+) -> Result<Settled<RequeuedJob>, sqlx::Error> {
+    let settled = repeat_on_conflict("release", || async {
+        let mut tx = pool.begin().await?;
+        let settled = release(&mut tx, lease).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(settled)
+    })
+    .await?;
+    if let Settled::Done(job) = &settled {
+        let event = if job.status == "cancelled" {
+            "cancelled"
+        } else {
+            "released"
+        };
+        let details = serde_json::json!({ "worker_id": lease.worker_id });
+        record_job_history(pool, lease.job_id, event, details).await;
+    }
+    Ok(settled)
+}
+
 /// [`complete`] in a transaction of its own, with its history row.
 pub async fn complete_in(
     pool: &PgPool,
@@ -322,7 +417,7 @@ pub async fn complete_in(
         let mut tx = pool.begin().await?;
         let settled = complete(&mut tx, lease, result).await?;
         tx.commit().await?;
-        Ok(settled)
+        Ok::<_, sqlx::Error>(settled)
     })
     .await?;
     if let Settled::Done(_) = settled {
@@ -343,7 +438,7 @@ pub async fn fail_in(
         let mut tx = pool.begin().await?;
         let settled = fail(&mut tx, lease, error, may_retry).await?;
         tx.commit().await?;
-        Ok(settled)
+        Ok::<_, sqlx::Error>(settled)
     })
     .await
 }
@@ -369,6 +464,7 @@ enum Operation {
     Complete,
     Fail,
     Renew,
+    Release,
 }
 
 /// Why no row matched the lease.
@@ -427,7 +523,7 @@ async fn classify_miss<T>(
             Operation::Complete => status == "completed",
             // The retry may have been activated, cancelled or retried since.
             Operation::Fail => status != "completed",
-            Operation::Renew => false,
+            Operation::Renew | Operation::Release => false,
         };
         if repeated {
             return Ok(Settled::Repeated(Repeat {
@@ -453,7 +549,8 @@ async fn classify_miss<T>(
 pub async fn note_worker_alive(pool: &PgPool, org_id: &str, worker_id: &str) {
     if let Err(e) = sqlx::query(
         "UPDATE workers SET last_heartbeat = NOW() \
-         WHERE id = $1 AND organization_id = $2 AND status IN ('healthy', 'degraded')",
+         WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1 \
+           AND status IN ('healthy', 'degraded')",
     )
     .bind(worker_id)
     .bind(org_id)

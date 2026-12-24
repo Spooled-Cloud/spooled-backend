@@ -15,7 +15,7 @@ Spooled is a high-performance, multi-tenant job queue system designed for reliab
 - **High Performance**: Built on Rust + Tokio + PostgreSQL with Redis-backed caching
 - **Optimized gRPC**: HTTP/2 keepalive, TCP optimizations, connection pooling, and streaming
 - **Multi-Tenant**: explicit per-organization scoping on every query
-- **Observable**: operator-level Prometheus metrics and Grafana dashboards for self-hosters, optional OpenTelemetry export (`--features otel`). There is no tenant-facing Prometheus endpoint or alerting feature
+- **Observable**: operator-level Prometheus metrics and Grafana dashboards for self-hosters. There is no tenant-facing Prometheus endpoint or alerting feature
 - **Reliable**: At-least-once processing with leases + retries (use idempotency keys for exactly-once effects)
 - **Real-Time**: WebSocket + SSE for live job/queue updates
 - **Secure**: Bcrypt API keys with Redis caching, JWT auth, HMAC webhook verification
@@ -113,6 +113,9 @@ EMAIL_FROM_ADDRESS=noreply@example.com
 DEFAULT_PLAN_TIER=enterprise
 # Enables /api/v1/admin/* (sent as the X-Admin-Key header; not an API key)
 ADMIN_API_KEY=$(openssl rand -hex 32)
+
+# --- Only for monitoring ---
+GRAFANA_PASSWORD=$(openssl rand -hex 16)
 EOF
 
 # Backend + PostgreSQL + Redis (+ the gRPC certificate helper it depends on)
@@ -126,8 +129,9 @@ Then create your organization and first API key exactly as in [Try it in 2 minut
 - **Secrets:** use `openssl rand -hex`, not `-base64`: a base64 value can contain `/` or `+`, which breaks the `DATABASE_URL` that Compose builds from `POSTGRES_PASSWORD`. `JWT_SECRET` must be at least 32 characters and must not contain words such as `secret`, `test` or `password`, or the backend refuses to start. Compose stops with an error if `POSTGRES_PASSWORD` or `JWT_SECRET` is missing. Do not copy `.env.example` here: it is the local development file (`RUST_ENV=development`).
 - **Email:** only checked at startup for "not `console`". Wrong SMTP or API-key values show up when someone asks for a login code (`docker compose -f docker-compose.prod.yml logs backend`). API keys work without any email setup.
 - **Host ports:** REST `127.0.0.1:8080` and gRPC `127.0.0.1:50051` (TLS). PostgreSQL is also published on `127.0.0.1:5432` for SSH tunnels. Change them with `SPOOLED_HTTP_PORT`, `SPOOLED_GRPC_PORT` and `POSTGRES_HOST_PORT`; set `SPOOLED_BIND_ADDRESS=0.0.0.0` to expose the API ports on every interface instead of putting your own reverse proxy in front. Redis is never published.
-- **Monitoring:** add `prometheus grafana` to the `up` command. They are not published on the host; reach Grafana through a tunnel or proxy (`grafana:3000` on the compose network).
-- **Cloudflare Tunnel:** set `CLOUDFLARE_TUNNEL_TOKEN`, configure the routes listed at the top of `docker-compose.prod.yml`, and run `docker compose -f docker-compose.prod.yml up -d` (all services). Without a token, leave `cloudflared` out as above.
+- **Monitoring:** add `prometheus grafana` to the `up` command. They are not published on the host; reach Grafana through a tunnel or proxy (`grafana:3000` on the compose network). Grafana does not start the first time without `GRAFANA_PASSWORD`. The dashboard and the alert rules come from `docker/` in a clone of the repository; a single downloaded compose file has neither, and no Alertmanager is included.
+- **Behind a proxy:** set `TRUSTED_CLIENT_IP_HEADER` to the header with the client's address: `CF-Connecting-IP` behind Cloudflare and its tunnel, `X-Real-IP` behind nginx or Traefik. Without it all clients share one rate limit and one limit on sign-in codes. [What to set where](docs/guides/operations.md#client-ip-resolution).
+- **Cloudflare Tunnel:** set `CLOUDFLARE_TUNNEL_TOKEN` and `TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP`, configure the routes listed at the top of `docker-compose.prod.yml`, and run `docker compose -f docker-compose.prod.yml up -d` (all services). Without a token, leave `cloudflared` out as above.
 - **CORS:** if you serve the dashboard or your own browser app from another origin, list it in `CORS_ALLOWED_ORIGINS` (production only allows the listed origins).
 
 ### gRPC on the production stack
@@ -143,6 +147,22 @@ or verify against the generated certificate:
 ```bash
 docker compose -f docker-compose.prod.yml cp backend:/run/secrets/grpc-cert.pem ./grpc-cert.pem
 grpcurl -cacert grpc-cert.pem -servername backend localhost:50051 list
+```
+
+### Backups
+
+No stack backs up the database by itself. This writes a compressed dump of the running database, readable only by you; run it from cron and keep a copy off the machine (it holds e-mail addresses, key hashes and webhook secrets):
+
+```bash
+(umask 077 && docker compose -f docker-compose.prod.yml exec -T db pg_dump -U spooled -Fc spooled > spooled-$(date +%F).dump)
+```
+
+On a host with the PostgreSQL 16 (or newer) client tools and a clone of the repository, `scripts/backup_database.sh` does the same with retention, and `scripts/verify_backup.sh` restores a dump into a temporary database and fails if it is damaged:
+
+```bash
+export DATABASE_DIRECT_URL="postgres://spooled:<POSTGRES_PASSWORD>@127.0.0.1:5432/spooled"
+BACKUP_DIR="$HOME/spooled-backups" ./scripts/backup_database.sh
+BACKUP_DIR="$HOME/spooled-backups" ./scripts/verify_backup.sh
 ```
 
 ### Portainer
@@ -176,21 +196,21 @@ Portainer details (Git stacks, ephemeral checkouts, recreate): [docs/guides/prod
 | `GRPC_TLS_KEY_PATH` | ❌ | (Compose sets `/run/secrets/grpc-key.pem`) | Path to TLS private key (PEM); production Compose mounts the generated volume read-only |
 | `METRICS_PORT` | ❌ | `9090` | Prometheus metrics port |
 | `METRICS_TOKEN` | ❌ | - | If set, requires `Authorization: Bearer <token>` for `/metrics` |
-| `TRUSTED_CLIENT_IP_HEADER` | ❌ | - | Edge header carrying the real client IP, believed from any caller once set. Unset: `CF-Connecting-IP`, then `X-Real-IP`, believed **only** when the TCP peer is a loopback/private/link-local address (a proxy of yours on the same host or network); any other caller is keyed on its own address. Production warns at boot while unset |
+| `TRUSTED_CLIENT_IP_HEADER` | behind a proxy | - | Header with the client's address: `CF-Connecting-IP` behind Cloudflare (also `cloudflared`), `X-Real-IP` behind nginx, Traefik or ingress-nginx. Unset, no such header is read, and all clients of a proxy share one rate limit and one sign-in limit |
 | `TRUSTED_PROXY_HOPS` | ❌ | `0` | Entries **your own** proxies append to `X-Forwarded-For`, counted from the right. `0` = never consult that header |
 | `OUTGOING_WEBHOOK_MAX_ATTEMPTS` | ❌ | `5` | Delivery attempts per outgoing webhook event |
-| `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` | ❌ | `64` | Webhook delivery senders and request slots, process-wide; also sizes the bounded delivery queue (16 per sender, drops are counted) |
+| `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` | ❌ | `64` | Webhook requests in flight per server; one webhook gets at most a quarter |
 | `TURNSTILE_SECRET_KEY` | ❌ | - | Cloudflare Turnstile secret. When set, `POST /auth/email/start` requires a valid `turnstile_token` (`400 CAPTCHA_FAILED` otherwise). Leave unset until the site and the dashboard both send the token |
 | `FRONTEND_URL` | ❌ | `https://spooled.cloud` | Website base URL Stripe Checkout returns to (`<FRONTEND_URL>/account/billing?checkout=success\|cancel`) |
 | `EMAIL_PROVIDER` | ✅ in production | `console` | `resend`/`sendgrid`/`postmark`/`smtp`. The backend refuses to start with `console` when `RUST_ENV=production` (login codes would only be logged) |
 | `EMAIL_API_KEY` | with `resend`/`sendgrid`/`postmark` | - | Provider API key |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` | with `smtp` | - / `587` / - / - | SMTP relay (STARTTLS on `SMTP_PORT`) |
 | `EMAIL_FROM_ADDRESS` / `EMAIL_FROM_NAME` | ❌ | `noreply@spooled.cloud` / `Spooled Cloud` | Sender of login-code emails |
-| `RATE_LIMIT_FAIL_CLOSED` | ❌ | `false` | `true` rejects requests while Redis cannot answer instead of letting them through |
+| `RATE_LIMIT_FAIL_CLOSED` | ❌ | `true` with `REDIS_URL` outside development, else `false` | `true` refuses requests (`429`) while Redis cannot answer, `false` lets them through without a limit. `complete`, `fail`, `release`, heartbeats and Stripe's events are answered in any case |
 | `CORS_ALLOWED_ORIGINS` | ❌ | spooled.cloud origins | Comma-separated allowed origins; blank keeps the default list |
 | `EXTERNAL_URL` | ❌ | - | Public base URL of the API |
 | `ENABLE_HSTS` | ❌ | `false` | Send `Strict-Transport-Security` (only behind HTTPS) |
-| `DATABASE_DIRECT_URL` | ❌ | - | Direct (non-PgBouncer) Postgres URL; migrations run over it when set |
+| `DATABASE_DIRECT_URL` | ❌ | - | Direct (non-PgBouncer) Postgres URL; migrations run over it when set (recommended behind a pooler) |
 | `DATABASE_LIST_STATEMENT_TIMEOUT_MS` | ❌ | `5000` | Statement timeout of `GET /jobs` and `GET /jobs/dlq` in milliseconds; a list it stops answers `400 QUERY_TIMEOUT`. `0` is refused (Postgres would read it as no timeout) |
 | `WORKER_LEASE_DURATION_SECS` | ❌ | `30` | Default job lease for a REST claim that sends none |
 | `GRPC_DEFAULT_LEASE_DURATION_SECS` | ❌ | `300` | Lease for gRPC claims that send none (`0` = 300, at most 3600, must be greater than `WORKER_HEARTBEAT_INTERVAL_SECS`); reported by gRPC `Register` |
@@ -209,7 +229,7 @@ Host ports of the Compose files (they never change the ports inside the containe
 | `PGBOUNCER_HOST_PORT` / `REDIS_HOST_PORT` | `6432` / `6379` | `docker-compose.yml` |
 | `PROMETHEUS_HOST_PORT` / `GRAFANA_HOST_PORT` | `9091` / `3000` | `docker-compose.yml` |
 
-The leftmost `X-Forwarded-For` entry is whatever the caller sent, so it is never trusted for rate limiting: set `TRUSTED_CLIENT_IP_HEADER` or `TRUSTED_PROXY_HOPS` if you terminate behind a proxy that sets neither `CF-Connecting-IP` nor `X-Real-IP`. `CF-Connecting-IP` and `X-Real-IP` are likewise believed only from a private TCP peer unless `TRUSTED_CLIENT_IP_HEADER` names the header, so a proxy that reaches the backend from a public address must set it. An IPv6 client is rate-limited per /64. Details in [docs/guides/operations.md](docs/guides/operations.md).
+The leftmost `X-Forwarded-For` entry is whatever the caller sent, so it is never trusted for rate limiting: behind a proxy set `TRUSTED_CLIENT_IP_HEADER` to the header it overwrites, or `TRUSTED_PROXY_HOPS` if it only appends to `X-Forwarded-For`. No header is read without one of the two. An IPv6 client is rate-limited per /64. What to set for Cloudflare, nginx, Traefik and Kubernetes, and how to check it: [docs/guides/operations.md](docs/guides/operations.md).
 
 ### Lifting plan limits (self-hosted)
 
@@ -280,6 +300,8 @@ You can override individual fields per tier with env vars:
 
 Where `<TIER>` is one of: `FREE`, `STARTER`, `PRO`, `ENTERPRISE`.
 
+The retention settings decide when finished data is deleted; the server logs the days of every plan at its start.
+
 ## 🔧 Local Development
 
 Build and run the backend from source against PostgreSQL, PgBouncer and Redis in Docker. This is the one local development path; [CONTRIBUTING.md](CONTRIBUTING.md) and the [Quick Start Guide](docs/guides/quickstart.md) use the same steps.
@@ -316,7 +338,7 @@ Then create an organization and run jobs as in [Try it in 2 minutes](#-try-it-in
 ### Tests
 
 ```bash
-cargo test
+cargo test --all-features
 ```
 
 Integration tests start their own PostgreSQL and Redis containers (testcontainers), so Docker must be running; see [CONTRIBUTING.md](CONTRIBUTING.md#testing).
@@ -336,6 +358,7 @@ Integration tests start their own PostgreSQL and Redis containers (testcontainer
 | `POST` | `/api/v1/jobs/{id}/complete` | Mark a job completed (worker ack) |
 | `POST` | `/api/v1/jobs/{id}/fail` | Mark a job failed (worker nack) |
 | `POST` | `/api/v1/jobs/{id}/heartbeat` | Extend a job lease (long-running jobs) |
+| `POST` | `/api/v1/jobs/{id}/release` | Give a claimed job back (a worker that stops) |
 | `GET` | `/api/v1/jobs/stats` | Get job statistics |
 
 #### Dead Letter Queue (DLQ)
@@ -388,7 +411,7 @@ Integration tests start their own PostgreSQL and Redis containers (testcontainer
 |--------|----------|-------------|
 | `POST` | `/api/v1/auth/login` | Exchange API key for JWT |
 | `POST` | `/api/v1/auth/refresh` | Refresh JWT token |
-| `POST` | `/api/v1/auth/email/start` | Start email-based login (3/min and 10/hour per client IP; optional `turnstile_token`) |
+| `POST` | `/api/v1/auth/email/start` | Start email-based login (3/min and 10/hour per client IP, 5/hour for the same address; optional `turnstile_token`) |
 | `POST` | `/api/v1/auth/email/verify` | Verify email login code (429 with `Retry-After` when throttled) |
 
 #### Billing
@@ -504,9 +527,9 @@ curl -X POST http://localhost:8080/api/v1/outgoing-webhooks \
   }'
 ```
 
-`format` is `json` (the default: the signed event envelope), `slack`, `discord` or `teams`; a chat format sends one short message so the chat service's incoming-webhook URL works as it is. Events: `job.created`, `job.started`, `job.completed`, `job.failed`, `job.cancelled`, `job.deadlettered`, `job.retried`, `queue.paused`, `queue.resumed`, `worker.registered`, `worker.deregistered`, `schedule.triggered`, `workflow.completed` and `workflow.failed` (the two workflow events are announced at most once, see [docs/guides/webhooks.md](docs/guides/webhooks.md)).
+`format` is `json` (the default: the signed event envelope), `slack`, `discord` or `teams`; a chat format sends one short message so the chat service's incoming-webhook URL works as it is. Events: `job.created`, `job.started`, `job.completed`, `job.failed`, `job.cancelled`, `job.deadlettered`, `job.retried`, `queue.paused`, `queue.resumed`, `worker.registered`, `worker.deregistered`, `schedule.triggered`, `workflow.completed` and `workflow.failed` (see [docs/guides/webhooks.md](docs/guides/webhooks.md)).
 
-Deliveries retry with exponential backoff (`OUTGOING_WEBHOOK_MAX_ATTEMPTS`, default 5). After 20 consecutive failed deliveries the webhook is disabled automatically (`enabled: false`, `last_status: "auto_disabled"`) and receives no further events until you re-enable it with `PUT /api/v1/outgoing-webhooks/{id}` and `{"enabled": true}`. See [docs/guides/webhooks.md](docs/guides/webhooks.md).
+A delivery is stored before it is sent, survives a restart and is repeated up to five times over about half an hour (`OUTGOING_WEBHOOK_MAX_ATTEMPTS`): it arrives at least once, always with the same `id`. When at least 20 deliveries in a row have failed over at least 24 hours the webhook is disabled automatically (`enabled: false`, `last_status: "auto_disabled"`, the reason in `disabled_reason`) and receives no further events until you re-enable it with `PUT /api/v1/outgoing-webhooks/{id}` and `{"enabled": true}`. See [docs/guides/webhooks.md](docs/guides/webhooks.md).
 
 ## 🔌 gRPC API
 
@@ -757,17 +780,7 @@ docker compose -f docker-compose.prod.yml exec backend curl -s http://localhost:
 ### Grafana Dashboard
 
 - **Local development** (`docker compose up -d` with `docker-compose.yml`): http://localhost:3000 (admin/admin), Prometheus at http://localhost:9091. The provisioned **Spooled Backend Overview** dashboard shows job throughput, queue depth, latency and workers.
-- **Production Compose:** start `prometheus grafana` too; Grafana is not published on the host (route `grafana:3000` through your tunnel or proxy) and set `GRAFANA_PASSWORD`. It comes with the Prometheus datasource but no dashboards; import `docker/grafana/dashboards/spooled-overview.json` from this repository.
-
-### Distributed Tracing (Jaeger)
-
-```bash
-# Build with OpenTelemetry support
-cargo build --features otel
-
-# Run with tracing
-OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317 ./target/release/spooled-backend
-```
+- **Production Compose:** start `prometheus grafana` too; Grafana is not published on the host (route `grafana:3000` through your tunnel or proxy) and set `GRAFANA_PASSWORD`. Run from a clone, it shows the "Spooled Overview" dashboard; with a single downloaded compose file, import `docker/grafana/dashboards/spooled-overview.json` from this repository.
 
 ## 🔒 Security
 

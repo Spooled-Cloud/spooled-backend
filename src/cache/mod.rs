@@ -9,11 +9,15 @@ use redis::io::tcp::{socket2, TcpSettings};
 use redis::{AsyncCommands, Client, IntoConnectionInfo};
 use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use crate::config::RedisSettings;
+
+mod publisher;
+
+use publisher::Publisher;
 
 /// Redis cache wrapper
 ///
@@ -34,6 +38,8 @@ pub struct RedisCache {
     config: ConnectionManagerConfig,
     connection: Arc<RwLock<ConnectionManager>>,
     timeouts: Arc<TimeoutTracker>,
+    /// Sends what [`Self::publish_later`] takes; started by the first event.
+    publisher: Arc<OnceLock<Publisher>>,
 }
 
 /// Upper bound for one Redis call (command, pipeline or script) and for the
@@ -208,6 +214,7 @@ impl RedisCache {
             config,
             connection: Arc::new(RwLock::new(connection)),
             timeouts: Arc::new(TimeoutTracker::default()),
+            publisher: Arc::default(),
         }
     }
 
@@ -506,23 +513,6 @@ impl RedisCache {
         Ok(value)
     }
 
-    /// Increment a counter and set expiration (atomic for rate limiting)
-    ///
-    pub async fn increment(&self, key: &str, ttl_secs: u64) -> Result<i64> {
-        let mut conn = self.get_connection().await?;
-        // Use pipeline for atomicity
-        let (value, _): (i64, ()) = self
-            .bounded(
-                redis::pipe()
-                    .atomic()
-                    .incr(key, 1)
-                    .expire(key, ttl_secs as i64)
-                    .query_async(&mut conn),
-            )
-            .await?;
-        Ok(value)
-    }
-
     /// Set expiration on a key
     pub async fn expire(&self, key: &str, ttl_secs: u64) -> Result<()> {
         let mut conn = self.get_connection().await?;
@@ -536,6 +526,32 @@ impl RedisCache {
         let _: () = self.bounded(conn.publish(channel, message)).await?;
         debug!(channel = %channel, "Published message");
         Ok(())
+    }
+
+    /// Publish a message without waiting for Redis. All clones of this cache
+    /// share one queue, which keeps the order.
+    pub fn publish_later(&self, channel: String, message: String) {
+        self.publisher
+            .get_or_init(|| {
+                // The task must not hold the queue it reads, or it never ends.
+                Publisher::start(Self {
+                    publisher: Arc::default(),
+                    ..self.clone()
+                })
+            })
+            .publish(channel, message);
+    }
+
+    /// Wait, at most `limit`, until every message taken so far has been sent.
+    pub async fn flush_published(&self, limit: Duration) {
+        if let Some(publisher) = self.publisher.get() {
+            publisher.flush(limit).await;
+        }
+    }
+
+    async fn publish_pipeline(&self, messages: &redis::Pipeline) -> Result<()> {
+        let mut conn = self.get_connection().await?;
+        self.bounded(messages.query_async(&mut conn)).await
     }
 
     /// Subscribe to a channel (returns a PubSub handle)

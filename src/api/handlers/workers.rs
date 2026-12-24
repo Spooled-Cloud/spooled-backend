@@ -5,16 +5,17 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::Utc;
 use uuid::Uuid;
 
-use crate::api::middleware::limits::{check_resource_limit_conn, lock_resource};
+use crate::api::middleware::limits::{
+    check_resource_limit_conn, lock_resource, resource_room_conn,
+};
 use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    is_claimable_queue_name, ApiKeyContext, RegisterWorkerRequest, RegisterWorkerResponse, Worker,
-    WorkerHeartbeatRequest, WorkerResponse, WorkerSummary, WORKER_ID_UNAVAILABLE,
+    columns, is_claimable_queue_name, ApiKeyContext, RegisterWorkerRequest, RegisterWorkerResponse,
+    Worker, WorkerHeartbeatRequest, WorkerResponse, WorkerSummary, WORKER_ID_UNAVAILABLE,
 };
 
 /// Maximum workers per page
@@ -47,9 +48,11 @@ pub async fn list(
 ) -> AppResult<Json<Vec<WorkerSummary>>> {
     // Use constant instead of hardcoded value
     let workers = if ctx.is_unrestricted() {
-        sqlx::query_as::<_, Worker>(
-            "SELECT * FROM workers WHERE organization_id = $1 ORDER BY last_heartbeat DESC LIMIT $2",
-        )
+        sqlx::query_as::<_, Worker>(concat!(
+            "SELECT ",
+            columns!(workers),
+            " FROM workers WHERE organization_id = $1 ORDER BY last_heartbeat DESC, id LIMIT $2"
+        ))
         .bind(&ctx.organization_id)
         .bind(MAX_WORKERS_PER_PAGE)
         .fetch_all(state.db.pool())
@@ -58,9 +61,11 @@ pub async fn list(
         // Every queue the worker serves (`queue_names`, else `queue_name`) must be
         // in the key's scope, `prefix.*` entries included: the SQL form of
         // `ensure_worker_in_scope`.
-        sqlx::query_as::<_, Worker>(
+        sqlx::query_as::<_, Worker>(concat!(
+            "SELECT ",
+            columns!(workers),
             r#"
-            SELECT * FROM workers
+            FROM workers
             WHERE organization_id = $1
               AND NOT EXISTS (
                   SELECT 1
@@ -70,10 +75,10 @@ pub async fn list(
                   ) AS served(queue)
                   WHERE NOT COALESCE(queue_in_key_scope(served.queue, $2::TEXT[]), FALSE)
               )
-            ORDER BY last_heartbeat DESC
+            ORDER BY last_heartbeat DESC, id
             LIMIT $3
-            "#,
-        )
+            "#
+        ))
         .bind(&ctx.organization_id)
         .bind(&ctx.queues)
         .bind(MAX_WORKERS_PER_PAGE)
@@ -87,8 +92,6 @@ pub async fn list(
 
 /// The answer when a caller-supplied worker id names a worker the key cannot
 /// take (see [`WORKER_ID_UNAVAILABLE`]; gRPC `Register` gives the same text).
-/// ("Worker ID already in use" only ever meant that another organization had
-/// the id.)
 fn worker_id_unavailable() -> AppError {
     AppError::Conflict(WORKER_ID_UNAVAILABLE.to_string())
 }
@@ -141,15 +144,11 @@ pub async fn register(
 
     // A caller-supplied id makes this a true upsert, so a restarting worker
     // reclaims its row instead of leaking a new one that occupies the plan's
-    // worker cap until the stale-worker reaper catches it. When omitted we mint
-    // a fresh UUID, which cannot collide — the `ON CONFLICT` guard below is then
-    // unreachable, and that is fine: it exists for the supplied-id case.
+    // worker cap until the stale-worker reaper catches it.
     let worker_id = request
         .worker_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let now = Utc::now();
-    let max_concurrency = request.max_concurrency.unwrap_or(5);
 
     // Enforce the workers cap atomically under an advisory lock so concurrent
     // registrations for this org cannot overshoot the plan limit.
@@ -161,9 +160,11 @@ pub async fn register(
     // queues. Locked, and read under the advisory lock every registration of
     // this org takes, so the row cannot change before the upsert.
     if !ctx.is_unrestricted() {
-        let existing = sqlx::query_as::<_, Worker>(
-            "SELECT * FROM workers WHERE id = $1 AND organization_id = $2 FOR UPDATE",
-        )
+        let existing = sqlx::query_as::<_, Worker>(concat!(
+            "SELECT ",
+            columns!(workers),
+            " FROM workers WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1 FOR UPDATE"
+        ))
         .bind(&worker_id)
         .bind(&ctx.organization_id)
         .fetch_optional(&mut *tx)
@@ -179,7 +180,7 @@ pub async fn register(
     // between here and the upsert, and by the same rule as the cap's count
     // (which includes live draining workers).
     let already_registered: Option<(i64,)> = sqlx::query_as(
-        "SELECT COUNT(*) FROM workers WHERE id = $1 AND organization_id = $2 AND worker_counts_toward_cap(status, last_heartbeat)",
+        "SELECT COUNT(*) FROM workers WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1 AND worker_counts_toward_cap(status, last_heartbeat)",
     )
     .bind(&worker_id)
     .bind(&ctx.organization_id)
@@ -197,53 +198,17 @@ pub async fn register(
         return Err(AppError::LimitExceeded(Box::new(response)));
     }
 
-    // Set both queue_name (legacy, NOT NULL) and queue_names (array, new)
-    // The queue_name column has a NOT NULL constraint from initial migration.
-    //
-    // Previously, an attacker could update another org's worker status by using their ID.
-    let result = sqlx::query(
-        r#"
-        INSERT INTO workers (
-            id, organization_id, queue_name, queue_names, hostname, worker_type,
-            max_concurrent_jobs, current_job_count, status, last_heartbeat,
-            metadata, version, created_at, updated_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'healthy', $8, $9, $10, $8, $8)
-        ON CONFLICT (id) DO UPDATE SET
-            status = 'healthy',
-            last_heartbeat = NOW(),
-            -- Re-registration refreshes the worker's declared capabilities: a
-            -- restarted process may target a different queue or concurrency,
-            -- and silently keeping the old row's values would misreport it.
-            queue_name = EXCLUDED.queue_name,
-            queue_names = EXCLUDED.queue_names,
-            hostname = EXCLUDED.hostname,
-            worker_type = EXCLUDED.worker_type,
-            max_concurrent_jobs = EXCLUDED.max_concurrent_jobs,
-            metadata = EXCLUDED.metadata,
-            version = EXCLUDED.version,
-            updated_at = NOW()
-        -- Guards a caller-supplied id from hijacking another org's worker row.
-        WHERE workers.organization_id = EXCLUDED.organization_id
-        "#,
-    )
-    .bind(&worker_id)
-    .bind(&ctx.organization_id)
-    .bind(&request.queue_name) // Legacy queue_name (NOT NULL)
-    .bind(vec![&request.queue_name]) // New queue_names array
-    .bind(&request.hostname)
-    .bind(&request.worker_type)
-    .bind(max_concurrency) // Use max_concurrent_jobs
-    .bind(now)
-    .bind(request.metadata.unwrap_or(serde_json::json!({})))
-    .bind(&request.version)
-    .execute(&mut *tx)
-    .await?;
-
-    // Check if registration succeeded - if rows_affected is 0, worker ID exists for different org
-    if result.rows_affected() == 0 {
-        return Err(worker_id_unavailable());
-    }
+    let row = WorkerRow {
+        org_id: &ctx.organization_id,
+        worker_id: &worker_id,
+        queue_name: &request.queue_name,
+        hostname: &request.hostname,
+        worker_type: request.worker_type.as_deref(),
+        version: request.version.as_deref(),
+        max_concurrent_jobs: request.max_concurrency.unwrap_or(5),
+        metadata: &request.metadata.unwrap_or(serde_json::json!({})),
+    };
+    store_worker(&mut tx, row).await?;
 
     tx.commit().await?;
 
@@ -256,15 +221,11 @@ pub async fn register(
         state.metrics.workers_healthy.inc();
     }
 
-    state.outgoing_webhooks.spawn_dispatch(
-        ctx.organization_id.clone(),
-        "worker.registered".to_string(),
-        worker_id.clone(),
-        serde_json::json!({
-            "worker_id": worker_id,
-            "queue_name": request.queue_name,
-            "hostname": request.hostname,
-        }),
+    state.announcer().worker_registered(
+        &ctx.organization_id,
+        &worker_id,
+        &request.queue_name,
+        &request.hostname,
     );
 
     Ok((
@@ -286,74 +247,204 @@ pub async fn get(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
 ) -> AppResult<Json<WorkerResponse>> {
-    let worker =
-        sqlx::query_as::<_, Worker>("SELECT * FROM workers WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            // Don't expose worker ID in error message
-            .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
+    let worker = sqlx::query_as::<_, Worker>(concat!(
+        "SELECT ",
+        columns!(workers),
+        " FROM workers WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    // Don't expose worker ID in error message
+    .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
 
     ensure_worker_in_scope(&ctx, &worker)?;
 
     Ok(Json(worker.into()))
 }
 
-/// Valid worker statuses
-const VALID_WORKER_STATUSES: &[&str] = &["healthy", "degraded", "draining", "offline"];
+/// A registration, over REST or gRPC.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerRow<'a> {
+    pub org_id: &'a str,
+    pub worker_id: &'a str,
+    pub queue_name: &'a str,
+    pub hostname: &'a str,
+    pub worker_type: Option<&'a str>,
+    pub version: Option<&'a str>,
+    pub max_concurrent_jobs: i32,
+    pub metadata: &'a serde_json::Value,
+}
 
-/// Send worker heartbeat
+/// Add a worker, or take back the one the organization registered with this id:
+/// a restarted process may serve another queue or run with another concurrency.
 ///
-/// Now validates status against allowed values
+/// The caller holds the organization's lock on workers.
+pub(crate) async fn store_worker(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    worker: WorkerRow<'_>,
+) -> Result<(), sqlx::Error> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let mut attempt = sqlx::Connection::begin(&mut **tx).await?;
+        // `id` names the row across all organizations: the worker's id where that is
+        // free, else with the organization before it (`own_worker_id`).
+        let stored = sqlx::query(
+            r#"
+            INSERT INTO workers (
+                id, organization_id, queue_name, queue_names, hostname,
+                worker_type, version, max_concurrent_jobs, metadata, status,
+                last_heartbeat, current_job_count, created_at, updated_at
+            )
+            SELECT
+                CASE WHEN EXISTS (SELECT 1 FROM workers WHERE id = $1 AND organization_id <> $2)
+                     THEN $2 || '/' || $1 ELSE $1 END,
+                $2, $3, ARRAY[$3], $4, $5, $6, $7, $8, 'healthy', NOW(), 0, NOW(), NOW()
+            ON CONFLICT (organization_id, own_worker_id(organization_id, id)) DO UPDATE SET
+                queue_name = EXCLUDED.queue_name,
+                queue_names = EXCLUDED.queue_names,
+                hostname = EXCLUDED.hostname,
+                worker_type = EXCLUDED.worker_type,
+                version = EXCLUDED.version,
+                max_concurrent_jobs = EXCLUDED.max_concurrent_jobs,
+                metadata = EXCLUDED.metadata,
+                status = 'healthy',
+                last_heartbeat = NOW(),
+                updated_at = NOW()
+            "#,
+        )
+        .bind(worker.worker_id)
+        .bind(worker.org_id)
+        .bind(worker.queue_name)
+        .bind(worker.hostname)
+        .bind(worker.worker_type)
+        .bind(worker.version)
+        .bind(worker.max_concurrent_jobs)
+        .bind(worker.metadata)
+        .execute(&mut *attempt)
+        .await;
+        match stored {
+            Ok(_) => return attempt.commit().await,
+            // Another organization took the id as its row's name meanwhile; the
+            // next try sees that row.
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() && tries < 3 => {
+                attempt.rollback().await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// A worker's heartbeat, over REST or gRPC.
+pub(crate) struct WorkerBeat<'a> {
+    pub org_id: &'a str,
+    pub worker_id: &'a str,
+    /// `None` keeps the stored status, except that `offline` becomes `healthy`.
+    pub status: Option<&'a str>,
+    /// Over gRPC only a new registration ends a drain.
+    pub keeps_draining: bool,
+    pub current_jobs: i32,
+    /// `None` keeps the stored metadata.
+    pub metadata: Option<serde_json::Value>,
+}
+
+/// Store a heartbeat and return the worker's status after it; `None`: there is no
+/// such worker.
+///
+/// A worker that was offline takes a place under the plan's limit again, as with
+/// a registration. Without a free one it stays offline and is not refused: it
+/// may go on working (a claim asks for no registration), and installed workers
+/// can do nothing with an error here.
+pub(crate) async fn record_worker_beat(
+    pool: &sqlx::PgPool,
+    beat: WorkerBeat<'_>,
+) -> AppResult<Option<String>> {
+    let update = |fits: bool, only_counted: bool| {
+        sqlx::query_scalar::<_, String>(
+            r#"
+            UPDATE workers
+            SET
+                last_heartbeat = NOW(),
+                current_job_count = $3,
+                status = CASE
+                    WHEN NOT $6 THEN 'offline'
+                    WHEN $5 AND status = 'draining' THEN 'draining'
+                    WHEN $4::TEXT IS NOT NULL THEN $4
+                    WHEN status = 'offline' THEN 'healthy'
+                    ELSE status
+                END,
+                metadata = COALESCE($7, metadata),
+                updated_at = NOW()
+            WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1
+              AND (NOT $8 OR worker_counts_toward_cap(status, last_heartbeat))
+            RETURNING status
+            "#,
+        )
+        .bind(beat.worker_id)
+        .bind(beat.org_id)
+        .bind(beat.current_jobs)
+        .bind(beat.status)
+        .bind(beat.keeps_draining)
+        .bind(fits)
+        .bind(beat.metadata.clone())
+        .bind(only_counted)
+    };
+    let signs_off = beat.status == Some("offline");
+    if let Some(status) = update(true, !signs_off).fetch_optional(pool).await? {
+        return Ok(Some(status));
+    }
+    if signs_off {
+        return Ok(None);
+    }
+    let mut tx = pool.begin().await?;
+    lock_resource(&mut tx, beat.org_id, "workers").await?;
+    let room = resource_room_conn(&mut tx, beat.org_id, "workers")
+        .await
+        .map_err(|response| AppError::LimitExceeded(Box::new(response)))?;
+    let status = update(room != Some(0), false)
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(status)
+}
+
+/// Send worker heartbeat. The request type checks the status.
 pub async fn heartbeat(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
     ValidatedJson(request): ValidatedJson<WorkerHeartbeatRequest>,
 ) -> AppResult<StatusCode> {
-    // Validate and sanitize status
-    let status = request.status.as_deref().unwrap_or("healthy");
-    let validated_status = if VALID_WORKER_STATUSES.contains(&status) {
-        status.to_string()
-    } else {
-        tracing::warn!(status = %status, worker_id = %id, "Invalid worker status, defaulting to healthy");
-        "healthy".to_string()
-    };
-
-    let worker =
-        sqlx::query_as::<_, Worker>("SELECT * FROM workers WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
-    ensure_worker_in_scope(&ctx, &worker)?;
-
-    // Use validated status
-    let result = sqlx::query(
-        r#"
-        UPDATE workers 
-        SET 
-            last_heartbeat = NOW(),
-            current_job_count = $1,
-            status = $2,
-            metadata = COALESCE($3, metadata),
-            updated_at = NOW()
-        WHERE id = $4 AND organization_id = $5
-        "#,
-    )
-    .bind(request.current_jobs)
-    .bind(&validated_status)
-    .bind(request.metadata)
+    let worker = sqlx::query_as::<_, Worker>(concat!(
+        "SELECT ",
+        columns!(workers),
+        " FROM workers WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1"
+    ))
     .bind(&id)
     .bind(&ctx.organization_id)
-    .execute(state.db.pool())
-    .await?;
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
+    ensure_worker_in_scope(&ctx, &worker)?;
 
-    if result.rows_affected() == 0 {
-        // Don't expose worker ID in error message
-        return Err(AppError::NotFound("Worker not found".to_string()));
+    let beat = WorkerBeat {
+        org_id: &ctx.organization_id,
+        worker_id: &id,
+        status: request.status.as_deref(),
+        keeps_draining: false,
+        current_jobs: request.current_jobs,
+        metadata: request.metadata,
+    };
+    // Don't expose worker ID in error message
+    let status = record_worker_beat(state.db.pool(), beat)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
+    if status != worker.status {
+        state
+            .announcer()
+            .worker_status(&ctx.organization_id, &id, &worker.queue_name, &status);
     }
 
     Ok(StatusCode::OK)
@@ -367,27 +458,40 @@ pub async fn deregister(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     // Get worker's current status before updating (with org check)
-    let worker =
-        sqlx::query_as::<_, Worker>("SELECT * FROM workers WHERE id = $1 AND organization_id = $2")
-            .bind(&id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
+    let worker = sqlx::query_as::<_, Worker>(concat!(
+        "SELECT ",
+        columns!(workers),
+        " FROM workers WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound("Worker not found".to_string()))?;
     ensure_worker_in_scope(&ctx, &worker)?;
     let previous_status = worker.status;
 
     // Expired leases only. A live lease is still being worked; releasing it
     // lets another worker claim the job while this handler is in flight.
-    crate::queue::release_jobs_for_deregistered_worker(state.db.pool(), &id, &ctx.organization_id)
-        .await?;
+    let released = crate::queue::release_jobs_for_deregistered_worker(
+        state.db.pool(),
+        &id,
+        &ctx.organization_id,
+    )
+    .await?;
+    let announce = state.announcer();
+    for job in &released {
+        announce.job_released(job);
+    }
 
     // Mark worker as offline (with org isolation)
-    sqlx::query("UPDATE workers SET status = 'offline' WHERE id = $1 AND organization_id = $2")
-        .bind(&id)
-        .bind(&ctx.organization_id)
-        .execute(state.db.pool())
-        .await?;
+    sqlx::query(
+        "UPDATE workers SET status = 'offline' WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1",
+    )
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .execute(state.db.pool())
+    .await?;
 
     // Deregistering an already-offline worker is a no-op for the gauges: this
     // endpoint is idempotent from a client's perspective (a second DELETE also
@@ -400,26 +504,7 @@ pub async fn deregister(
         state.metrics.workers_healthy.dec();
     }
 
-    // Notify Redis that worker deregistered
-    if let Some(ref cache) = state.cache {
-        // Notify organization-scoped channel for any listeners
-        let _ = cache
-            .publish(
-                &format!("org:{}:workers", ctx.organization_id),
-                &format!("deregistered:{}", id),
-            )
-            .await;
-    }
-
-    state.outgoing_webhooks.spawn_dispatch(
-        ctx.organization_id.clone(),
-        "worker.deregistered".to_string(),
-        id.clone(),
-        serde_json::json!({
-            "worker_id": id,
-            "queue_name": worker.queue_name,
-        }),
-    );
+    announce.worker_deregistered(&ctx.organization_id, &id, &worker.queue_name);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -427,6 +512,7 @@ pub async fn deregister(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use validator::Validate;
 
     #[test]

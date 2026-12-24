@@ -7,8 +7,8 @@
 //! - Metrics collection
 //! - Dead job cleanup
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -17,27 +17,71 @@ use tokio::sync::watch;
 use tokio::time::interval;
 use tracing::{debug, error, info, warn};
 
+use crate::announce::{Announcer, ChangedJob, REASON_WORKFLOW_CANCELLED};
 use crate::api::handlers::health::RuntimeHealth;
-use crate::api::middleware::limits::{
-    check_job_limits_generic, check_new_queue_limit_generic_conn, check_payload_size_generic,
-    daily_jobs_limit, lock_resource, queue_name_exists, refund_daily_jobs,
-    try_increment_daily_jobs, LimitCheckError,
-};
 use crate::cache::RedisCache;
+use crate::config::PlanLimits;
 use crate::models::{CronSchedule, DEPENDENCY_FAILED_CANCEL_REASON, PARENT_FAILED_CANCEL_REASON};
 use crate::observability::Metrics;
 use crate::outgoing_webhooks::service::OutgoingWebhookService;
+use crate::queue::claim::{ready_jobs, ready_since};
+use crate::queue::settle::FailedJob;
+use crate::queue::{cancel_steps_of_cancelled_workflows, finish_requeue, RequeuedJob};
 
-/// Jobs one retention statement deletes per pass (completed/cancelled, and
+mod cron;
+
+/// Jobs one retention statement deletes at a time (completed/cancelled, and
 /// failed/dead-lettered, each). Every deleted job also runs its foreign-key
 /// actions and the dependents trigger, about 0.06-0.09 ms a job with every
 /// referencing column indexed (measured at 130k jobs / 450k schedule_runs), so
-/// a full batch holds the scheduler loop for well under half a second. A
-/// backlog (a plan downgrade, a lowered retention override) is worked off over
-/// several passes, 1.4M jobs a day per statement.
+/// a full batch holds its row locks for well under half a second.
 const RETENTION_JOB_BATCH: i64 = 5_000;
 
-/// The schedule_runs retention sweep: up to 10,000 runs older than their
+/// Rows of the smaller tables one retention statement deletes at a time.
+const RETENTION_ROW_BATCH: i64 = 10_000;
+
+/// How long one retention statement is repeated in a pass.
+const RETENTION_TIME: Duration = Duration::from_secs(20);
+
+/// Jobs one statement of a sweep moves, and how long a sweep goes on with full
+/// batches before the others get their turn.
+const SWEEP_BATCH: i64 = 1_000;
+const SWEEP_TIME: Duration = Duration::from_secs(2);
+
+/// Move up to `$1` due jobs to `pending`: how many, by organization and queue.
+/// `idx_jobs_due` gives them in the order they are due.
+const ACTIVATE_DUE_JOBS_SQL: &str = r#"
+    UPDATE jobs
+    SET
+        status = 'pending',
+        updated_at = NOW()
+    WHERE id = ANY(ARRAY(
+        SELECT id
+        FROM jobs
+        WHERE status = 'scheduled'
+          AND scheduled_at <= NOW()
+        ORDER BY scheduled_at
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED
+    ))
+"#;
+
+/// How long the oldest job has waited that a worker could take now, in seconds.
+/// Jobs of a paused queue do not count, nor do delayed, blocked and expired
+/// ones: no worker is late for them.
+const MAX_JOB_AGE_SQL: &str = concat!(
+    "SELECT COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(",
+    ready_since!(),
+    ")), 0)::BIGINT FROM jobs WHERE ",
+    ready_jobs!(),
+    " AND NOT EXISTS ( \
+          SELECT 1 FROM queue_config q \
+          WHERE q.organization_id = jobs.organization_id \
+            AND q.queue_name = jobs.queue_name AND q.enabled = FALSE \
+      )"
+);
+
+/// The schedule_runs retention sweep: up to `$1` runs older than their
 /// organization's `history_retention_days`.
 ///
 /// The cutoff is per organization, so it cannot bound one scan of the
@@ -46,7 +90,9 @@ const RETENTION_JOB_BATCH: i64 = 5_000;
 /// a range scan of `idx_schedule_runs_schedule_started` (migration
 /// 20261013140100) each, and deleted by primary key. 450k runs: first pass
 /// 84 ms -> 50 ms; a pass with nothing to delete 26 ms -> 0.7 ms.
-pub const SCHEDULE_RUNS_RETENTION_SQL: &str = r#"
+pub static SCHEDULE_RUNS_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    retention_sql(
+        r#"
     DELETE FROM schedule_runs
     WHERE id = ANY(ARRAY(
         SELECT old.id
@@ -56,22 +102,230 @@ pub const SCHEDULE_RUNS_RETENTION_SQL: &str = r#"
             SELECT sr.id
             FROM schedule_runs sr
             WHERE sr.schedule_id = s.id
-              AND sr.started_at < NOW() - (
-                COALESCE(
-                    custom_retention_days(o.custom_limits, 'history_retention_days'),
-                    CASE o.plan_tier
-                        WHEN 'enterprise' THEN 90
-                        WHEN 'pro' THEN 30
-                        WHEN 'starter' THEN 7
-                        ELSE 1  -- free tier default
-                    END
-                ) || ' days'
-              )::INTERVAL
-            LIMIT 10000
+              AND sr.started_at < HISTORY_CUTOFF
+            LIMIT $1
         ) old
-        LIMIT 10000
+        LIMIT $1
     ))
-"#;
+"#,
+    )
+});
+
+/// Put the time before which an organization `o` keeps nothing into a retention
+/// statement: `JOBS_CUTOFF` and `HISTORY_CUTOFF`. It is the organization's own
+/// override, else the days of its plan, settings included
+/// (`SPOOLED_PLAN_<TIER>_JOB_RETENTION_DAYS` and the like).
+fn with_cutoffs(sql: &str) -> String {
+    let cutoff = |key: &str, days: fn(&PlanLimits) -> u32| {
+        let days = |tier: &str| days(&PlanLimits::for_tier_with_overrides(tier, None));
+        format!(
+            "NOW() - (COALESCE(custom_retention_days(o.custom_limits, '{key}'), \
+             CASE o.plan_tier WHEN 'enterprise' THEN {} WHEN 'pro' THEN {} \
+                              WHEN 'starter' THEN {} ELSE {} END) || ' days')::INTERVAL",
+            days("enterprise"),
+            days("pro"),
+            days("starter"),
+            days("free"),
+        )
+    };
+    sql.replace(
+        "JOBS_CUTOFF",
+        &cutoff("job_retention_days", |plan| plan.job_retention_days),
+    )
+    .replace(
+        "HISTORY_CUTOFF",
+        &cutoff("history_retention_days", |plan| plan.history_retention_days),
+    )
+}
+
+/// The organizations in a new order every time: a statement that is full after
+/// one of them must not begin with the same one again.
+const SHUFFLED_ORGANIZATIONS: &str =
+    "(SELECT id, plan_tier, custom_limits FROM organizations ORDER BY random()) o";
+
+fn retention_sql(sql: &str) -> String {
+    with_cutoffs(&sql.replace("SHUFFLED_ORGANIZATIONS", SHUFFLED_ORGANIZATIONS))
+}
+
+/// Up to `$1` completed and cancelled jobs past their retention.
+///
+/// Each organization has its own cutoff, so one scan of all jobs cannot stop at
+/// it, and the former join read every finished job of everybody to find that
+/// nothing was due. Here each organization is one range of `idx_jobs_finished`,
+/// oldest first. The statements below work the same way.
+///
+/// A workflow step stays while its workflow exists. A workflow retry sets a
+/// cancelled one back to pending, and a completed one that vanished from a
+/// workflow that still ran made its progress go backwards.
+pub static FINISHED_JOBS_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    retention_sql(
+        r#"
+    DELETE FROM jobs
+    WHERE id = ANY(ARRAY(
+        SELECT old.id
+        FROM SHUFFLED_ORGANIZATIONS
+        CROSS JOIN LATERAL (
+            SELECT j.id
+            FROM jobs j
+            WHERE j.organization_id = o.id
+              AND j.status IN ('completed', 'cancelled')
+              AND j.completed_at < JOBS_CUTOFF
+              AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = j.workflow_id)
+            ORDER BY j.completed_at
+            LIMIT $1
+            FOR UPDATE OF j SKIP LOCKED
+        ) old
+        LIMIT $1
+    ))
+    "#,
+    )
+});
+
+/// Up to `$1` failed and dead-lettered jobs past their retention, by
+/// `idx_jobs_dead`.
+pub static DEAD_JOBS_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    retention_sql(
+        r#"
+    DELETE FROM jobs
+    WHERE id = ANY(ARRAY(
+        SELECT old.id
+        FROM SHUFFLED_ORGANIZATIONS
+        CROSS JOIN LATERAL (
+            SELECT j.id
+            FROM jobs j
+            WHERE j.organization_id = o.id
+              AND j.status IN ('failed', 'deadletter')
+              AND j.updated_at < JOBS_CUTOFF
+              AND NOT EXISTS (
+                SELECT 1
+                FROM job_dependencies jd
+                JOIN jobs c ON c.id = jd.job_id
+                WHERE jd.depends_on_job_id = j.id
+                  AND c.status IN ('pending', 'scheduled', 'processing')
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM jobs c
+                WHERE c.parent_job_id = j.id
+                  AND c.status IN ('pending', 'scheduled', 'processing')
+              )
+              AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = j.workflow_id)
+            ORDER BY j.updated_at
+            LIMIT $1
+            FOR UPDATE OF j SKIP LOCKED
+        ) old
+        LIMIT $1
+    ))
+    "#,
+    )
+});
+
+/// Up to `$1` history rows past their retention.
+///
+/// `job_history` knows its job, not its organization. A row is never older than
+/// its job, so only jobs from before the cutoff can have old rows: those come
+/// from `idx_jobs_org_created`, and the rows of each from
+/// `idx_job_history_job_created`. The inner ORDER BY with a LIMIT and the
+/// OFFSET 0 hold the planner to these two; it cannot tell how few rows a cutoff
+/// leaves, and joined the whole tables.
+pub static JOB_HISTORY_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    retention_sql(
+        r#"
+    DELETE FROM job_history
+    WHERE id = ANY(ARRAY(
+        SELECT old.id
+        FROM SHUFFLED_ORGANIZATIONS
+        CROSS JOIN LATERAL (
+            SELECT of_job.id
+            FROM jobs j
+            CROSS JOIN LATERAL (
+                SELECT jh.id
+                FROM job_history jh
+                WHERE jh.job_id = j.id
+                  AND jh.created_at < HISTORY_CUTOFF
+                OFFSET 0
+            ) of_job
+            WHERE j.organization_id = o.id
+              AND j.created_at < HISTORY_CUTOFF
+            ORDER BY j.created_at
+            LIMIT $1
+        ) old
+        LIMIT $1
+    ))
+    "#,
+    )
+});
+
+/// Up to `$1` dead-letter copies past their job's retention.
+static DEAD_LETTER_QUEUE_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    retention_sql(
+        r#"
+    DELETE FROM dead_letter_queue
+    WHERE id = ANY(ARRAY(
+        SELECT old.id
+        FROM SHUFFLED_ORGANIZATIONS
+        CROSS JOIN LATERAL (
+            SELECT d.id
+            FROM dead_letter_queue d
+            WHERE d.organization_id = o.id
+              AND d.created_at < JOBS_CUTOFF
+            LIMIT $1
+        ) old
+        LIMIT $1
+    ))
+    "#,
+    )
+});
+
+/// Up to `$1` finished workflows past the job retention.
+static WORKFLOWS_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    retention_sql(
+        r#"
+    DELETE FROM workflows
+    WHERE id IN (
+        SELECT w.id
+        FROM workflows w
+        JOIN organizations o ON w.organization_id = o.id
+        WHERE w.status IN ('completed', 'failed', 'cancelled')
+          AND w.completed_at < JOBS_CUTOFF
+        LIMIT $1
+        FOR UPDATE OF w SKIP LOCKED
+    )
+    "#,
+    )
+});
+
+/// Up to `$1` recorded attempts of outgoing webhooks past the history retention.
+static WEBHOOK_ATTEMPTS_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    retention_sql(
+        r#"
+    DELETE FROM outgoing_webhook_deliveries
+    WHERE id IN (
+        SELECT d.id
+        FROM outgoing_webhook_deliveries d
+        JOIN outgoing_webhooks w ON d.webhook_id = w.id
+        JOIN organizations o ON w.organization_id = o.id
+        WHERE d.created_at < HISTORY_CUTOFF
+        LIMIT $1
+    )
+    "#,
+    )
+});
+
+/// Up to `$1` recorded deliveries of incoming webhooks past the history retention.
+static INBOUND_DELIVERIES_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
+    retention_sql(
+        r#"
+    DELETE FROM webhook_deliveries
+    WHERE id IN (
+        SELECT wd.id
+        FROM webhook_deliveries wd
+        JOIN organizations o ON wd.organization_id = o.id
+        WHERE wd.created_at < HISTORY_CUTOFF
+        LIMIT $1
+    )
+    "#,
+    )
+});
 
 /// The next fire strictly after `at`.
 ///
@@ -130,12 +384,32 @@ pub fn next_run_after_occurrence(
     next_run_after_clock(cron, timezone, at)
 }
 
+/// Run `pass` now and then every `period`, one at a time, until the shutdown,
+/// which does not wait for a pass: its open transaction is rolled back.
+async fn every<F, Fut>(period: Duration, mut shutdown: watch::Receiver<bool>, pass: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let passes = async {
+        let mut ticker = interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            pass().await;
+        }
+    };
+    tokio::select! {
+        _ = shutdown.wait_for(|stop| *stop) => {}
+        () = passes => {}
+    }
+}
+
 /// Background scheduler that runs periodic maintenance tasks
 pub struct Scheduler {
     db: Arc<PgPool>,
-    cache: Option<Arc<RedisCache>>,
     metrics: Arc<Metrics>,
-    outgoing_webhooks: Arc<OutgoingWebhookService>,
+    announce: Announcer,
     /// Where each loop pass is reported for `/health`.
     runtime: Option<Arc<RuntimeHealth>>,
 }
@@ -164,14 +438,21 @@ struct DeadletteredJob {
     completion_webhook_secret: Option<String>,
 }
 
+/// A waiting job a sweep has just cancelled.
+#[derive(sqlx::FromRow)]
+struct CancelledJob {
+    organization_id: String,
+    #[sqlx(flatten)]
+    job: ChangedJob,
+}
+
 /// The `cancelled` history rows of jobs a sweep has just cancelled.
-async fn record_cancelled<T>(
+async fn record_cancelled(
     conn: &mut sqlx::PgConnection,
-    jobs: &[T],
-    id: impl Fn(&T) -> &String,
+    jobs: &[CancelledJob],
     reason: &str,
 ) -> Result<(), sqlx::Error> {
-    let ids: Vec<String> = jobs.iter().map(|job| id(job).clone()).collect();
+    let ids: Vec<String> = jobs.iter().map(|job| job.job.id.clone()).collect();
     crate::queue::record_job_events(
         conn,
         &ids,
@@ -179,29 +460,6 @@ async fn record_cancelled<T>(
         serde_json::json!({ "reason": reason }),
     )
     .await
-}
-
-/// `Some(message)` when this cron insert would open a queue the plan does not
-/// allow. Holds the same queues lock as `POST /jobs` until `tx` commits, and
-/// re-checks after the lock. An active schedule already counts as its queue,
-/// so the usual fire takes no lock.
-async fn cron_new_queue_refusal(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org_id: &str,
-    queue_name: &str,
-) -> Result<Option<String>> {
-    if queue_name_exists(&mut *tx, org_id, queue_name).await? {
-        return Ok(None);
-    }
-    lock_resource(&mut *tx, org_id, "queues").await?;
-    if queue_name_exists(&mut *tx, org_id, queue_name).await? {
-        return Ok(None);
-    }
-    match check_new_queue_limit_generic_conn(&mut *tx, org_id, 1).await {
-        Ok(()) => Ok(None),
-        Err(LimitCheckError::LimitExceeded(err)) => Ok(Some(err.to_string())),
-        Err(other) => Err(anyhow::anyhow!(other.to_string())),
-    }
 }
 
 /// A waiting job (`child`) whose `parent_job_id` can no longer complete.
@@ -275,9 +533,8 @@ impl Scheduler {
     ) -> Self {
         Self {
             db,
-            cache,
             metrics,
-            outgoing_webhooks,
+            announce: Announcer::new(cache.as_deref().cloned(), outgoing_webhooks),
             runtime: None,
         }
     }
@@ -289,25 +546,68 @@ impl Scheduler {
     }
 
     /// Run all background tasks
-    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    pub async fn run(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
         info!("Background scheduler starting");
+        for tier in ["free", "starter", "pro", "enterprise"] {
+            let plan = PlanLimits::for_tier_with_overrides(tier, None);
+            info!(
+                plan = tier,
+                job_days = plan.job_retention_days,
+                history_days = plan.history_retention_days,
+                "Finished data is deleted after this time"
+            );
+        }
         let _stopped = self.runtime.clone().map(MarkStoppedOnDrop);
 
+        // What can take minutes runs beside the sweeps, not between them.
+        let deletions = every(Duration::from_secs(30), shutdown.clone(), || async {
+            if let Err(e) = crate::deletions::finish_abandoned(&self.db, &self.announce).await {
+                error!(error = %e, "Failed to look for unfinished deletions");
+            }
+        });
+        // Retention walks the tables of every organization, and the sweeps that
+        // workers wait for (due jobs, lost leases) must not wait for it.
+        let retention = every(Duration::from_secs(300), shutdown.clone(), || async {
+            self.run_retention().await;
+        });
+        // Every second, as a schedule may ask for: thousands that are due in the
+        // same minute take longer than that, and what they enqueue must not wait
+        // for them, nor they for the sweeps.
+        let cron = every(Duration::from_secs(1), shutdown.clone(), || async {
+            if let Err(e) = self.process_cron_schedules().await {
+                error!(error = %e, "Failed to process cron schedules");
+            }
+        });
+        // Reads every job that waits.
+        let metrics = every(Duration::from_secs(15), shutdown.clone(), || async {
+            if let Err(e) = self.update_metrics().await {
+                error!(error = %e, "Failed to update metrics");
+            }
+        });
+        let sweeps = self.run_sweeps(shutdown);
+        let (swept, (), (), (), ()) = tokio::join!(sweeps, deletions, retention, cron, metrics);
+        swept?;
+
+        info!("Scheduler shutdown complete");
+        Ok(())
+    }
+
+    /// The loop of the short sweeps, which `/health` watches.
+    async fn run_sweeps(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         // Task intervals
-        let mut scheduled_job_ticker = interval(Duration::from_secs(5));
-        // Process cron schedules.
-        let mut cron_ticker = interval(Duration::from_secs(10));
+        // A claim takes a due job itself when nothing else waits in its queue.
+        // Behind a backlog the job keeps its place only once it is activated.
+        let mut scheduled_job_ticker = interval(Duration::from_secs(1));
         // The API layer now rejects worker ops on expired leases (409 LEASE_EXPIRED),
         // so this ticker is a secondary safety net that reclaims rows abandoned by
         // crashed workers. Dropped from 30s → 10s so a second worker can reclaim
         // within ~15s of lease expiry.
         let mut lease_recovery_ticker = interval(Duration::from_secs(10));
-        let mut metrics_ticker = interval(Duration::from_secs(15));
-        let mut cleanup_ticker = interval(Duration::from_secs(300)); // 5 minutes
+        let mut worker_ticker = interval(Duration::from_secs(300)); // 5 minutes
         let mut dependency_ticker = interval(Duration::from_secs(10)); // Check job dependencies
 
         loop {
-            // The loop passes at least every 5 s; a pass that hangs stops
+            // The loop passes every second; a pass that hangs stops
             // these heartbeats and `/health` reports the scheduler down.
             if let Some(runtime) = &self.runtime {
                 runtime.scheduler_tick();
@@ -326,26 +626,14 @@ impl Scheduler {
                     }
                 }
 
-                _ = cron_ticker.tick() => {
-                    if let Err(e) = self.process_cron_schedules().await {
-                        error!(error = %e, "Failed to process cron schedules");
-                    }
-                }
-
                 _ = lease_recovery_ticker.tick() => {
                     if let Err(e) = self.recover_expired_leases().await {
                         error!(error = %e, "Failed to recover expired leases");
                     }
                 }
 
-                _ = metrics_ticker.tick() => {
-                    if let Err(e) = self.update_metrics().await {
-                        error!(error = %e, "Failed to update metrics");
-                    }
-                }
-
-                _ = cleanup_ticker.tick() => {
-                    if let Err(e) = self.cleanup_stale_workers().await {
+                _ = worker_ticker.tick() => {
+                    if let Err(e) = self.settle_stale_workers().await {
                         error!(error = %e, "Failed to cleanup stale workers");
                     }
                 }
@@ -359,118 +647,87 @@ impl Scheduler {
             }
         }
 
-        info!("Scheduler shutdown complete");
         Ok(())
     }
 
-    /// Activate jobs that are scheduled to run now
+    /// Activate jobs that are scheduled to run now, in batches: each one commits
+    /// by itself, so that a hundred thousand jobs due at the same moment neither
+    /// hold their row locks to the end nor keep this loop from its other sweeps.
     async fn activate_scheduled_jobs(&self) -> Result<()> {
-        let result = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET 
-                status = 'pending',
-                updated_at = NOW()
-            WHERE 
-                status = 'scheduled'
-                AND scheduled_at <= NOW()
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
-
-        let activated = result.rows_affected();
-        if activated > 0 {
+        let started = Instant::now();
+        loop {
+            let activated = sqlx::query(ACTIVATE_DUE_JOBS_SQL)
+                .bind(SWEEP_BATCH)
+                .execute(&*self.db)
+                .await?
+                .rows_affected() as i64;
+            if activated == 0 {
+                return Ok(());
+            }
             info!(count = activated, "Activated scheduled jobs");
+            self.metrics.jobs_pending.add(activated);
 
-            // Update metrics when jobs are activated
-            self.metrics.jobs_pending.add(activated as i64);
-
-            // Publish notifications for activated jobs WITH org context
-            if let Some(ref cache) = self.cache {
-                // Get the queue names AND org_ids for activated jobs
-                let queues: Vec<(String, String)> = sqlx::query_as(
-                    r#"
-                    SELECT DISTINCT organization_id, queue_name 
-                    FROM jobs 
-                    WHERE status = 'pending' 
-                    AND scheduled_at IS NOT NULL
-                    AND scheduled_at <= NOW() + INTERVAL '5 seconds'
-                    "#,
-                )
-                .fetch_all(&*self.db)
-                .await?;
-
-                for (org_id, queue_name) in queues {
-                    // Include org_id in channel name
-                    let _ = cache
-                        .publish(
-                            &format!("org:{}:queue:{}", org_id, queue_name),
-                            "scheduled_activated",
-                        )
-                        .await;
-                }
+            if activated < SWEEP_BATCH || started.elapsed() > SWEEP_TIME {
+                return Ok(());
             }
         }
-
-        Ok(())
     }
 
     /// Recover jobs with expired leases (worker crashed or timed out)
     pub async fn recover_expired_leases(&self) -> Result<()> {
+        // In batches, for the reasons of activate_scheduled_jobs.
+        let started = Instant::now();
+        while self.recover_expired_lease_batch().await? && started.elapsed() < SWEEP_TIME {}
+        Ok(())
+    }
+
+    /// `true` when there may be more.
+    async fn recover_expired_lease_batch(&self) -> Result<bool> {
         // Only retry jobs that haven't exceeded max_retries
         // Jobs that have exceeded max_retries should go to deadletter
 
-        // First, recover jobs that can still be retried. The history row is in
-        // the same statement as the deadletter half below: a timeout used to
-        // change retry_count and last_error with nothing on GET /jobs/{id}/history.
-        let recovered: i64 = sqlx::query_scalar(
+        // First, recover jobs that can still be retried, with their history rows
+        // in the same transaction: a timeout used to change retry_count and
+        // last_error with nothing on GET /jobs/{id}/history.
+        let mut tx = self.db.begin().await?;
+        let mut recovered: Vec<RequeuedJob> = sqlx::query_as(
             r#"
-            WITH recovered AS (
-                UPDATE jobs
-                SET
-                    status = 'pending',
-                    assigned_worker_id = NULL,
-                    lease_id = NULL,
-                    lease_expires_at = NULL,
-                    retry_count = retry_count + 1,
-                    last_error = 'Lease expired (worker timeout)',
-                    updated_at = NOW()
-                WHERE
-                    status = 'processing'
-                    -- `<=` so the expiry boundary is owned by reclaim: worker operations
-                    -- require `lease_expires_at > NOW()`, so at exactly NOW() the lease is
-                    -- no longer worker-usable and must be reclaimable (with `<` a lease at
-                    -- the exact tick was neither usable nor reclaimable).
-                    AND lease_expires_at <= NOW()
-                    AND retry_count < max_retries
-                RETURNING id, organization_id, retry_count
-            ),
-            history AS (
-                INSERT INTO job_history (id, job_id, event_type, details, created_at)
-                SELECT
-                    gen_random_uuid()::TEXT,
-                    id,
-                    'retry_scheduled',
-                    jsonb_build_object(
-                        'error', 'Lease expired (worker timeout)',
-                        'retry_count', retry_count,
-                        'organization_id', organization_id
-                    ),
-                    NOW()
-                FROM recovered
-            )
-            SELECT COUNT(*) FROM recovered
+            UPDATE jobs
+            SET
+                status = 'pending',
+                assigned_worker_id = NULL,
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                retry_count = retry_count + 1,
+                last_error = 'Lease expired (worker timeout)',
+                updated_at = NOW()
+            WHERE id = ANY(ARRAY(
+                SELECT id FROM jobs
+                WHERE status = 'processing'
+                  -- `<=` so the expiry boundary is owned by reclaim: worker operations
+                  -- require `lease_expires_at > NOW()`, so at exactly NOW() the lease is
+                  -- no longer worker-usable and must be reclaimable (with `<` a lease at
+                  -- the exact tick was neither usable nor reclaimable).
+                  AND lease_expires_at <= NOW()
+                  AND retry_count < max_retries
+                ORDER BY lease_expires_at
+                LIMIT $1
+                FOR UPDATE SKIP LOCKED
+            ))
+            RETURNING id, organization_id, queue_name, workflow_id, status
             "#,
         )
-        .fetch_one(&*self.db)
+        .bind(SWEEP_BATCH)
+        .fetch_all(&mut *tx)
         .await?;
+        finish_requeue(&mut tx, &mut recovered, "Lease expired (worker timeout)").await?;
+        tx.commit().await?;
 
-        let recovered = recovered as u64;
-        if recovered > 0 {
-            warn!(count = recovered, "Recovered expired leases");
-            self.metrics.jobs_retried.inc_by(recovered);
+        let more = recovered.len() as i64 == SWEEP_BATCH;
+        if !recovered.is_empty() {
+            warn!(count = recovered.len(), "Recovered expired leases");
         }
+        self.announce_requeued(&recovered);
 
         // Move jobs that have exceeded max_retries to deadletter. Also insert a
         // dead_letter_queue row, matching the explicit-fail path in queue/mod.rs —
@@ -488,14 +745,19 @@ impl Scheduler {
                     lease_expires_at = NULL,
                     last_error = 'Max retries exceeded after lease expiration',
                     updated_at = NOW()
-                WHERE
-                    status = 'processing'
-                    -- Match reclaim path: `<=` so the expiry boundary is owned by
-                    -- recovery. Worker ops require `lease_expires_at > NOW()`, so at
-                    -- exactly NOW() an exhausted lease is neither usable nor (with
-                    -- `<`) deadletterable — a one-tick stuck window.
-                    AND lease_expires_at <= NOW()
-                    AND retry_count >= max_retries
+                WHERE id = ANY(ARRAY(
+                    SELECT id FROM jobs
+                    WHERE status = 'processing'
+                      -- Match reclaim path: `<=` so the expiry boundary is owned by
+                      -- recovery. Worker ops require `lease_expires_at > NOW()`, so at
+                      -- exactly NOW() an exhausted lease is neither usable nor (with
+                      -- `<`) deadletterable — a one-tick stuck window.
+                      AND lease_expires_at <= NOW()
+                      AND retry_count >= max_retries
+                    ORDER BY lease_expires_at
+                    LIMIT $1
+                    FOR UPDATE SKIP LOCKED
+                ))
                 RETURNING id, organization_id, queue_name, payload, retry_count,
                           completion_webhook, completion_webhook_secret
             ),
@@ -535,9 +797,11 @@ impl Scheduler {
             FROM deadlettered
             "#,
         )
+        .bind(SWEEP_BATCH)
         .fetch_all(&*self.db)
         .await?;
 
+        let exhausted = deadlettered.len() as i64;
         if !deadlettered.is_empty() {
             warn!(
                 count = deadlettered.len(),
@@ -546,98 +810,52 @@ impl Scheduler {
             self.metrics
                 .jobs_deadlettered
                 .inc_by(deadlettered.len() as u64);
-            self.announce_deadlettered(
-                &deadlettered,
-                "Max retries exceeded after lease expiration",
-            )
-            .await;
+            self.announce_deadlettered(deadlettered, "Max retries exceeded after lease expiration");
         }
 
-        Ok(())
+        Ok(more || exhausted == SWEEP_BATCH)
     }
 
-    /// Announce jobs a sweep moved to `deadletter` the way the REST/gRPC fail path
-    /// announces a reported failure: realtime `JobStatusChange` + `JobFailed`, the
-    /// `job.failed` outgoing webhook and the job's completion webhook. Without
-    /// this, the most common production failure (a worker dying on the last
-    /// attempt) was the only silent one.
-    async fn announce_deadlettered(&self, jobs: &[DeadletteredJob], error: &str) {
-        // Realtime is best effort. Each publish to a hung Redis waits out its
-        // command timeout, and this runs on the one scheduler loop, so the first
-        // failure ends realtime for the rest of the batch.
-        let mut realtime = self.cache.as_deref();
+    fn announce_requeued(&self, jobs: &[RequeuedJob]) {
+        let retried = jobs.iter().filter(|job| job.status == "pending").count();
+        self.metrics.jobs_retried.inc_by(retried as u64);
         for job in jobs {
-            if let Some(cache) = realtime {
-                let now = Utc::now().to_rfc3339();
-                let channel = format!("org:{}:events", job.organization_id);
-                for event in [
-                    serde_json::json!({
-                        "type": "JobStatusChange",
-                        "data": {
-                            "job_id": job.id,
-                            "queue_name": job.queue_name,
-                            "old_status": job.old_status.as_deref().unwrap_or("processing"),
-                            "new_status": "deadletter",
-                            "timestamp": now,
-                        }
-                    }),
-                    serde_json::json!({
-                        "type": "JobFailed",
-                        "data": {
-                            "job_id": job.id,
-                            "queue_name": job.queue_name,
-                            "error": error,
-                            "retry_count": job.retry_count,
-                            "timestamp": now,
-                        }
-                    }),
-                ] {
-                    if let Err(e) = cache.publish(&channel, &event.to_string()).await {
-                        warn!(error = %e, "Realtime publish failed; skipping it for the rest of this sweep");
-                        realtime = None;
-                        break;
-                    }
-                }
-            }
+            self.announce.job_released(job);
+        }
+    }
 
-            let event = serde_json::json!({
-                "job_id": job.id,
-                "queue_name": job.queue_name,
-                "status": "deadletter",
-                "error": error,
-            });
-            self.outgoing_webhooks.spawn_dispatch(
-                job.organization_id.clone(),
-                "job.failed".to_string(),
-                job.id.clone(),
-                event.clone(),
-            );
-            if let Some(url) = job.completion_webhook.clone().filter(|u| !u.is_empty()) {
-                crate::outgoing_webhooks::service::spawn_completion_webhook(
-                    &job.organization_id,
-                    url,
-                    "job.failed".to_string(),
-                    event,
-                    job.completion_webhook_secret
-                        .clone()
-                        .filter(|s| !s.is_empty()),
-                );
-            }
+    /// Announce jobs a sweep moved to `deadletter` like a reported failure.
+    /// Without this, the most common production failure (a worker dying on the
+    /// last attempt) was the only silent one.
+    fn announce_deadlettered(&self, jobs: Vec<DeadletteredJob>, error: &str) {
+        for job in jobs {
+            let old_status = job.old_status.as_deref().unwrap_or("processing");
+            let failed = FailedJob {
+                queue_name: job.queue_name,
+                workflow_id: None,
+                status: "deadletter".to_string(),
+                retry_count: job.retry_count,
+                scheduled_at: None,
+                retry_delay_secs: None,
+                completion_webhook: job.completion_webhook,
+                completion_webhook_secret: job.completion_webhook_secret,
+            };
+            self.announce
+                .job_failed(&job.organization_id, &job.id, old_status, failed, error);
         }
     }
 
     /// Update Prometheus metrics from database
     async fn update_metrics(&self) -> Result<()> {
-        // Job status counts
-        let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        // Job status counts. The index of the active jobs has the answer; without
+        // the condition it was read from every job there is, four times a minute.
+        let counts: (i64, i64) = sqlx::query_as(
             r#"
-            SELECT 
+            SELECT
                 COUNT(*) FILTER (WHERE status = 'pending') as pending,
-                COUNT(*) FILTER (WHERE status = 'processing') as processing,
-                COUNT(*) FILTER (WHERE status = 'completed') as completed,
-                COUNT(*) FILTER (WHERE status = 'failed') as failed,
-                COUNT(*) FILTER (WHERE status = 'deadletter') as deadletter
+                COUNT(*) FILTER (WHERE status = 'processing') as processing
             FROM jobs
+            WHERE status IN ('pending', 'processing', 'scheduled')
             "#,
         )
         .fetch_one(&*self.db)
@@ -662,613 +880,23 @@ impl Scheduler {
         self.metrics.workers_active.set(worker_counts.0);
         self.metrics.workers_healthy.set(worker_counts.1);
 
-        // Max job age (CRITICAL metric for queue health)
-        let max_age: Option<(Option<i64>,)> = sqlx::query_as(
-            r#"
-            SELECT EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::BIGINT
-            FROM jobs
-            WHERE status IN ('pending', 'scheduled')
-            "#,
-        )
-        .fetch_optional(&*self.db)
-        .await?;
+        // Max job age (CRITICAL metric for queue health), 0 when nothing waits
+        let max_age: i64 = sqlx::query_scalar(MAX_JOB_AGE_SQL)
+            .fetch_one(&*self.db)
+            .await?;
+        self.metrics.job_max_age_seconds.set(max_age);
 
-        if let Some((Some(age),)) = max_age {
-            self.metrics.job_max_age_seconds.set(age);
-        }
+        // One that fails every time leaves its queue paused, or its slug taken,
+        // and only a line in the log.
+        let deletion_age: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(requested_at)), 0)::BIGINT \
+             FROM pending_deletions",
+        )
+        .fetch_one(&*self.db)
+        .await?;
+        self.metrics.pending_deletion_age_seconds.set(deletion_age);
 
         debug!("Metrics updated");
-        Ok(())
-    }
-
-    /// Process cron schedules and create jobs
-    ///
-    /// Uses transaction to prevent duplicate jobs if schedule update fails
-    /// Each schedule is processed in its own transaction to ensure locks are effective
-    pub async fn process_cron_schedules(&self) -> Result<()> {
-        #[derive(sqlx::FromRow)]
-        struct ScheduleRecord {
-            id: String,
-            organization_id: String,
-            cron_expression: String,
-            timezone: String,
-            queue_name: String,
-            payload_template: serde_json::Value,
-            priority: i32,
-            max_retries: i32,
-            timeout_seconds: i32,
-            tags: Option<serde_json::Value>,
-            next_run_at: Option<chrono::DateTime<Utc>>,
-        }
-
-        // First, get IDs of schedules that are due (without lock, just to know what to process).
-        // A soft-deleted org (plan_tier 'deleted') has no usable keys, so nothing could
-        // ever claim what its schedules enqueue; it is skipped like every other entry
-        // point skips it, even for schedules left active from before soft delete
-        // started pausing them.
-        let schedule_ids: Vec<(String,)> = sqlx::query_as(
-            r#"
-            SELECT s.id
-            FROM schedules s
-            JOIN organizations o ON o.id = s.organization_id
-            WHERE s.is_active = TRUE
-              AND s.next_run_at IS NOT NULL
-              AND s.next_run_at <= NOW()
-              AND o.plan_tier <> 'deleted'
-            LIMIT 100
-            "#,
-        )
-        .fetch_all(&*self.db)
-        .await?;
-
-        let mut processed = 0;
-        let now = Utc::now();
-
-        // Lock and process each due schedule in ITS OWN transaction, one at a time. The
-        // previous code opened a transaction (holding a pool connection + row lock) for
-        // every due schedule up front and only processed them afterward — with LIMIT 100
-        // and a default pool of 25, the 26th begin() blocked until acquire_timeout and then
-        // errored, so nothing ran, and meanwhile every pool connection was held, starving
-        // the rest of the app. Holding a single transaction at a time avoids that.
-        for (schedule_id,) in schedule_ids {
-            let mut tx = self.db.begin().await?;
-
-            let schedule: Option<ScheduleRecord> = sqlx::query_as(
-                r#"
-                SELECT id, organization_id, cron_expression, timezone, queue_name,
-                       payload_template, priority, max_retries, timeout_seconds, tags,
-                       next_run_at
-                FROM schedules
-                WHERE id = $1
-                  AND is_active = TRUE
-                  AND next_run_at IS NOT NULL
-                  AND next_run_at <= NOW()
-                FOR UPDATE SKIP LOCKED
-                "#,
-            )
-            .bind(&schedule_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-            let Some(schedule) = schedule else {
-                // Already processed/locked by another worker instance.
-                tx.rollback().await?;
-                continue;
-            };
-
-            // Do not enqueue a queue name claim will reject (longer than 100
-            // characters, or characters POST /jobs refuses). Advance the schedule
-            // so a bad row does not stay due on every tick.
-            if !crate::models::is_claimable_queue_name(&schedule.queue_name) {
-                tx.rollback().await?;
-                warn!(
-                    schedule_id = %schedule.id,
-                    org_id = %schedule.organization_id,
-                    queue_name = %schedule.queue_name,
-                    "Cron schedule queue name is not claimable"
-                );
-                let cron = CronSchedule::parse(&schedule.cron_expression).ok();
-                let next_run = next_run_after_occurrence(
-                    cron.as_ref(),
-                    &schedule.timezone,
-                    schedule.next_run_at,
-                    Utc::now(),
-                );
-                let run_id = uuid::Uuid::new_v4().to_string();
-                let _ = sqlx::query(
-                    r#"
-                    INSERT INTO schedule_runs (id, schedule_id, status, error_message, started_at, completed_at)
-                    VALUES ($1, $2, 'failed', $3, $4, $4)
-                    "#,
-                )
-                .bind(&run_id)
-                .bind(&schedule.id)
-                .bind("queue name is not claimable: use 1-100 letters, digits, '-', '_' or '.'")
-                .bind(now)
-                .execute(&*self.db)
-                .await;
-                let _ = sqlx::query(
-                    "UPDATE schedules SET next_run_at = $2, updated_at = NOW() WHERE id = $1",
-                )
-                .bind(&schedule.id)
-                .bind(next_run)
-                .execute(&*self.db)
-                .await;
-                continue;
-            }
-
-            let cron = CronSchedule::parse(&schedule.cron_expression).ok();
-
-            // Failure paths below store this. The success path recomputes it
-            // from the database clock at commit: this value is the batch-start
-            // clock, and a pass that outlasts the slot would otherwise store a
-            // next_run_at that is already due.
-            let next_run = next_run_after_occurrence(
-                cron.as_ref(),
-                &schedule.timezone,
-                schedule.next_run_at,
-                now,
-            );
-
-            // Catch-up policy: fires missed while the scheduler was down are
-            // SKIPPED, not backfilled — the schedule runs once now and advances
-            // to the next future occurrence. Backfilling would burst-enqueue an
-            // unbounded number of stale jobs after long downtime. The skipped
-            // occurrences are logged so the gap is visible to operators.
-            if let (Some(cron), Some(stored_next)) = (cron.as_ref(), schedule.next_run_at) {
-                let mut missed = 0u32;
-                let mut t = stored_next;
-                while let Some(fire) = cron.next_run_after_in_timezone(t, &schedule.timezone) {
-                    if fire >= now || missed >= 100 {
-                        break;
-                    }
-                    missed += 1;
-                    t = fire;
-                }
-                if missed > 0 {
-                    warn!(
-                        schedule_id = %schedule.id,
-                        org_id = %schedule.organization_id,
-                        missed_fires = missed,
-                        due_since = %stored_next,
-                        "Skipping cron fires missed during scheduler downtime (catch-up policy: skip, run once now)"
-                    );
-                }
-            }
-
-            // Enforce plan limits BEFORE inserting cron jobs.
-            // Important: cron-triggered jobs must count toward daily quota + payload limits.
-            if let Err(e) = check_job_limits_generic(&self.db, &schedule.organization_id, 1).await {
-                tx.rollback().await?;
-
-                // The check could not run (a database error), which is not a
-                // refusal: leave next_run_at as it is so the next tick fires
-                // this occurrence, instead of recording a failed run and
-                // losing it (CORE-8).
-                if let LimitCheckError::Database(msg) = &e {
-                    warn!(
-                        schedule_id = %schedule.id,
-                        org_id = %schedule.organization_id,
-                        error = %msg,
-                        "Cron schedule limit check failed; retrying on the next tick"
-                    );
-                    continue;
-                }
-
-                warn!(
-                    schedule_id = %schedule.id,
-                    org_id = %schedule.organization_id,
-                    error = %e,
-                    "Cron schedule blocked by plan job limits"
-                );
-
-                let run_id = uuid::Uuid::new_v4().to_string();
-                let _ = sqlx::query(
-                    r#"
-                    INSERT INTO schedule_runs (id, schedule_id, status, error_message, started_at, completed_at)
-                    VALUES ($1, $2, 'failed', $3, $4, $4)
-                    "#,
-                )
-                .bind(&run_id)
-                .bind(&schedule.id)
-                .bind(e.to_string())
-                .bind(now)
-                .execute(&*self.db)
-                .await;
-
-                let _ = sqlx::query(
-                    "UPDATE schedules SET next_run_at = $2, updated_at = NOW() WHERE id = $1",
-                )
-                .bind(&schedule.id)
-                .bind(next_run)
-                .execute(&*self.db)
-                .await;
-
-                continue;
-            }
-
-            let payload_json =
-                serde_json::to_string(&schedule.payload_template).unwrap_or_default();
-            if let Err(e) =
-                check_payload_size_generic(&self.db, &schedule.organization_id, payload_json.len())
-                    .await
-            {
-                tx.rollback().await?;
-
-                if let LimitCheckError::Database(msg) = &e {
-                    warn!(
-                        schedule_id = %schedule.id,
-                        org_id = %schedule.organization_id,
-                        error = %msg,
-                        "Cron schedule payload check failed; retrying on the next tick"
-                    );
-                    continue;
-                }
-
-                warn!(
-                    schedule_id = %schedule.id,
-                    org_id = %schedule.organization_id,
-                    error = %e,
-                    "Cron schedule blocked by payload size limits"
-                );
-
-                let run_id = uuid::Uuid::new_v4().to_string();
-                let _ = sqlx::query(
-                    r#"
-                    INSERT INTO schedule_runs (id, schedule_id, status, error_message, started_at, completed_at)
-                    VALUES ($1, $2, 'failed', $3, $4, $4)
-                    "#,
-                )
-                .bind(&run_id)
-                .bind(&schedule.id)
-                .bind(e.to_string())
-                .bind(now)
-                .execute(&*self.db)
-                .await;
-
-                let _ = sqlx::query(
-                    "UPDATE schedules SET next_run_at = $2, updated_at = NOW() WHERE id = $1",
-                )
-                .bind(&schedule.id)
-                .bind(next_run)
-                .execute(&*self.db)
-                .await;
-
-                continue;
-            }
-
-            // Reserve the daily quota slot BEFORE inserting the job. The
-            // check_job_limits_generic call above only READS today's counter, so every
-            // schedule firing on the same tick (and every scheduler replica) could see a
-            // count under the cap, insert, and only then increment — overshooting
-            // jobs_per_day by the size of the fan-out. Reserving first makes the decision
-            // atomic: one fire wins each remaining slot, the rest are rejected below.
-            let daily_limit = daily_jobs_limit(&self.db, &schedule.organization_id)
-                .await
-                .unwrap_or(-1);
-            // Tracks whether a slot is actually held, so the abort paths below only refund
-            // quota that was really taken (the counter-outage arm takes none).
-            let mut quota_reserved = false;
-            match try_increment_daily_jobs(&self.db, &schedule.organization_id, 1, daily_limit)
-                .await
-            {
-                Ok(count) if count >= 0 => quota_reserved = true,
-                Ok(_) => {
-                    // Over the cap. Skip this fire the same way the limit checks above do:
-                    // roll back, record the failed run, and STILL advance next_run_at.
-                    // Leaving next_run_at in the past would make this schedule due on every
-                    // 10s tick until midnight, so the scheduler would spin on it instead of
-                    // moving on to the other due schedules.
-                    tx.rollback().await?;
-
-                    warn!(
-                        schedule_id = %schedule.id,
-                        org_id = %schedule.organization_id,
-                        limit = daily_limit,
-                        "Cron schedule blocked by daily job quota"
-                    );
-
-                    let run_id = uuid::Uuid::new_v4().to_string();
-                    let _ = sqlx::query(
-                        r#"
-                        INSERT INTO schedule_runs (id, schedule_id, status, error_message, started_at, completed_at)
-                        VALUES ($1, $2, 'failed', $3, $4, $4)
-                        "#,
-                    )
-                    .bind(&run_id)
-                    .bind(&schedule.id)
-                    .bind(format!("jobs per day limit reached (limit {})", daily_limit))
-                    .bind(now)
-                    .execute(&*self.db)
-                    .await;
-
-                    let _ = sqlx::query(
-                        "UPDATE schedules SET next_run_at = $2, updated_at = NOW() WHERE id = $1",
-                    )
-                    .bind(&schedule.id)
-                    .bind(next_run)
-                    .execute(&*self.db)
-                    .await;
-
-                    continue;
-                }
-                Err(e) => {
-                    // Counter DB error: fire anyway, uncounted. A sick counter must not
-                    // silently halt every cron schedule in the fleet — this matches the
-                    // best-effort behaviour the blind increment had.
-                    warn!(
-                        error = %e,
-                        org_id = %schedule.organization_id,
-                        schedule_id = %schedule.id,
-                        "Failed to reserve daily job quota for cron schedule; enqueueing without quota accounting"
-                    );
-                }
-            }
-
-            // Same queues lock as POST /jobs, held until this transaction
-            // commits. A schedule normally already counts as its queue; this
-            // catches a name that does not, so the insert cannot pass the cap
-            // beside a concurrent first job.
-            let refusal = match cron_new_queue_refusal(
-                &mut tx,
-                &schedule.organization_id,
-                &schedule.queue_name,
-            )
-            .await
-            {
-                Ok(reason) => reason,
-                Err(e) => {
-                    tx.rollback().await?;
-                    if quota_reserved {
-                        if let Err(refund_err) =
-                            refund_daily_jobs(&self.db, &schedule.organization_id, 1).await
-                        {
-                            warn!(
-                                error = %refund_err,
-                                org_id = %schedule.organization_id,
-                                schedule_id = %schedule.id,
-                                "Failed to refund daily job quota after cron queue check failed"
-                            );
-                        }
-                    }
-                    return Err(e);
-                }
-            };
-            if let Some(reason) = refusal {
-                tx.rollback().await?;
-                if quota_reserved {
-                    if let Err(refund_err) =
-                        refund_daily_jobs(&self.db, &schedule.organization_id, 1).await
-                    {
-                        warn!(
-                            error = %refund_err,
-                            org_id = %schedule.organization_id,
-                            schedule_id = %schedule.id,
-                            "Failed to refund daily job quota after cron queue cap"
-                        );
-                    }
-                }
-                warn!(
-                    schedule_id = %schedule.id,
-                    org_id = %schedule.organization_id,
-                    "Cron schedule blocked by queue limit"
-                );
-                let run_id = uuid::Uuid::new_v4().to_string();
-                let _ = sqlx::query(
-                    r#"
-                    INSERT INTO schedule_runs (id, schedule_id, status, error_message, started_at, completed_at)
-                    VALUES ($1, $2, 'failed', $3, $4, $4)
-                    "#,
-                )
-                .bind(&run_id)
-                .bind(&schedule.id)
-                .bind(&reason)
-                .bind(now)
-                .execute(&*self.db)
-                .await;
-                let _ = sqlx::query(
-                    "UPDATE schedules SET next_run_at = $2, updated_at = NOW() WHERE id = $1",
-                )
-                .bind(&schedule.id)
-                .bind(next_run)
-                .execute(&*self.db)
-                .await;
-                continue;
-            }
-
-            // Transaction already started with lock - create job from schedule
-            let job_id = uuid::Uuid::new_v4().to_string();
-            let run_id = uuid::Uuid::new_v4().to_string();
-
-            let job_result = sqlx::query(
-                r#"
-                INSERT INTO jobs (
-                    id, organization_id, queue_name, status, payload,
-                    priority, max_retries, timeout_seconds, tags,
-                    created_at, updated_at
-                )
-                VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8, $9, $9)
-                "#,
-            )
-            .bind(&job_id)
-            .bind(&schedule.organization_id)
-            .bind(&schedule.queue_name)
-            .bind(&schedule.payload_template)
-            .bind(schedule.priority)
-            .bind(schedule.max_retries)
-            .bind(schedule.timeout_seconds)
-            .bind(&schedule.tags)
-            .bind(now)
-            .execute(&mut *tx)
-            .await;
-
-            match job_result {
-                Ok(_) => {
-                    // The run row, the schedule bump and the commit are grouped so that any
-                    // failure among them lands on one refund path: the transaction is
-                    // discarded, so no job exists, and the slot reserved above would
-                    // otherwise stay burned for the rest of the day.
-                    let commit_result: Result<(), sqlx::Error> = async {
-                        // clock_timestamp(), not NOW(): NOW() is this transaction's
-                        // start, taken before the insert. A slow insert can outlast
-                        // the slot computed from the batch clock, and storing that
-                        // slot makes the next pass enqueue the same occurrence again.
-                        let commit_at: chrono::DateTime<Utc> =
-                            sqlx::query_scalar("SELECT clock_timestamp()")
-                                .fetch_one(&mut *tx)
-                                .await?;
-                        let next_run = next_run_after_occurrence(
-                            cron.as_ref(),
-                            &schedule.timezone,
-                            schedule.next_run_at,
-                            commit_at,
-                        );
-                        // Record successful run
-                        sqlx::query(
-                            r#"
-                        INSERT INTO schedule_runs (id, schedule_id, job_id, status, started_at, completed_at)
-                        VALUES ($1, $2, $3, 'completed', $4, $4)
-                        "#
-                        )
-                        .bind(&run_id)
-                        .bind(&schedule.id)
-                        .bind(&job_id)
-                        .bind(now)
-                        .execute(&mut *tx)
-                        .await?;
-
-                        // Update schedule - MUST succeed for transaction to commit
-                        sqlx::query(
-                            r#"
-                        UPDATE schedules
-                        SET last_run_at = $2, run_count = run_count + 1, next_run_at = $3, updated_at = $2
-                        WHERE id = $1
-                        "#
-                        )
-                        .bind(&schedule.id)
-                        .bind(now)
-                        .bind(next_run)
-                        .execute(&mut *tx)
-                        .await?;
-
-                        // Commit transaction
-                        tx.commit().await
-                    }
-                    .await;
-
-                    if let Err(e) = commit_result {
-                        // Refund with the dedicated helper: a negative increment would be
-                        // ASSIGNED (not added) if it landed after the daily reset, handing
-                        // the org a negative counter and free quota.
-                        if quota_reserved {
-                            if let Err(refund_err) =
-                                refund_daily_jobs(&self.db, &schedule.organization_id, 1).await
-                            {
-                                warn!(
-                                    error = %refund_err,
-                                    org_id = %schedule.organization_id,
-                                    schedule_id = %schedule.id,
-                                    "Failed to refund daily job quota after cron fire failed to commit"
-                                );
-                            }
-                        }
-                        return Err(e.into());
-                    }
-
-                    processed += 1;
-                    self.metrics.jobs_enqueued.inc();
-
-                    // Notify queue with org context (outside transaction)
-                    if let Some(ref cache) = self.cache {
-                        let _ = cache
-                            .publish(
-                                &format!(
-                                    "org:{}:queue:{}",
-                                    schedule.organization_id, schedule.queue_name
-                                ),
-                                "cron_job_created",
-                            )
-                            .await;
-                    }
-
-                    self.outgoing_webhooks.spawn_dispatch(
-                        schedule.organization_id.clone(),
-                        "schedule.triggered".to_string(),
-                        schedule.id.clone(),
-                        serde_json::json!({
-                            "schedule_id": schedule.id,
-                            "job_id": job_id,
-                            "queue_name": schedule.queue_name,
-                            "source": "cron",
-                        }),
-                    );
-                    self.outgoing_webhooks.spawn_dispatch(
-                        schedule.organization_id.clone(),
-                        "job.created".to_string(),
-                        job_id.clone(),
-                        serde_json::json!({
-                            "job_id": job_id,
-                            "queue_name": schedule.queue_name,
-                            "priority": schedule.priority,
-                            "status": "pending",
-                            "source": "cron",
-                            "schedule_id": schedule.id,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    // Rollback transaction
-                    tx.rollback().await?;
-
-                    // No job was created, so give the reserved slot back — otherwise every
-                    // failed insert would permanently eat a job from the org's daily
-                    // allowance. Use refund_daily_jobs, never a negative increment: that
-                    // path ASSIGNS across a daily reset and would go negative.
-                    if quota_reserved {
-                        if let Err(refund_err) =
-                            refund_daily_jobs(&self.db, &schedule.organization_id, 1).await
-                        {
-                            warn!(
-                                error = %refund_err,
-                                org_id = %schedule.organization_id,
-                                schedule_id = %schedule.id,
-                                "Failed to refund daily job quota after cron job insert failed"
-                            );
-                        }
-                    }
-
-                    error!(schedule_id = %schedule.id, error = %e, "Failed to create cron job");
-
-                    // Record failed run (new transaction)
-                    let _ = sqlx::query(
-                        r#"
-                        INSERT INTO schedule_runs (id, schedule_id, status, error_message, started_at, completed_at)
-                        VALUES ($1, $2, 'failed', $3, $4, $4)
-                        "#
-                    )
-                    .bind(&run_id)
-                    .bind(&schedule.id)
-                    .bind(e.to_string())
-                    .bind(now)
-                    .execute(&*self.db)
-                    .await;
-
-                    // Still update next_run_at to avoid getting stuck
-                    let _ = sqlx::query(
-                        "UPDATE schedules SET next_run_at = $2, updated_at = NOW() WHERE id = $1",
-                    )
-                    .bind(&schedule.id)
-                    .bind(next_run)
-                    .execute(&*self.db)
-                    .await;
-                }
-            }
-        }
-
-        if processed > 0 {
-            info!(count = processed, "Processed cron schedules");
-        }
-
         Ok(())
     }
 
@@ -1340,19 +968,7 @@ impl Scheduler {
                 count = cancelled_children.len(),
                 "Cancelled child jobs due to failed parent dependencies"
             );
-            for (job_id, org_id, queue_name) in &cancelled_children {
-                self.outgoing_webhooks.spawn_dispatch(
-                    org_id.clone(),
-                    "job.cancelled".to_string(),
-                    job_id.clone(),
-                    serde_json::json!({
-                        "job_id": job_id,
-                        "queue_name": queue_name,
-                        "status": "cancelled",
-                        "reason": "parent_failed",
-                    }),
-                );
-            }
+            self.announce_cancelled(&cancelled_children, "parent_failed");
         }
 
         // Workflow jobs express dependencies via job_dependencies (not
@@ -1380,19 +996,7 @@ impl Scheduler {
                 .await?;
 
             let batch = cancelled_batch.len() as u64;
-            for (job_id, org_id, queue_name) in &cancelled_batch {
-                self.outgoing_webhooks.spawn_dispatch(
-                    org_id.clone(),
-                    "job.cancelled".to_string(),
-                    job_id.clone(),
-                    serde_json::json!({
-                        "job_id": job_id,
-                        "queue_name": queue_name,
-                        "status": "cancelled",
-                        "reason": "dependency_failed",
-                    }),
-                );
-            }
+            self.announce_cancelled(&cancelled_batch, "dependency_failed");
             workflow_cancelled += batch;
             if batch == 0 {
                 break;
@@ -1451,11 +1055,11 @@ impl Scheduler {
             );
         }
 
-        // A workflow starts when its first job is claimed. Nothing ever set
-        // `started_at`, and `status` read `pending` until the progress trigger saw
-        // a job finish. This is done here rather than in that trigger (which
-        // locks the workflow row only on terminal step transitions): this
-        // statement only moves `pending` to `running` and fills a NULL
+        self.cancel_leftover_steps().await?;
+
+        // A workflow starts when its first job is claimed. The progress trigger
+        // says so at that moment, unless somebody else holds the row; this
+        // catches up. It only moves `pending` to `running` and fills a NULL
         // started_at, so it never overwrites an outcome the trigger computed.
         // Workflows that finished within the last hour are included so one that
         // started and finished between two sweeps still gets its start time.
@@ -1492,63 +1096,13 @@ impl Scheduler {
             );
         }
 
-        // Close workflows stuck non-terminal with nothing left to run. The
-        // progress trigger normally closes them; this repairs the ones it
-        // missed: a step deleted or moved without a status transition, and
-        // workflows left `running` before 0.1.131 by two steps completing at
-        // the same time (CORE-1: each trigger run counted on a snapshot that
-        // still showed the other step processing). Same outcome rule as the
-        // trigger: 'failed' if a step failed or dead-lettered, else
-        // 'cancelled' if a step was cancelled, else 'completed'.
-        let terminated = sqlx::query(
-            r#"
-            UPDATE workflows w
-            SET
-                status = CASE
-                    WHEN EXISTS (
-                        SELECT 1 FROM jobs j
-                        WHERE j.workflow_id = w.id AND j.status IN ('failed', 'deadletter')
-                    ) THEN 'failed'
-                    WHEN EXISTS (
-                        SELECT 1 FROM jobs j
-                        WHERE j.workflow_id = w.id AND j.status = 'cancelled'
-                    ) THEN 'cancelled'
-                    ELSE 'completed'
-                END,
-                completed_jobs = (
-                    SELECT COUNT(*) FROM jobs j
-                    WHERE j.workflow_id = w.id AND j.status = 'completed'
-                ),
-                failed_jobs = (
-                    SELECT COUNT(*) FROM jobs j
-                    WHERE j.workflow_id = w.id AND j.status IN ('failed', 'deadletter')
-                ),
-                completed_at = COALESCE(w.completed_at, NOW())
-            WHERE
-                w.status IN ('pending', 'running')
-                AND EXISTS (SELECT 1 FROM jobs j WHERE j.workflow_id = w.id)
-                AND NOT EXISTS (
-                    SELECT 1 FROM jobs j
-                    WHERE j.workflow_id = w.id
-                      AND j.status IN ('pending', 'scheduled', 'processing')
-                )
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
-
-        if terminated.rows_affected() > 0 {
-            warn!(
-                count = terminated.rows_affected(),
-                "Terminated workflows with no runnable jobs remaining"
-            );
-        }
+        self.close_finished_workflows().await?;
 
         // workflow.completed / workflow.failed for every workflow that ended
         // since the last pass: just above, or in the progress trigger.
         if let Err(e) = crate::outgoing_webhooks::events::announce_workflow_outcomes(
             &self.db,
-            &self.outgoing_webhooks,
+            self.announce.webhooks(),
         )
         .await
         {
@@ -1558,112 +1112,159 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Cleanup workers that haven't sent heartbeat
-    pub async fn cleanup_stale_workers(&self) -> Result<()> {
-        // Mark workers as offline if no heartbeat for 2 minutes
-        let result = sqlx::query(
+    /// Cancel the steps that wait in a cancelled workflow. Every path that puts a
+    /// job back into the queue looks at its workflow; this is for what a server of
+    /// an older version has left, or still leaves.
+    async fn cancel_leftover_steps(&self) -> Result<()> {
+        let steps: Vec<String> = sqlx::query_scalar(
+            "SELECT j.id FROM workflows w JOIN jobs j ON j.workflow_id = w.id \
+             WHERE w.status = 'cancelled' AND j.status IN ('pending', 'scheduled') LIMIT $1",
+        )
+        .bind(SWEEP_BATCH)
+        .fetch_all(&*self.db)
+        .await?;
+        if steps.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.db.begin().await?;
+        // In id order, like everybody who takes several waiting jobs.
+        let mut waiting: Vec<CancelledJob> = sqlx::query_as(
+            "SELECT id, organization_id, queue_name, workflow_id, status AS old_status FROM jobs \
+             WHERE id = ANY($1) AND status IN ('pending', 'scheduled') \
+             ORDER BY id FOR NO KEY UPDATE",
+        )
+        .bind(&steps)
+        .fetch_all(&mut *tx)
+        .await?;
+        let cancelled = cancel_steps_of_cancelled_workflows(&mut tx, &steps).await?;
+        waiting.retain(|step| cancelled.contains(&step.job.id));
+        record_cancelled(&mut tx, &waiting, "Its workflow was cancelled").await?;
+        tx.commit().await?;
+        if !waiting.is_empty() {
+            warn!(
+                count = waiting.len(),
+                "Cancelled steps that waited in cancelled workflows"
+            );
+            self.announce_cancelled(&waiting, REASON_WORKFLOW_CANCELLED);
+        }
+        Ok(())
+    }
+
+    /// Close the workflows that have nothing left to run. The progress trigger
+    /// closes them when a step ends; this is for those whose last open steps were
+    /// deleted, all of them included. Same rule as the trigger: 'failed' if a step
+    /// failed, else 'cancelled' if one was cancelled or never ran, else
+    /// 'completed', and deleted steps count (`workflow_step_counts`).
+    async fn close_finished_workflows(&self) -> Result<()> {
+        let closed = sqlx::query(
             r#"
-            UPDATE workers
-            SET status = 'offline'
-            WHERE 
-                status IN ('healthy', 'degraded', 'draining')
-                AND last_heartbeat < NOW() - INTERVAL '2 minutes'
+            UPDATE workflows w
+            SET
+                status = CASE
+                    WHEN steps.failed > 0 THEN 'failed'
+                    WHEN steps.cancelled > 0 OR steps.steps = 0 THEN 'cancelled'
+                    ELSE 'completed'
+                END,
+                completed_jobs = steps.completed,
+                failed_jobs = steps.failed,
+                completed_at = COALESCE(w.completed_at, NOW())
+            FROM (
+                SELECT o.id
+                FROM workflows o
+                WHERE o.status IN ('pending', 'running')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.workflow_id = o.id
+                        AND j.status IN ('pending', 'scheduled', 'processing')
+                  )
+                -- Counts only the steps of those.
+                OFFSET 0
+            ) ended
+            CROSS JOIN LATERAL workflow_step_counts(ended.id) steps
+            WHERE w.id = ended.id
+              AND w.status IN ('pending', 'running')
+              AND steps.active = 0
             "#,
         )
         .execute(&*self.db)
-        .await?;
-
-        let marked_offline = result.rows_affected();
-        if marked_offline > 0 {
-            warn!(count = marked_offline, "Marked stale workers as offline");
+        .await?
+        .rows_affected();
+        if closed > 0 {
+            warn!(count = closed, "Closed workflows with nothing left to run");
         }
+        Ok(())
+    }
 
-        // Release jobs from offline workers with retry_count increment.
-        // The organization check prevents a worker id collision from releasing
-        // another tenant's job. History is written here, same as the deadletter
-        // half of this sweep: the retry used to be invisible on the job timeline.
-        let released: i64 = sqlx::query_scalar(
+    /// Cleanup workers that haven't sent heartbeat
+    async fn settle_stale_workers(&self) -> Result<()> {
+        // Mark workers as offline if no heartbeat for 2 minutes
+        let gone: Vec<(String, String, String)> = sqlx::query_as(
             r#"
-            WITH released AS (
-                UPDATE jobs
-                SET
-                    status = 'pending',
-                    assigned_worker_id = NULL,
-                    lease_id = NULL,
-                    lease_expires_at = NULL,
-                    retry_count = retry_count + 1,
-                    last_error = 'Worker went offline',
-                    updated_at = NOW()
-                WHERE
-                    status = 'processing'
-                    AND retry_count < max_retries
-                    -- A live lease means someone is still renewing it: worker and
-                    -- job heartbeats are separate calls, and a worker busy in a
-                    -- long job may miss worker heartbeats (the PHP SDK did) while
-                    -- its job heartbeats keep the lease alive. Releasing such a job
-                    -- ran it twice. Expired leases are recovered elsewhere.
-                    AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
-                    AND EXISTS (
-                        SELECT 1 FROM workers w
-                        WHERE w.id = jobs.assigned_worker_id
-                          AND w.status = 'offline'
-                          AND w.organization_id = jobs.organization_id
-                    )
-                RETURNING id, organization_id, retry_count
-            ),
-            history AS (
-                INSERT INTO job_history (id, job_id, event_type, details, created_at)
-                SELECT
-                    gen_random_uuid()::TEXT,
-                    id,
-                    'retry_scheduled',
-                    jsonb_build_object(
-                        'error', 'Worker went offline',
-                        'retry_count', retry_count,
-                        'organization_id', organization_id
-                    ),
-                    NOW()
-                FROM released
-            )
-            SELECT COUNT(*) FROM released
+            UPDATE workers
+            SET status = 'offline'
+            WHERE
+                status IN ('healthy', 'degraded', 'draining')
+                AND last_heartbeat < NOW() - INTERVAL '2 minutes'
+            RETURNING own_worker_id(organization_id, id), organization_id, queue_name
             "#,
         )
-        .fetch_one(&*self.db)
+        .fetch_all(&*self.db)
         .await?;
 
-        let released = released as u64;
-        if released > 0 {
+        if !gone.is_empty() {
+            warn!(count = gone.len(), "Marked stale workers as offline");
+        }
+        for (worker_id, org_id, queue_name) in &gone {
+            self.announce
+                .worker_status(org_id, worker_id, queue_name, "offline");
+        }
+
+        // Release jobs from offline workers with retry_count increment. The same
+        // worker id may exist in every organization, so both must match.
+        // History is written with it, same as the deadletter half of this sweep:
+        // the retry used to be invisible on the job timeline.
+        let mut tx = self.db.begin().await?;
+        let mut released: Vec<RequeuedJob> = sqlx::query_as(
+            r#"
+            UPDATE jobs
+            SET
+                status = 'pending',
+                assigned_worker_id = NULL,
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                retry_count = retry_count + 1,
+                last_error = 'Worker went offline',
+                updated_at = NOW()
+            WHERE
+                status = 'processing'
+                AND retry_count < max_retries
+                -- A live lease means someone is still renewing it: worker and
+                -- job heartbeats are separate calls, and a worker busy in a
+                -- long job may miss worker heartbeats (the PHP SDK did) while
+                -- its job heartbeats keep the lease alive. Releasing such a job
+                -- ran it twice. Expired leases are recovered elsewhere.
+                AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+                AND EXISTS (
+                    SELECT 1 FROM workers w
+                    WHERE own_worker_id(w.organization_id, w.id) = jobs.assigned_worker_id
+                      AND w.status = 'offline'
+                      AND w.organization_id = jobs.organization_id
+                )
+            RETURNING id, organization_id, queue_name, workflow_id, status
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        finish_requeue(&mut tx, &mut released, "Worker went offline").await?;
+        tx.commit().await?;
+
+        if !released.is_empty() {
             warn!(
-                count = released,
+                count = released.len(),
                 "Released jobs from offline workers (will retry)"
             );
-            self.metrics.jobs_retried.inc_by(released);
-
-            // Notify Redis about released jobs with org context
-            if let Some(ref cache) = self.cache {
-                let released_queues: Vec<(String, String)> = sqlx::query_as(
-                    r#"
-                    SELECT DISTINCT organization_id, queue_name 
-                    FROM jobs 
-                    WHERE status = 'pending' 
-                    AND last_error = 'Worker went offline'
-                    AND updated_at > NOW() - INTERVAL '5 seconds'
-                    "#,
-                )
-                .fetch_all(&*self.db)
-                .await
-                .unwrap_or_default();
-
-                for (org_id, queue_name) in released_queues {
-                    let _ = cache
-                        .publish(
-                            &format!("org:{}:queue:{}", org_id, queue_name),
-                            "stale_worker_released",
-                        )
-                        .await;
-                }
-            }
         }
+        self.announce_requeued(&released);
 
         // Move jobs that have exceeded max_retries to deadletter.
         //
@@ -1695,7 +1296,7 @@ impl Scheduler {
                     AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
                     AND EXISTS (
                         SELECT 1 FROM workers w
-                        WHERE w.id = jobs.assigned_worker_id
+                        WHERE own_worker_id(w.organization_id, w.id) = jobs.assigned_worker_id
                           AND w.status = 'offline'
                           AND w.organization_id = jobs.organization_id
                     )
@@ -1752,28 +1353,46 @@ impl Scheduler {
                 .jobs_deadlettered
                 .inc_by(deadlettered.len() as u64);
             self.announce_deadlettered(
-                &deadlettered,
+                deadlettered,
                 "Max retries exceeded after worker went offline",
-            )
-            .await;
-        }
-
-        // Cleanup old data based on each organization's plan tier + custom overrides
-        // This respects per-org custom_limits overrides for job_retention_days and history_retention_days
-        self.dead_letter_expired_retries().await?;
-        let total_cleaned = self.cleanup_old_data_by_org().await?;
-        if total_cleaned > 0 {
-            info!(
-                count = total_cleaned,
-                "Cleaned up old data (tier-based retention with custom overrides)"
             );
         }
 
         Ok(())
     }
 
+    /// Settle jobs that expired while they waited for a retry, then delete what
+    /// is older than each organization's plan tier or custom limits keep.
+    async fn run_retention(&self) {
+        if let Err(e) = self.dead_letter_expired_retries().await {
+            error!(error = %e, "Failed to dead-letter expired retries");
+        }
+        match self.cleanup_old_data_by_org().await {
+            Ok(0) => {}
+            Ok(count) => info!(
+                count,
+                "Cleaned up old data (tier-based retention with custom overrides)"
+            ),
+            Err(e) => error!(error = %e, "Failed to clean up old data"),
+        }
+    }
+
+    /// Both five-minute passes, one after the other.
+    pub async fn cleanup_stale_workers(&self) -> Result<()> {
+        self.settle_stale_workers().await?;
+        self.run_retention().await;
+        Ok(())
+    }
+
+    fn announce_cancelled(&self, jobs: &[CancelledJob], reason: &str) {
+        for cancelled in jobs {
+            self.announce
+                .job_cancelled(&cancelled.organization_id, &cancelled.job, Some(reason));
+        }
+    }
+
     /// Cancel the waiting jobs `doomed` describes (a condition on `child`) and
-    /// return their id, organization and queue.
+    /// return them.
     ///
     /// The jobs they wait for are locked before the condition counts. A retry of
     /// such a job may be committing at this moment: judged by the state before
@@ -1785,7 +1404,7 @@ impl Scheduler {
         &self,
         doomed: &'static str,
         reason: &str,
-    ) -> Result<Vec<(String, String, String)>> {
+    ) -> Result<Vec<CancelledJob>> {
         let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT child.id FROM jobs child WHERE {doomed} LIMIT 10000"
         )))
@@ -1817,24 +1436,25 @@ impl Scheduler {
             .bind(&ids)
             .execute(&mut *tx)
             .await?;
-        let cancelled: Vec<(String, String, String)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                r#"
+        let cancelled: Vec<CancelledJob> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            r#"
             UPDATE jobs child
             SET
                 status = 'cancelled',
                 last_error = $1,
                 completed_at = NOW(),
                 updated_at = NOW()
-            WHERE child.id = ANY($2) AND {doomed}
-            RETURNING child.id, child.organization_id, child.queue_name
+            FROM (SELECT id AS prev_id, status AS old_status FROM jobs WHERE id = ANY($2)) prev
+            WHERE child.id = prev.prev_id AND {doomed}
+            RETURNING child.id, child.organization_id, child.queue_name, child.workflow_id,
+                      prev.old_status
             "#
-            )))
-            .bind(reason)
-            .bind(&ids)
-            .fetch_all(&mut *tx)
-            .await?;
-        record_cancelled(&mut tx, &cancelled, |(id, ..)| id, reason).await?;
+        )))
+        .bind(reason)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        record_cancelled(&mut tx, &cancelled, reason).await?;
         tx.commit().await?;
         Ok(cancelled)
     }
@@ -1918,15 +1538,45 @@ impl Scheduler {
                 "Dead-lettered jobs that expired while waiting for a retry"
             );
             self.metrics.jobs_deadlettered.inc_by(expired.len() as u64);
-            self.announce_deadlettered(&expired, REASON).await;
+            self.announce_deadlettered(expired, REASON);
         }
         Ok(())
     }
 
+    /// Run one retention statement until it finds less than a full batch, or its
+    /// time is up and the next pass goes on. How much was deleted.
+    ///
+    /// One batch per pass went to the first organization that had enough for it:
+    /// as long as that one finished more jobs than it lost, nothing of the others
+    /// was ever removed. An error is logged and does not stop the statements
+    /// that follow.
+    async fn clean_up(&self, what: &'static str, sql: &'static str, batch: i64) -> u64 {
+        let started = Instant::now();
+        let mut deleted = 0;
+        loop {
+            match sqlx::query(sql).bind(batch).execute(&*self.db).await {
+                Ok(done) => {
+                    deleted += done.rows_affected();
+                    if (done.rows_affected() as i64) < batch || started.elapsed() > RETENTION_TIME {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    error!(what, error = %e, "Failed to clean up old data; the rest goes on");
+                    break;
+                }
+            }
+        }
+        if deleted > 0 {
+            debug!(what, count = deleted, "Cleaned up old data");
+        }
+        deleted
+    }
+
     /// Cleanup old data respecting per-organization retention limits
     ///
-    /// Uses JOIN-based queries for efficiency (single query per resource type).
-    /// Plan tier retention: free=3d, starter=14d, pro=30d, enterprise=90d
+    /// Plan tier retention: free=3d, starter=14d, pro=30d, enterprise=90d, unless
+    /// the settings of the plan say otherwise.
     /// Custom limits can override via custom_limits.job_retention_days/history_retention_days.
     /// Overrides are read through `custom_retention_days()`, which returns NULL (plan
     /// default) for anything but a whole number of days in 0..=36500: a raw `::INT`
@@ -1936,9 +1586,8 @@ impl Scheduler {
     async fn cleanup_old_data_by_org(&self) -> Result<u64> {
         let mut total_cleaned: u64 = 0;
 
-        // The sweeps below run inside the scheduler loop, which also fires cron
-        // schedules and recovers leases, so each one is a bounded batch: what
-        // is left over goes on the next pass, five minutes later.
+        // Each statement is a bounded batch, so that none holds its row locks for
+        // long, and is repeated while there is more (see clean_up).
         //
         // Every DELETE that removes rows another request can still change picks
         // them with FOR UPDATE ... SKIP LOCKED. A plain `DELETE ... WHERE id IN
@@ -1951,91 +1600,21 @@ impl Scheduler {
         // a row that changed is left out; a row an open transaction is changing
         // right now is skipped, and the sweep never waits on it.
 
-        // Old completed/failed/cancelled workflows go first, so the failed and
-        // cancelled steps they kept (below) go in the same pass. A workflow
+        // Old completed/failed/cancelled workflows go first, so the steps they
+        // kept (below) go in the same pass. A workflow
         // retry flips `failed` back to `running` while holding the row's lock,
         // so a workflow being retried is skipped or re-checked, not deleted.
-        let result = sqlx::query(
-            r#"
-            DELETE FROM workflows
-            WHERE id IN (
-                SELECT w.id
-                FROM workflows w
-                JOIN organizations o ON w.organization_id = o.id
-                WHERE w.status IN ('completed', 'failed', 'cancelled')
-                  AND w.completed_at < NOW() - (
-                    COALESCE(
-                        custom_retention_days(o.custom_limits, 'job_retention_days'),
-                        CASE o.plan_tier
-                            WHEN 'enterprise' THEN 90
-                            WHEN 'pro' THEN 30
-                            WHEN 'starter' THEN 14
-                            ELSE 3  -- free tier default
-                        END
-                    ) || ' days'
-                  )::INTERVAL
-                LIMIT 5000
-                FOR UPDATE OF w SKIP LOCKED
+        total_cleaned += self
+            .clean_up("workflows", &WORKFLOWS_RETENTION_SQL, RETENTION_JOB_BATCH)
+            .await;
+
+        total_cleaned += self
+            .clean_up(
+                "finished jobs",
+                &FINISHED_JOBS_RETENTION_SQL,
+                RETENTION_JOB_BATCH,
             )
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
-
-        let workflows_cleaned = result.rows_affected();
-        if workflows_cleaned > 0 {
-            debug!(
-                count = workflows_cleaned,
-                "Cleaned up old workflows (tier-based retention)"
-            );
-            total_cleaned += workflows_cleaned;
-        }
-
-        // Cleanup old completed/cancelled jobs using JOIN with organizations table
-        // Uses CASE to determine retention based on plan_tier, with custom_limits override
-        //
-        // A cancelled workflow step stays while its workflow exists: a workflow
-        // retry sets it back to pending, and the workflow's outcome counts it.
-        let result = sqlx::query(
-            r#"
-            DELETE FROM jobs
-            WHERE id = ANY(ARRAY(
-                SELECT j.id
-                FROM jobs j
-                JOIN organizations o ON j.organization_id = o.id
-                WHERE j.status IN ('completed', 'cancelled')
-                  AND j.completed_at < NOW() - (
-                    COALESCE(
-                        custom_retention_days(o.custom_limits, 'job_retention_days'),
-                        CASE o.plan_tier
-                            WHEN 'enterprise' THEN 90
-                            WHEN 'pro' THEN 30
-                            WHEN 'starter' THEN 14
-                            ELSE 3  -- free tier default
-                        END
-                    ) || ' days'
-                  )::INTERVAL
-                  AND (
-                    j.status = 'completed'
-                    OR NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = j.workflow_id)
-                  )
-                LIMIT $1
-                FOR UPDATE OF j SKIP LOCKED
-            ))
-            "#,
-        )
-        .bind(RETENTION_JOB_BATCH)
-        .execute(&*self.db)
-        .await?;
-
-        let jobs_cleaned = result.rows_affected();
-        if jobs_cleaned > 0 {
-            debug!(
-                count = jobs_cleaned,
-                "Cleaned up old jobs (tier-based retention)"
-            );
-            total_cleaned += jobs_cleaned;
-        }
+            .await;
 
         // Failed and dead-lettered jobs follow the same job retention. They were
         // kept forever, full payload included, although the plan promises N days.
@@ -2050,179 +1629,72 @@ impl Scheduler {
         // again. A step deleted before that took its dependency edges with it,
         // so the retry ran the dependents straight away. The steps go once the
         // workflow is gone (the workflow sweep above runs first).
-        let result = sqlx::query(
-            r#"
-            DELETE FROM jobs
-            WHERE id = ANY(ARRAY(
-                SELECT j.id
-                FROM jobs j
-                JOIN organizations o ON j.organization_id = o.id
-                WHERE j.status IN ('failed', 'deadletter')
-                  AND j.updated_at < NOW() - (
-                    COALESCE(
-                        custom_retention_days(o.custom_limits, 'job_retention_days'),
-                        CASE o.plan_tier
-                            WHEN 'enterprise' THEN 90
-                            WHEN 'pro' THEN 30
-                            WHEN 'starter' THEN 14
-                            ELSE 3  -- free tier default
-                        END
-                    ) || ' days'
-                  )::INTERVAL
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM job_dependencies jd
-                    JOIN jobs c ON c.id = jd.job_id
-                    WHERE jd.depends_on_job_id = j.id
-                      AND c.status IN ('pending', 'scheduled', 'processing')
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM jobs c
-                    WHERE c.parent_job_id = j.id
-                      AND c.status IN ('pending', 'scheduled', 'processing')
-                  )
-                  AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = j.workflow_id)
-                LIMIT $1
-                FOR UPDATE OF j SKIP LOCKED
-            ))
-            "#,
-        )
-        .bind(RETENTION_JOB_BATCH)
-        .execute(&*self.db)
-        .await?;
-
-        let failed_cleaned = result.rows_affected();
-        if failed_cleaned > 0 {
-            debug!(
-                count = failed_cleaned,
-                "Cleaned up old failed/dead-lettered jobs (tier-based retention)"
-            );
-            total_cleaned += failed_cleaned;
-        }
+        total_cleaned += self
+            .clean_up(
+                "failed and dead-lettered jobs",
+                &DEAD_JOBS_RETENTION_SQL,
+                RETENTION_JOB_BATCH,
+            )
+            .await;
 
         // The dead_letter_queue keeps a copy of each dead-lettered job's payload;
         // it is job data, so it follows job retention too. It was only ever
         // emptied by an explicit purge.
-        let result = sqlx::query(
-            r#"
-            DELETE FROM dead_letter_queue
-            WHERE id IN (
-                SELECT d.id
-                FROM dead_letter_queue d
-                JOIN organizations o ON d.organization_id = o.id
-                WHERE d.created_at < NOW() - (
-                    COALESCE(
-                        custom_retention_days(o.custom_limits, 'job_retention_days'),
-                        CASE o.plan_tier
-                            WHEN 'enterprise' THEN 90
-                            WHEN 'pro' THEN 30
-                            WHEN 'starter' THEN 14
-                            ELSE 3  -- free tier default
-                        END
-                    ) || ' days'
-                )::INTERVAL
-                LIMIT 10000
+        total_cleaned += self
+            .clean_up(
+                "dead-letter copies",
+                &DEAD_LETTER_QUEUE_RETENTION_SQL,
+                RETENTION_ROW_BATCH,
             )
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
-
-        let dlq_cleaned = result.rows_affected();
-        if dlq_cleaned > 0 {
-            debug!(
-                count = dlq_cleaned,
-                "Cleaned up old dead letter queue rows (tier-based retention)"
-            );
-            total_cleaned += dlq_cleaned;
-        }
+            .await;
 
         // schedule_runs gained one row per cron fire (and per quota-blocked fire)
         // forever: 1,440 rows a day for a `* * * * *` schedule. A run record is
         // history, so it follows `history_retention_days`.
-        let result = sqlx::query(SCHEDULE_RUNS_RETENTION_SQL)
-            .execute(&*self.db)
-            .await?;
-
-        let runs_cleaned = result.rows_affected();
-        if runs_cleaned > 0 {
-            debug!(
-                count = runs_cleaned,
-                "Cleaned up old schedule runs (tier-based retention)"
-            );
-            total_cleaned += runs_cleaned;
-        }
+        total_cleaned += self
+            .clean_up(
+                "schedule runs",
+                &SCHEDULE_RUNS_RETENTION_SQL,
+                RETENTION_ROW_BATCH,
+            )
+            .await;
 
         // Workers that have been offline for a week are gone for good; their rows
         // only grew the table (a restart without a fixed worker id registers a new
         // row, and one with a fixed id simply registers again). One that still
         // holds a processing job is kept until the lease sweeps settle it, and
         // one that is registering again right now is skipped (the row lock).
-        let result = sqlx::query(
-            r#"
-            DELETE FROM workers
-            WHERE id IN (
-                SELECT w.id
-                FROM workers w
-                WHERE w.status = 'offline'
-                  AND w.last_heartbeat < NOW() - INTERVAL '7 days'
-                  AND NOT EXISTS (
-                    SELECT 1 FROM jobs j
-                    WHERE j.assigned_worker_id = w.id
-                      AND j.status = 'processing'
-                  )
-                LIMIT 10000
-                FOR UPDATE OF w SKIP LOCKED
+        total_cleaned += self
+            .clean_up(
+                "silent workers",
+                r#"
+                DELETE FROM workers
+                WHERE id IN (
+                    SELECT w.id
+                    FROM workers w
+                    WHERE w.status = 'offline'
+                      AND w.last_heartbeat < NOW() - INTERVAL '7 days'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM jobs j
+                        WHERE j.organization_id = w.organization_id
+                          AND j.assigned_worker_id = own_worker_id(w.organization_id, w.id)
+                          AND j.status = 'processing'
+                      )
+                    LIMIT $1
+                    FOR UPDATE OF w SKIP LOCKED
+                )
+                "#,
+                RETENTION_ROW_BATCH,
             )
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
+            .await;
 
-        let workers_cleaned = result.rows_affected();
-        if workers_cleaned > 0 {
-            debug!(
-                count = workers_cleaned,
-                "Cleaned up workers offline for over 7 days"
-            );
-            total_cleaned += workers_cleaned;
-        }
-
-        // Cleanup old job history using JOIN
-        let result = sqlx::query(
-            r#"
-            DELETE FROM job_history
-            WHERE id IN (
-                SELECT jh.id
-                FROM job_history jh
-                JOIN jobs j ON jh.job_id = j.id
-                JOIN organizations o ON j.organization_id = o.id
-                WHERE jh.created_at < NOW() - (
-                    COALESCE(
-                        custom_retention_days(o.custom_limits, 'history_retention_days'),
-                        CASE o.plan_tier
-                            WHEN 'enterprise' THEN 90
-                            WHEN 'pro' THEN 30
-                            WHEN 'starter' THEN 7
-                            ELSE 1  -- free tier default
-                        END
-                    ) || ' days'
-                )::INTERVAL
-                LIMIT 10000
+        total_cleaned += self
+            .clean_up(
+                "job history",
+                &JOB_HISTORY_RETENTION_SQL,
+                RETENTION_ROW_BATCH,
             )
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
-
-        let history_cleaned = result.rows_affected();
-        if history_cleaned > 0 {
-            debug!(
-                count = history_cleaned,
-                "Cleaned up old job history (tier-based retention)"
-            );
-            total_cleaned += history_cleaned;
-        }
+            .await;
 
         // Cleanup outgoing webhook delivery records.
         //
@@ -2235,40 +1707,13 @@ impl Scheduler {
         // the plan promises. A delivery record is history, so it follows
         // `history_retention_days`, and it is batched like the sweeps above so it
         // cannot hold a long transaction.
-        let result = sqlx::query(
-            r#"
-            DELETE FROM outgoing_webhook_deliveries
-            WHERE id IN (
-                SELECT d.id
-                FROM outgoing_webhook_deliveries d
-                JOIN outgoing_webhooks w ON d.webhook_id = w.id
-                JOIN organizations o ON w.organization_id = o.id
-                WHERE d.created_at < NOW() - (
-                    COALESCE(
-                        custom_retention_days(o.custom_limits, 'history_retention_days'),
-                        CASE o.plan_tier
-                            WHEN 'enterprise' THEN 90
-                            WHEN 'pro' THEN 30
-                            WHEN 'starter' THEN 7
-                            ELSE 1  -- free tier default
-                        END
-                    ) || ' days'
-                )::INTERVAL
-                LIMIT 10000
+        total_cleaned += self
+            .clean_up(
+                "attempts of outgoing webhooks",
+                &WEBHOOK_ATTEMPTS_RETENTION_SQL,
+                RETENTION_ROW_BATCH,
             )
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
-
-        let deliveries_cleaned = result.rows_affected();
-        if deliveries_cleaned > 0 {
-            debug!(
-                count = deliveries_cleaned,
-                "Cleaned up old outgoing webhook deliveries (tier-based retention)"
-            );
-            total_cleaned += deliveries_cleaned;
-        }
+            .await;
 
         // Cleanup expired email login codes.
         //
@@ -2276,62 +1721,44 @@ impl Scheduler {
         // inserted. `verify()` scans this table on every login attempt, so
         // letting it grow without bound slows authentication. Codes are useless
         // once expired; keep a day's tail for support/debugging.
-        let result = sqlx::query(
-            r#"
-            DELETE FROM email_login_codes
-            WHERE ctid IN (
-                SELECT ctid FROM email_login_codes
-                WHERE expires_at < NOW() - INTERVAL '1 day'
-                LIMIT 10000
+        total_cleaned += self
+            .clean_up(
+                "expired login codes",
+                r#"
+                DELETE FROM email_login_codes
+                WHERE ctid IN (
+                    SELECT ctid FROM email_login_codes
+                    WHERE expires_at < NOW() - INTERVAL '1 day'
+                    LIMIT $1
+                )
+                "#,
+                RETENTION_ROW_BATCH,
             )
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
+            .await;
 
-        let codes_cleaned = result.rows_affected();
-        if codes_cleaned > 0 {
-            debug!(
-                count = codes_cleaned,
-                "Cleaned up expired email login codes"
-            );
-            total_cleaned += codes_cleaned;
-        }
-
-        // Cleanup old webhook deliveries using JOIN
-        let result = sqlx::query(
-            r#"
-            DELETE FROM webhook_deliveries
-            WHERE id IN (
-                SELECT wd.id
-                FROM webhook_deliveries wd
-                JOIN organizations o ON wd.organization_id = o.id
-                WHERE wd.created_at < NOW() - (
-                    COALESCE(
-                        custom_retention_days(o.custom_limits, 'history_retention_days'),
-                        CASE o.plan_tier
-                            WHEN 'enterprise' THEN 90
-                            WHEN 'pro' THEN 30
-                            WHEN 'starter' THEN 7
-                            ELSE 1  -- free tier default
-                        END
-                    ) || ' days'
-                )::INTERVAL
-                LIMIT 10000
+        total_cleaned += self
+            .clean_up(
+                "deliveries of incoming webhooks",
+                &INBOUND_DELIVERIES_RETENTION_SQL,
+                RETENTION_ROW_BATCH,
             )
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
+            .await;
 
-        let webhooks_cleaned = result.rows_affected();
-        if webhooks_cleaned > 0 {
-            debug!(
-                count = webhooks_cleaned,
-                "Cleaned up old webhook deliveries (tier-based retention)"
-            );
-            total_cleaned += webhooks_cleaned;
-        }
+        // What was noted about the deleted steps of workflows that are gone.
+        total_cleaned += self
+            .clean_up(
+                "notes on lost workflow steps",
+                r#"
+                DELETE FROM workflow_lost_steps
+                WHERE ctid = ANY(ARRAY(
+                    SELECT l.ctid FROM workflow_lost_steps l
+                    WHERE NOT EXISTS (SELECT 1 FROM workflows w WHERE w.id = l.workflow_id)
+                    LIMIT $1
+                ))
+                "#,
+                RETENTION_ROW_BATCH,
+            )
+            .await;
 
         // Cleanup jobs that have passed their expires_at timestamp
         // These are jobs created with explicit expiration (e.g., demo/temporary jobs)
@@ -2360,10 +1787,10 @@ impl Scheduler {
         .fetch_all(&mut *tx)
         .await?;
 
-        // (job id, org, queue, webhook reason). Parent-link children and
-        // job_dependencies children are both announced; the delete trigger
-        // cannot write the outbox, and it only sees rows still pending.
-        let mut expired_children: Vec<(String, String, String, String)> = Vec::new();
+        // Children by parent link and by job_dependencies are both announced; the
+        // delete trigger cannot, and it only sees rows still pending.
+        let mut expired_children: Vec<CancelledJob> = Vec::new();
+        let mut expired_dependents: Vec<CancelledJob> = Vec::new();
         let mut expired_cleaned = 0;
         if !expired_ids.is_empty() {
             expired_children = sqlx::query_as(
@@ -2373,7 +1800,12 @@ impl Scheduler {
                     last_error = 'Parent job expired before it completed',
                     completed_at = NOW(),
                     updated_at = NOW()
-                WHERE child.parent_job_id = ANY($1)
+                FROM (
+                    SELECT id AS prev_id, status AS old_status
+                    FROM jobs WHERE parent_job_id = ANY($1)
+                ) prev
+                WHERE child.id = prev.prev_id
+                  AND child.parent_job_id = ANY($1)
                   AND child.status IN ('pending', 'scheduled')
                   AND child.dependencies_met IS NOT TRUE
                   -- any-mode: a live job_dependencies alternative can still
@@ -2391,7 +1823,7 @@ impl Scheduler {
                       )
                   )
                 RETURNING child.id, child.organization_id, child.queue_name,
-                          'parent_expired'::TEXT
+                          child.workflow_id, prev.old_status
                 "#,
             )
             .bind(&expired_ids)
@@ -2403,7 +1835,7 @@ impl Scheduler {
             // sweep, so their job.cancelled is dispatched with the parent's.
             // An any-join is cancelled only when no dependency outside this
             // delete can still complete.
-            let expired_dependents: Vec<(String, String, String, String)> = sqlx::query_as(
+            expired_dependents = sqlx::query_as(
                 r#"
                 UPDATE jobs child
                 SET status = 'cancelled',
@@ -2418,7 +1850,15 @@ impl Scheduler {
                     ),
                     completed_at = NOW(),
                     updated_at = NOW()
-                WHERE child.status IN ('pending', 'scheduled')
+                FROM (
+                    SELECT id AS prev_id, status AS old_status
+                    FROM jobs
+                    WHERE id IN (
+                        SELECT job_id FROM job_dependencies WHERE depends_on_job_id = ANY($1)
+                    )
+                ) prev
+                WHERE child.id = prev.prev_id
+                  AND child.status IN ('pending', 'scheduled')
                   AND child.dependencies_met IS NOT TRUE
                   AND EXISTS (
                       SELECT 1
@@ -2439,108 +1879,31 @@ impl Scheduler {
                       )
                   )
                 RETURNING child.id, child.organization_id, child.queue_name,
-                          'dependency_expired'::TEXT
+                          child.workflow_id, prev.old_status
                 "#,
             )
             .bind(&expired_ids)
             .fetch_all(&mut *tx)
             .await?;
-            expired_children.extend(expired_dependents);
-            record_cancelled(
-                &mut tx,
-                &expired_children,
-                |(id, ..)| id,
-                "A job it waits for expired before it completed",
-            )
-            .await?;
-
-            // Captured before the delete: the rows are gone afterwards, and a
-            // workflow with no jobs left never gets a status UPDATE.
-            let workflow_ids: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT workflow_id FROM jobs WHERE id = ANY($1) AND workflow_id IS NOT NULL",
-            )
-            .bind(&expired_ids)
-            .fetch_all(&mut *tx)
-            .await?;
+            for cancelled in [&expired_children, &expired_dependents] {
+                let reason = "A job it waits for expired before it completed";
+                record_cancelled(&mut tx, cancelled, reason).await?;
+            }
 
             expired_cleaned = sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
                 .bind(&expired_ids)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-
-            // The progress trigger is AFTER UPDATE OF status, so deleting the
-            // last open job never touches the workflow. The terminate sweep
-            // also skips a workflow whose other jobs are all completed (it
-            // requires a failed, dead-lettered or cancelled row). Finish every
-            // affected workflow that has nothing left to run, with the same
-            // status rule as update_workflow_progress. No rows left stays
-            // cancelled: every job was removed before it could complete.
-            let workflows_finished = sqlx::query(
-                r#"
-                UPDATE workflows w
-                SET
-                    completed_jobs = counts.completed::INT,
-                    failed_jobs = counts.failed::INT,
-                    -- A step the sweep deleted never ran, so a workflow with
-                    -- fewer rows than total_jobs did not complete.
-                    status = CASE
-                        WHEN counts.total = 0 THEN 'cancelled'
-                        WHEN counts.failed > 0 THEN 'failed'
-                        WHEN counts.cancelled > 0 OR counts.total < w.total_jobs THEN 'cancelled'
-                        ELSE 'completed'
-                    END,
-                    completed_at = COALESCE(w.completed_at, NOW())
-                FROM (
-                    SELECT
-                        w2.id,
-                        COUNT(j.id) AS total,
-                        COUNT(j.id) FILTER (
-                            WHERE j.status IN ('pending', 'scheduled', 'processing')
-                        ) AS active,
-                        COUNT(j.id) FILTER (WHERE j.status = 'completed') AS completed,
-                        COUNT(j.id) FILTER (
-                            WHERE j.status IN ('failed', 'deadletter')
-                        ) AS failed,
-                        COUNT(j.id) FILTER (WHERE j.status = 'cancelled') AS cancelled
-                    FROM workflows w2
-                    LEFT JOIN jobs j ON j.workflow_id = w2.id
-                    WHERE w2.id = ANY($1)
-                    GROUP BY w2.id
-                ) counts
-                WHERE w.id = counts.id
-                  AND w.status IN ('pending', 'running')
-                  AND counts.active = 0
-                "#,
-            )
-            .bind(&workflow_ids)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if workflows_finished > 0 {
-                debug!(
-                    count = workflows_finished,
-                    "Finished workflows whose last open job expired"
-                );
-            }
         }
         tx.commit().await?;
 
-        for (job_id, org_id, queue_name, reason) in &expired_children {
-            self.outgoing_webhooks.spawn_dispatch(
-                org_id.clone(),
-                "job.cancelled".to_string(),
-                job_id.clone(),
-                serde_json::json!({
-                    "job_id": job_id,
-                    "queue_name": queue_name,
-                    "status": "cancelled",
-                    "reason": reason,
-                }),
-            );
-        }
+        self.announce_cancelled(&expired_children, "parent_expired");
+        self.announce_cancelled(&expired_dependents, "dependency_expired");
 
+        // A workflow may have lost its last open step.
         if expired_cleaned > 0 {
+            self.close_finished_workflows().await?;
             debug!(
                 count = expired_cleaned,
                 "Cleaned up expired jobs (expires_at passed)"

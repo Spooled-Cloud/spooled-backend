@@ -9,11 +9,14 @@ mod organization;
 mod queue_config;
 mod schedule;
 mod serde_helpers;
+mod table_columns;
 mod webhook;
 mod worker;
 mod workflow;
 
 pub use serde_helpers::double_option;
+
+pub(crate) use table_columns::columns;
 
 pub use api_key::*;
 pub use job::*;

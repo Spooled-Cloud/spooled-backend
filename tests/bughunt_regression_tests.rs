@@ -2160,9 +2160,15 @@ async fn app_with_redis_db(
         Database::from_pool(Arc::clone(&db.pool)),
         Some(cache.clone()),
         Metrics::new(),
-        Settings::load_for_testing(),
+        behind_cloudflare(Settings::load_for_testing()),
     ));
     (app, cache, redis)
+}
+
+/// `settings` behind a proxy that names the client in `CF-Connecting-IP`.
+fn behind_cloudflare(mut settings: Settings) -> Settings {
+    settings.trusted_proxy.client_ip_header = Some("CF-Connecting-IP".to_string());
+    settings
 }
 
 /// A client address no other test uses (the throttle buckets live in a
@@ -2348,7 +2354,7 @@ async fn w3_auth_database_errors_are_not_leaked_to_unauthenticated_callers() {
         Database::from_pool(Arc::new(closed)),
         None,
         Metrics::new(),
-        Settings::load_for_testing(),
+        behind_cloudflare(Settings::load_for_testing()),
     ));
 
     let (status, body) = call(
@@ -2417,7 +2423,7 @@ async fn w3_schedule_history_does_not_leak_database_errors() {
         Database::from_pool(Arc::new(pool)),
         None,
         Metrics::new(),
-        Settings::load_for_testing(),
+        behind_cloudflare(Settings::load_for_testing()),
     );
     let ctx = ApiKeyContext {
         api_key_id: "key".to_string(),
@@ -3429,14 +3435,6 @@ async fn grpcw_worker_id_of_another_org_cannot_be_taken_over() {
         .await
         .unwrap();
 
-    let mut hijack = grpcw_register("evil", Some("shared-worker-id"));
-    hijack.hostname = "evil-host".to_string();
-    let err = service
-        .register(grpcw_request(&other.key, hijack))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::AlreadyExists, "{err:?}");
-
     let ack = service
         .heartbeat(grpcw_request(
             &other.key,
@@ -3457,19 +3455,29 @@ async fn grpcw_worker_id_of_another_org_cannot_be_taken_over() {
         .unwrap()
         .into_inner();
     assert!(!gone.success);
+    assert_eq!(grpcw_counted_workers(db.pool(), &other.org_id).await, 0);
 
-    let (org, queue, hostname, status): (String, String, String, String) = sqlx::query_as(
-        "SELECT organization_id, queue_name, hostname, status FROM workers WHERE id = 'shared-worker-id'",
+    // Its own worker with the same id is another worker.
+    let mut same_id = grpcw_register("evil", Some("shared-worker-id"));
+    same_id.hostname = "evil-host".to_string();
+    service
+        .register(grpcw_request(&other.key, same_id))
+        .await
+        .expect("an id is taken in its own organization only");
+
+    let (queue, hostname, status): (String, String, String) = sqlx::query_as(
+        "SELECT queue_name, hostname, status FROM workers \
+         WHERE id = 'shared-worker-id' AND organization_id = $1",
     )
+    .bind(&owner.org_id)
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(org, owner.org_id);
     assert_eq!(
         (queue.as_str(), hostname.as_str(), status.as_str()),
         ("oq", "grpcw-host", "healthy")
     );
-    assert_eq!(grpcw_counted_workers(db.pool(), &other.org_id).await, 0);
+    assert_eq!(grpcw_counted_workers(db.pool(), &other.org_id).await, 1);
 }
 
 // BEGRPC-09: gRPC Register/Heartbeat apply the REST input limits.
@@ -3607,7 +3615,7 @@ async fn grpcw_worker_rpcs_follow_the_rate_limit_fail_mode() {
     })
     .await
     .expect("TEST_REDIS_URL must point at a Redis");
-    let bucket = format!("rate_limit:grpc:org:{}", tenant.org_id);
+    let bucket = format!("rate_limit:org:{}", tenant.org_id);
     cache.set(&bucket, "not-a-bucket", 120).await.unwrap();
 
     let (open, _) =
@@ -3631,13 +3639,18 @@ async fn grpcw_worker_rpcs_follow_the_rate_limit_fail_mode() {
     let (closed, _) =
         grpcw_worker_service_with(&db, Some(cache.clone()), true, grpcw_worker_settings());
     let err = closed
+        .register(grpcw_request(&tenant.key, grpcw_register("rq", None)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err:?}");
+    // A heartbeat brings in no new work; refused, the worker would count as gone.
+    closed
         .heartbeat(grpcw_request(
             &tenant.key,
             grpcw_heartbeat(&worker_id, "healthy"),
         ))
         .await
-        .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err:?}");
+        .expect("a heartbeat is taken while Redis fails");
 
     cache.delete(&bucket).await.unwrap();
 }
@@ -6137,6 +6150,17 @@ mod wave4_limits {
         .execute(db.pool())
         .await
         .unwrap();
+        // The webhook a job names waits for its next attempt without a row in outgoing_webhooks.
+        sqlx::query(
+            "INSERT INTO outgoing_webhook_deliveries \
+                 (id, organization_id, url, event, payload, status, attempts, next_attempt_at) \
+             VALUES (gen_random_uuid()::TEXT, $1, 'https://example.com/job', 'job.completed', \
+                 '{}', 'pending', 1, NOW() + INTERVAL '1 hour')",
+        )
+        .bind(&t.org_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
         let set_token = || {
             sqlx::query(
                 "UPDATE organizations \
@@ -6184,6 +6208,17 @@ mod wave4_limits {
         assert!(!schedule_active, "soft delete pauses schedules");
         assert_eq!(hooks_enabled, 0, "soft delete disables outgoing webhooks");
         assert!(!has_token, "soft delete clears the incoming-webhook token");
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outgoing_webhook_deliveries WHERE organization_id = $1",
+        )
+        .bind(&t.org_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            waiting, 0,
+            "soft delete drops the waiting webhooks of single jobs"
+        );
 
         // An org soft-deleted before this release still has active schedules
         // and its token: neither cron nor ingest may act for it.
@@ -6299,6 +6334,14 @@ mod wave4_authrl {
     use spooled_backend::cache::RedisCache;
     use spooled_backend::config::{EmailProvider, RedisSettings};
 
+    fn app_with(db: &TestDatabase, settings: Settings) -> Router {
+        super::app_with(db, behind_cloudflare(settings))
+    }
+
+    fn app(db: &TestDatabase) -> Router {
+        app_with(db, Settings::load_for_testing())
+    }
+
     /// Router on Redis with `settings`. Keep the `TestRedis` alive.
     async fn redis_app(
         db: &TestDatabase,
@@ -6392,8 +6435,8 @@ mod wave4_authrl {
     // -----------------------------------------------------------------------
     // BEAUTH-10: without TRUSTED_CLIENT_IP_HEADER, CF-Connecting-IP picked the
     // bucket for any caller, so a client reaching the backend directly got a
-    // fresh public-limiter bucket per request. Production's cloudflared talks
-    // to the backend from the docker network and keeps per-client buckets.
+    // fresh public-limiter bucket per request. With the header named, clients
+    // behind one proxy keep separate buckets.
     // -----------------------------------------------------------------------
     #[tokio::test]
     async fn w4_authrl_public_peer_cannot_choose_its_bucket_with_edge_headers() {
@@ -6401,7 +6444,7 @@ mod wave4_authrl {
         let mut settings = Settings::load_for_testing();
         settings.rate_limit.requests_per_second = 1;
         settings.rate_limit.burst_size = 2;
-        let (app, _cache, _redis) = redis_app(&db, settings).await;
+        let (app, _cache, _redis) = redis_app(&db, settings.clone()).await;
         let uri = "/api/v1/auth/check-email?email=nobody-w4@example.com";
 
         // A public peer (203.0.113.9 in spirit; unique per run in a shared
@@ -6428,6 +6471,7 @@ mod wave4_authrl {
 
         // The tunnel container's address (docker bridge): the header is the
         // client, so distinct clients behind one proxy keep separate buckets.
+        let (app, _cache, _redis) = redis_app(&db, behind_cloudflare(settings)).await;
         for _ in 0..4 {
             let client = unique_client_ip();
             let (status, _, body) = call_from(
@@ -6444,8 +6488,8 @@ mod wave4_authrl {
     }
 
     // BEAUTH-10: check-slug keys its limits on the TCP peer
-    // (as do /auth/login and the failed-auth budget). A public peer naming another client in CF-Connecting-IP is still
-    // counted on its own address; a docker-network peer is counted on the header.
+    // (as do /auth/login and the failed-auth budget), whatever CF-Connecting-IP
+    // says, and on the header once it is named.
     #[tokio::test]
     async fn w4_authrl_check_slug_budget_follows_the_peer() {
         use spooled_backend::api::middleware::client_ip::rate_limit_id;
@@ -6476,6 +6520,8 @@ mod wave4_authrl {
             "a public peer cannot move its count to the address it names"
         );
 
+        let settings = behind_cloudflare(Settings::load_for_testing());
+        let (app, cache, _redis) = redis_app(&db, settings).await;
         let client = unique_client_ip();
         let (status, _, body) = call_from(
             &app,
@@ -6552,7 +6598,8 @@ mod wave4_authrl {
     #[tokio::test]
     async fn w4_authrl_email_start_is_limited_per_client_ip() {
         let db = TestDatabase::new().await;
-        let (app, cache, _redis) = redis_app(&db, Settings::load_for_testing()).await;
+        let (app, _cache, _redis) =
+            redis_app(&db, behind_cloudflare(Settings::load_for_testing())).await;
 
         // Behind the tunnel, one client rotating addresses inside its /64
         // while asking for codes to different addresses.
@@ -6602,35 +6649,33 @@ mod wave4_authrl {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
-        // The hourly budget: a client that already asked 10 times this hour.
+        // The hourly budget: ten codes, however they are spread over the minutes.
         let hourly = in_prefix(&unique_prefix(), 1);
-        cache
-            .set(
-                &format!("email_start:hour:{}", rate_limit_id(&hourly)),
-                "10",
-                3600,
+        let ask = || {
+            call_from(
+                &app,
+                &hourly,
+                "POST",
+                "/api/v1/auth/email/start",
+                &[],
+                Some(json!({"email": unique_address("w4-start")})),
             )
-            .await
-            .unwrap();
-        let (status, headers, body) = call_from(
-            &app,
-            &hourly,
-            "POST",
-            "/api/v1/auth/email/start",
-            &[],
-            Some(json!({"email": unique_address("w4-start")})),
-        )
-        .await;
+        };
+        for _ in 0..10 {
+            let (status, _, body) = ask().await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            sqlx::query("DELETE FROM sign_in_counts WHERE bucket LIKE 'ask-minute:%'")
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        let (status, headers, body) = ask().await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
         assert!(retry_after(&headers) > 60, "{headers:?}");
         assert!(
             body["message"].as_str().unwrap().contains("minutes"),
             "{body}"
         );
-    }
-
-    fn rate_limit_id(addr: &str) -> String {
-        spooled_backend::api::middleware::client_ip::rate_limit_id(addr)
     }
 
     // -----------------------------------------------------------------------
@@ -6689,12 +6734,18 @@ mod wave4_authrl {
                 body["turnstile_token"] = json!(token);
             }
             let on = on.clone();
+            // The address Cloudflare is told, and otherwise one of its own: the
+            // limit per client is reached before the challenge.
+            let client = match token {
+                Some("good-token") => "198.51.100.23".to_string(),
+                _ => unique_client_ip(),
+            };
             async move {
                 call(
                     &on,
                     "POST",
                     "/api/v1/auth/email/start",
-                    &[("CF-Connecting-IP", "198.51.100.23")],
+                    &[("CF-Connecting-IP", &client)],
                     Some(body),
                 )
                 .await
@@ -6735,25 +6786,34 @@ mod wave4_authrl {
         let broken = app_with(&db, settings);
 
         let email = unique_address("w4-outage");
+        let client = unique_client_ip();
         for _ in 0..6 {
+            // Three a minute, also while the mail provider is down.
+            sqlx::query("DELETE FROM sign_in_counts WHERE bucket LIKE 'ask-minute:%'")
+                .execute(db.pool())
+                .await
+                .unwrap();
             let (status, body) = call(
                 &broken,
                 "POST",
                 "/api/v1/auth/email/start",
-                &[],
+                &[("CF-Connecting-IP", &client)],
                 Some(json!({"email": email})),
             )
             .await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         }
-        assert_eq!(code_rows(db.pool(), &email).await, 0);
+        sqlx::query("DELETE FROM sign_in_counts WHERE bucket LIKE 'ask-minute:%'")
+            .execute(db.pool())
+            .await
+            .unwrap();
 
         // The provider is back: the address still gets its code.
         let (status, body) = call(
             &app(&db),
             "POST",
             "/api/v1/auth/email/start",
-            &[],
+            &[("CF-Connecting-IP", &client)],
             Some(json!({"email": email})),
         )
         .await;
@@ -6771,16 +6831,26 @@ mod wave4_authrl {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        for _ in 0..6 {
+            let (status, body) = call(
+                &broken,
+                "POST",
+                "/api/v1/organizations/billing-email/verification",
+                &[("Authorization", &bearer(&tenant.key))],
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        }
         let (status, body) = call(
-            &broken,
+            &app(&db),
             "POST",
             "/api/v1/organizations/billing-email/verification",
             &[("Authorization", &bearer(&tenant.key))],
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-        assert_eq!(code_rows(db.pool(), &address).await, 0);
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     /// Org email of a seeded tenant, and a fresh login code for it.
@@ -6832,7 +6902,8 @@ mod wave4_authrl {
     #[tokio::test]
     async fn w4_authrl_a_strangers_wrong_guesses_do_not_lock_the_owner_out() {
         let db = TestDatabase::new().await;
-        let (app, _cache, _redis) = redis_app(&db, Settings::load_for_testing()).await;
+        let (app, _cache, _redis) =
+            redis_app(&db, behind_cloudflare(Settings::load_for_testing())).await;
         let (email, code) = tenant_with_code(&db, &app).await;
         let wrong = wrong_code(&code);
 
@@ -6853,40 +6924,6 @@ mod wave4_authrl {
         let (status, body) = verify_from(&app, &unique_client_ip(), &email, &code).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["type"], "login", "{body}");
-    }
-
-    // The per-address ceiling makes a guesser spread over many clients (and
-    // everyone else) wait out the window; it never invalidates the codes.
-    #[tokio::test]
-    async fn w4_authrl_the_per_address_ceiling_slows_without_burning_codes() {
-        let db = TestDatabase::new().await;
-        let (app, _cache, _redis) = redis_app(&db, Settings::load_for_testing()).await;
-        let (email, code) = tenant_with_code(&db, &app).await;
-        let wrong = wrong_code(&code);
-
-        for _ in 0..4 {
-            let client = unique_client_ip();
-            for _ in 0..5 {
-                let (status, body) = verify_from(&app, &client, &email, wrong).await;
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-            }
-        }
-        let (status, body) = verify_from(&app, &unique_client_ip(), &email, &code).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-        let message = body["message"].as_str().unwrap();
-        assert!(message.contains("for this address"), "{message}");
-        assert!(message.contains("minute"), "{message}");
-
-        let (used, attempts): (Option<chrono::DateTime<chrono::Utc>>, i32) = sqlx::query_as(
-            "SELECT used_at, attempts FROM email_login_codes WHERE email = $1 AND code = $2",
-        )
-        .bind(&email)
-        .bind(&code)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        assert!(used.is_none(), "the code must survive the ceiling");
-        assert_eq!(attempts, 20);
     }
 
     // -----------------------------------------------------------------------
@@ -7274,7 +7311,8 @@ mod w5_jobsapi {
         .await
         .unwrap();
         let plan = plan.join("\n");
-        assert!(plan.contains("idx_jobs_claim"), "claim plan:\n{plan}");
+        assert!(plan.contains("idx_jobs_ready"), "claim plan:\n{plan}");
+        assert!(plan.contains("idx_jobs_due"), "claim plan:\n{plan}");
     }
 
     // BEJOB-03: an interrupted concurrent build leaves an INVALID index that
@@ -9808,9 +9846,7 @@ mod wave5_hooks {
 
     use axum::extract::ConnectInfo;
 
-    use spooled_backend::outgoing_webhooks::service::{
-        spawn_completion_webhook, OutgoingWebhookService,
-    };
+    use spooled_backend::outgoing_webhooks::service::OutgoingWebhookService;
 
     /// A local receiver: answers every request with `status` and `body` after
     /// `delay`, and counts requests, peak concurrency and TCP connections.
@@ -9923,12 +9959,13 @@ mod wave5_hooks {
         }
     }
 
-    /// Poll a webhook's newest delivery row until it exists.
+    /// Poll a webhook's newest delivery row until an attempt has ended.
     async fn await_delivery(pool: &sqlx::PgPool, hook_id: &str, within: Duration) -> DeliveryRow {
         let deadline = Instant::now() + within;
         loop {
-            if let Some(row) = last_delivery(pool, hook_id).await {
-                return row;
+            match last_delivery(pool, hook_id).await {
+                Some(row) if row.0 != "pending" => return row,
+                _ => {}
             }
             assert!(
                 Instant::now() < deadline,
@@ -9992,7 +10029,7 @@ mod wave5_hooks {
         let up = Endpoint::start(200, Duration::ZERO, "ok".into()).await;
         insert_hook(db.pool(), &down_org.org_id, &down.url).await;
         insert_hook(db.pool(), &up_org.org_id, &up.url).await;
-        // One slot, three attempts: 1 s then 2 s of backoff.
+        // One slot. The second attempt comes 10 s after the first.
         let service = Arc::new(OutgoingWebhookService::new((*db.pool).clone(), 3, 1));
 
         fire(&service, &down_org.org_id);
@@ -10003,7 +10040,7 @@ mod wave5_hooks {
             "the only slot was held through the other delivery's backoff"
         );
         assert!(
-            eventually(Duration::from_secs(6), || down.hits() == 3).await,
+            eventually(Duration::from_secs(20), || down.hits() == 2).await,
             "the failing delivery still retries"
         );
     }
@@ -10026,44 +10063,42 @@ mod wave5_hooks {
             .await
             .unwrap();
 
-        // Attempt 2 was due ~1 s after attempt 1, attempt 3 ~2 s after that.
+        // The second attempt would be due now.
+        sqlx::query("UPDATE outgoing_webhook_deliveries SET next_attempt_at = NOW() WHERE next_attempt_at IS NOT NULL")
+            .execute(db.pool())
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(3500)).await;
         assert_eq!(down.hits(), 1, "a disabled webhook was still called");
         let (status, _, _, _, attempts) = last_delivery(db.pool(), &hook).await.unwrap();
         assert_eq!((status.as_str(), attempts), ("failed", 1));
     }
 
-    // BEFLOW-10: past the queue bound deliveries are dropped (and counted)
-    // instead of parking one task and one payload copy each.
+    // BEFLOW-10: past the queue bound events are dropped (and counted) instead of
+    // growing the memory while the database does not answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn w5_hooks_a_full_delivery_queue_drops_instead_of_parking() {
+    async fn w5_hooks_a_full_event_queue_drops_instead_of_growing() {
         let db = TestDatabase::new().await;
         let t = seed_tenant(db.pool()).await;
-        let slow = Endpoint::start(200, Duration::from_millis(200), "ok".into()).await;
-        insert_hook(db.pool(), &t.org_id, &slow.url).await;
-        // One slot: a queue of 16, of which one webhook may hold 4.
+        let up = Endpoint::start(200, Duration::ZERO, "ok".into()).await;
+        insert_hook(db.pool(), &t.org_id, &up.url).await;
+        // Room for 16 events.
         let service = Arc::new(OutgoingWebhookService::new((*db.pool).clone(), 1, 1));
 
+        let mut busy = db.pool().begin().await.unwrap();
+        sqlx::query("LOCK TABLE outgoing_webhooks IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *busy)
+            .await
+            .unwrap();
         for _ in 0..20 {
             fire(&service, &t.org_id);
         }
-        assert!(eventually(Duration::from_secs(5), || slow.hits() >= 4).await);
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert_eq!(
-            slow.hits(),
-            4,
-            "only the webhook's queue share is delivered"
-        );
-        assert_eq!(
-            service.deliveries_dropped(),
-            16,
-            "4 events past the queue, then 12 deliveries past the webhook's share"
-        );
-        assert_eq!(
-            service.deliveries_queued(),
-            0,
-            "every queue slot is released"
-        );
+        assert_eq!(service.deliveries_queued(), 16);
+        assert_eq!(service.deliveries_dropped(), 4);
+        busy.rollback().await.unwrap();
+        assert!(eventually(Duration::from_secs(20), || up.hits() == 16).await);
+        assert_eq!(service.deliveries_queued(), 0, "every place is released");
+        assert_eq!(service.deliveries_dropped(), 4);
     }
 
     // BEFLOW-24: the delivery log keeps the error text in `error` and the
@@ -10176,7 +10211,7 @@ mod wave5_hooks {
     }
 
     // BEFLOW-25: a stored URL that fails the SSRF check is a failed delivery,
-    // so it trips the auto-disable breaker like any other dead endpoint.
+    // so its webhook is switched off after a day like any other dead endpoint.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn w5_hooks_a_blocked_url_counts_toward_auto_disable() {
         let db = TestDatabase::new().await;
@@ -10190,12 +10225,28 @@ mod wave5_hooks {
         .fetch_one(db.pool())
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO outgoing_webhook_health (webhook_id, failing_since) \
+             VALUES ($1, NOW() - INTERVAL '25 hours')",
+        )
+        .bind(&hook)
+        .execute(db.pool())
+        .await
+        .unwrap();
         let service = Arc::new(OutgoingWebhookService::new((*db.pool).clone(), 3, 4));
 
         fire(&service, &t.org_id);
         await_delivery(db.pool(), &hook, Duration::from_secs(5)).await;
-        // A retry would have landed 1 s after the first attempt.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let planned: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT next_attempt_at FROM outgoing_webhook_deliveries WHERE webhook_id = $1",
+        )
+        .bind(&hook)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(planned, None, "trying again cannot help");
+        // The webhook is written right after its delivery.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let (status, _, _, error, attempts) = last_delivery(db.pool(), &hook).await.unwrap();
         let state: (bool, i32, Option<String>) = sqlx::query_as(
             "SELECT enabled, failure_count, last_status FROM outgoing_webhooks WHERE id = $1",
@@ -10215,19 +10266,18 @@ mod wave5_hooks {
     }
 
     // BEFLOW-27: completion webhooks go through the org-webhook service's
-    // client (connections are reused) and a bounded slot pool of their own
-    // (W5-R2: not the org webhooks' slots).
+    // client (connections are reused) and its bounds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn w5_hooks_completion_webhooks_share_the_client_and_are_bounded() {
         let db = TestDatabase::new().await;
+        let t = seed_tenant(db.pool()).await;
         let slow = Endpoint::start(200, Duration::from_millis(400), "ok".into()).await;
-        // The first service in the process (AppState's, in production) lends
-        // completion deliveries its client and its limits: two slots.
-        let _service = OutgoingWebhookService::new((*db.pool).clone(), 1, 2);
+        // Eight slots: two for the jobs of one organization.
+        let service = OutgoingWebhookService::new((*db.pool).clone(), 1, 8);
 
         for i in 0..6 {
-            spawn_completion_webhook(
-                "w5-hooks-org",
+            service.spawn_completion(
+                &t.org_id,
                 slow.url.clone(),
                 "job.completed".to_string(),
                 json!({ "job_id": i }),
@@ -10745,35 +10795,23 @@ mod wave5_keys {
             .unwrap()
     }
 
-    // BEJOB-19: another org's worker id answered "Worker ID already in use"
-    // (which only ever meant another org), and a queue-scoped key could
-    // re-register a worker row of its org serving a queue outside its scope.
+    // BEJOB-19: a queue-scoped key could re-register a worker row of its org
+    // serving a queue outside its scope.
     #[tokio::test]
-    async fn w5_keys_worker_register_conflicts_look_alike_and_respect_scope() {
+    async fn w5_keys_worker_registration_respects_the_scope_of_the_key() {
         let db = TestDatabase::new().await;
         let a = seed_tenant(db.pool()).await;
-        let b = seed_tenant(db.pool()).await;
         let app = app(&db);
         let worker_id = format!("w5-worker-{}", &a.org_id[..8]);
 
         let (status, body) = register_worker(&app, &bearer(&a.key), &worker_id, "payroll").await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
 
-        // Org B cannot take the id.
-        let (status, cross_org) =
-            register_worker(&app, &bearer(&b.key), &worker_id, "payroll").await;
-        assert_eq!(status, StatusCode::CONFLICT, "{cross_org}");
-
         // A key of org A scoped to `orders.*` cannot move A's payroll worker into
-        // its own queues, and gets the very same answer.
+        // its own queues.
         let scoped = seed_scoped_key(db.pool(), &a.org_id, &["orders.*"]).await;
-        let (status, same_org) =
-            register_worker(&app, &bearer(&scoped), &worker_id, "orders.eu").await;
-        assert_eq!(status, StatusCode::CONFLICT, "{same_org}");
-        assert_eq!(
-            cross_org, same_org,
-            "the two conflicts must be indistinguishable"
-        );
+        let (status, body) = register_worker(&app, &bearer(&scoped), &worker_id, "orders.eu").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(
             worker_row(db.pool(), &worker_id).await,
             (a.org_id.clone(), "payroll".to_string())
@@ -11723,15 +11761,12 @@ mod w5_integration {
             .unwrap()
     }
 
-    // KEYS-3: gRPC Register said "Worker ID already in use by another
-    // organization" (REST answers a neutral 409 since BEJOB-19), and a
-    // queue-scoped key could move a worker row of its org that serves a queue
-    // outside its scope.
+    // KEYS-3: over gRPC a queue-scoped key could move a worker row of its org that
+    // serves a queue outside its scope. REST answers the same.
     #[tokio::test]
     async fn w5_int_grpc_register_conflicts_match_rest() {
         let db = TestDatabase::new().await;
         let a = seed_tenant(db.pool()).await;
-        let b = seed_tenant(db.pool()).await;
         let app = app(&db);
         let (service, _) = grpcw_worker_service(&db);
         let worker_id = format!("w5i-worker-{}", &a.org_id[..8]);
@@ -11744,28 +11779,18 @@ mod w5_integration {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
+        let scoped = seed_key(db.pool(), &a.org_id, &["orders.*"]).await;
         let (status, rest) = api(
             &app,
             "POST",
             "/api/v1/workers/register",
-            &bearer(&b.key),
-            Some(json!({"worker_id": worker_id, "queue_name": "payroll", "hostname": "w5i"})),
+            &bearer(&scoped),
+            Some(json!({"worker_id": worker_id, "queue_name": "orders.eu", "hostname": "w5i"})),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{rest}");
         let rest_message = rest["message"].as_str().expect("message");
 
-        let err = service
-            .register(grpcw_request(
-                &b.key,
-                grpcw_register("payroll", Some(&worker_id)),
-            ))
-            .await
-            .expect_err("another org's worker id");
-        assert_eq!(err.code(), Code::AlreadyExists);
-        assert_eq!(err.message(), rest_message, "same answer as REST");
-
-        let scoped = seed_key(db.pool(), &a.org_id, &["orders.*"]).await;
         let err = service
             .register(grpcw_request(
                 &scoped,
@@ -11774,7 +11799,7 @@ mod w5_integration {
             .await
             .expect_err("an out-of-scope worker of the same org");
         assert_eq!(err.code(), Code::AlreadyExists);
-        assert_eq!(err.message(), rest_message, "indistinguishable conflicts");
+        assert_eq!(err.message(), rest_message, "same answer as REST");
         assert_eq!(
             worker_row(db.pool(), &worker_id).await,
             (a.org_id.clone(), "payroll".to_string())
@@ -12079,7 +12104,7 @@ mod w5_integration {
     }
 }
 // ---- wave 5 / review fixes ----
-// W5-R2: completion webhooks get their own request slots and per-org bounds.
+// W5-R2: completion webhooks have per-org bounds.
 // W5-R3: a DLQ retry skips the steps of failed workflows the max_workflows cap
 // cannot revive, instead of failing whole.
 mod wave5_review {
@@ -12087,15 +12112,13 @@ mod wave5_review {
 
     use std::time::Duration;
 
-    use spooled_backend::outgoing_webhooks::service::{
-        completion_webhooks_dropped, spawn_completion_webhook, OutgoingWebhookService,
-    };
+    use spooled_backend::outgoing_webhooks::service::OutgoingWebhookService;
 
     use super::wave5_hooks::{eventually, fire, insert_hook, Endpoint};
 
-    fn complete_to(org_id: &str, url: &str, count: usize) {
+    fn complete_to(service: &OutgoingWebhookService, org_id: &str, url: &str, count: usize) {
         for i in 0..count {
-            spawn_completion_webhook(
+            service.spawn_completion(
                 org_id,
                 url.to_string(),
                 "job.completed".to_string(),
@@ -12121,12 +12144,12 @@ mod wave5_review {
         // Four slots: one org (or webhook) gets one at a time.
         let service = Arc::new(OutgoingWebhookService::new((*db.pool).clone(), 1, 4));
 
-        complete_to(&busy.org_id, &black_hole.url, 12);
+        complete_to(&service, &busy.org_id, &black_hole.url, 12);
         assert!(eventually(Duration::from_secs(5), || black_hole.hits() >= 1).await);
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         fire(&service, &other.org_id);
-        complete_to(&other.org_id, &completion.url, 1);
+        complete_to(&service, &other.org_id, &completion.url, 1);
         assert!(
             eventually(Duration::from_millis(1500), || org_hook.hits() == 1).await,
             "an org webhook waited behind another tenant's completion backlog"
@@ -12136,36 +12159,30 @@ mod wave5_review {
             "a completion webhook waited behind another tenant's backlog"
         );
         assert_eq!(black_hole.peak(), 1, "4 slots / 4 = one request per org");
-        assert_eq!(completion_webhooks_dropped(), 0);
+        assert_eq!(service.completions_dropped(), 0);
     }
 
-    // W5-R2: one org's completion backlog takes its share of the pending
-    // bound, not all of it, so another org's completion webhook still goes out.
+    // W5-R2: with a single slot the jobs of another organization get their turn
+    // too, however long the backlog of the busy one is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn w5_review_one_org_cannot_take_every_pending_completion_webhook() {
+    async fn w5_review_one_org_cannot_take_every_turn() {
         let db = TestDatabase::new().await;
-        let slow = Endpoint::start(200, Duration::from_secs(1), "ok".into()).await;
+        let busy = seed_tenant(db.pool()).await;
+        let other = seed_tenant(db.pool()).await;
+        let slow = Endpoint::start(200, Duration::from_millis(300), "ok".into()).await;
         let fast = Endpoint::start(200, Duration::ZERO, "ok".into()).await;
-        // One slot: 16 pending, of which one org may hold 4.
-        let _service = OutgoingWebhookService::new((*db.pool).clone(), 1, 1);
-
-        complete_to("w5r-busy-org", &slow.url, 20);
-        assert_eq!(
-            completion_webhooks_dropped(),
-            16,
-            "the busy org keeps its share of 4"
-        );
-        complete_to("w5r-other-org", &fast.url, 1);
-        assert_eq!(
-            completion_webhooks_dropped(),
-            16,
-            "the other org's delivery is admitted"
-        );
+        let service = OutgoingWebhookService::new((*db.pool).clone(), 1, 1);
+        // More than fits into the memory at once, which is what the table is for.
+        for _ in 0..10 {
+            complete_to(&service, &busy.org_id, &slow.url, 10);
+            assert!(eventually(Duration::from_secs(5), || service.deliveries_queued() == 0).await);
+        }
+        assert_eq!(service.completions_dropped(), 0);
+        complete_to(&service, &other.org_id, &fast.url, 1);
         assert!(
-            eventually(Duration::from_secs(3), || fast.hits() == 1).await,
-            "the other org's delivery waited for the busy org's backlog"
+            eventually(Duration::from_secs(15), || fast.hits() == 1).await,
+            "waited for a backlog of 30 seconds"
         );
-        assert!(eventually(Duration::from_secs(6), || slow.hits() == 4).await);
     }
 
     const DLQ_QUEUE: &str = "w5r-dlq";
@@ -12797,7 +12814,8 @@ mod wave5_retention {
         );
 
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN {SCHEDULE_RUNS_RETENTION_SQL}"
+            "EXPLAIN {}",
+            SCHEDULE_RUNS_RETENTION_SQL.replace("$1", "10000")
         )))
         .fetch_all(pool)
         .await

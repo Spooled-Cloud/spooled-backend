@@ -8,7 +8,7 @@
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{MatchedPath, State},
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -218,9 +218,8 @@ fn rate_limit_unavailable_response(retry_after_secs: u64) -> Response {
 /// The User-Agent fallback was also removed: it is client-controlled too, so it
 /// provided the same bypass one step down.
 ///
-/// The TCP peer decides whether the default edge headers are believed at all
-/// (a client reaching the backend directly could otherwise name its own bucket
-/// with `CF-Connecting-IP`), and an IPv6 caller is keyed on its /64.
+/// Without a configured header the TCP peer is the client, and an IPv6 caller is
+/// keyed on its /64.
 fn extract_client_id(request: &Request<Body>, settings: &TrustedProxySettings) -> String {
     let peer = peer_addr(request.extensions());
     format!(
@@ -236,6 +235,19 @@ fn extract_client_id(request: &Request<Body>, settings: &TrustedProxySettings) -
 /// place would silently miss the others.
 pub fn org_rate_limits_key(org_id: &str) -> String {
     format!("org_rate_limits:{}", org_id)
+}
+
+/// Redis key of an API key's requests per minute.
+///
+/// REST and gRPC count in the same window, and in the same bucket of
+/// [`org_bucket_key`]: with one each, whoever used both had twice the limit.
+pub fn api_key_window_key(api_key_id: &str) -> String {
+    format!("rate_limit:api_key:{}", api_key_id)
+}
+
+/// Redis key of an org's token bucket (the plan's requests per second and burst).
+pub fn org_bucket_key(org_id: &str) -> String {
+    format!("rate_limit:org:{}", org_id)
 }
 
 /// Drop an org's cached plan limits.
@@ -287,6 +299,31 @@ async fn get_org_rate_limits(state: &AppState, org_id: &str) -> Result<OrgRateLi
     Ok(out)
 }
 
+/// Routes that are answered while Redis is down, also with `RATE_LIMIT_FAIL_CLOSED`.
+///
+/// That setting refuses what cannot be counted. These bring in no new work: a
+/// worker reports on a job it holds already, and Stripe on a payment that was made.
+/// Refused, a finished job runs a second time when its lease ends.
+const ANSWERED_WITHOUT_REDIS: &[&str] = &[
+    "/jobs/{id}/complete",
+    "/jobs/{id}/fail",
+    "/jobs/{id}/heartbeat",
+    "/jobs/{id}/release",
+    "/workers/{id}/heartbeat",
+    "/billing/webhook",
+];
+
+fn is_answered_without_redis(request: &Request<Body>) -> bool {
+    request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|route| {
+            ANSWERED_WITHOUT_REDIS
+                .iter()
+                .any(|path| route.as_str().strip_prefix("/api/v1") == Some(path))
+        })
+}
+
 /// Plan-aware rate limiting middleware.
 ///
 /// Apply this **after auth** on protected routes so we can use ApiKeyContext.
@@ -295,7 +332,8 @@ pub async fn plan_rate_limit_middleware(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let fail_closed = state.settings.rate_limit.fail_closed_on_redis_error;
+    let fail_closed = state.settings.rate_limit.fail_closed_on_redis_error
+        && !is_answered_without_redis(&request);
 
     // If Redis isn't configured: self-host default allows; SaaS fail-closed denies.
     let Some(ref cache) = state.cache else {
@@ -327,7 +365,7 @@ pub async fn plan_rate_limit_middleware(
         let mut key_headers: Option<RateLimitHeaders> = None;
         if let Some(per_minute) = ctx.rate_limit {
             let key_limit = per_minute.max(1) as u32;
-            let key = format!("rate_limit:api_key:{}", ctx.api_key_id);
+            let key = api_key_window_key(&ctx.api_key_id);
             match cache.check_rate_limit(&key, key_limit, 60).await {
                 Ok(result) => {
                     let headers =
@@ -364,7 +402,7 @@ pub async fn plan_rate_limit_middleware(
 
         // 2) Org-level token bucket (plan rps/burst). Skipped when the key
         // window already refused, so that refusal does not spend an org token.
-        let org_key = format!("rate_limit:org:{}", ctx.organization_id);
+        let org_key = org_bucket_key(&ctx.organization_id);
         match cache
             .check_token_bucket(&org_key, org_limits.rps, org_limits.burst)
             .await

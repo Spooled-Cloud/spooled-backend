@@ -26,23 +26,25 @@ PostgreSQL connections are expensive (each uses ~5-10MB RAM). PgBouncer provides
 
 ### Configuration
 
-The docker-compose stack includes PgBouncer with these defaults:
+The development stack (`docker-compose.yml`) runs PgBouncer with these settings; its image reads them
+without a `PGBOUNCER_` prefix. The Kubernetes manifests use the same image with a larger pool
+(`k8s/base/pgbouncer.yaml`). `docker-compose.prod.yml` has no pooler.
 
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `PGBOUNCER_POOL_MODE` | `transaction` | Pool connections per transaction (recommended) |
-| `PGBOUNCER_MAX_CLIENT_CONN` | `1000` | Max client connections to PgBouncer |
-| `PGBOUNCER_DEFAULT_POOL_SIZE` | `50` | Connections per database/user |
-| `PGBOUNCER_MIN_POOL_SIZE` | `10` | Minimum idle connections |
-| `PGBOUNCER_RESERVE_POOL_SIZE` | `10` | Extra connections for burst |
+| Variable | Value | Description |
+|----------|-------|-------------|
+| `POOL_MODE` | `transaction` | Pool connections per transaction (recommended) |
+| `MAX_CLIENT_CONN` | `1000` | Max client connections to PgBouncer |
+| `DEFAULT_POOL_SIZE` | `25` | Connections per database/user |
+| `RESERVE_POOL_SIZE` | `5` | Extra connections for bursts |
+| `MAX_PREPARED_STATEMENTS` | `200` | Needed in transaction mode: the server uses prepared statements |
 
 ### Application Configuration
 
 ```bash
 # Use PgBouncer for application connections
-DATABASE_URL=postgres://user:pass@pgbouncer:6432/spooled
+DATABASE_URL=postgres://user:pass@pgbouncer:5432/spooled
 
-# Use direct connection for migrations (prepared statements)
+# Use a direct connection for migrations: an index build can take longer than the pooler's timeouts
 DATABASE_DIRECT_URL=postgres://user:pass@postgres:5432/spooled
 ```
 
@@ -52,29 +54,56 @@ DATABASE_DIRECT_URL=postgres://user:pass@postgres:5432/spooled
 
 ### Global Rate Limits
 
-Configure via environment variables:
+These two size the limiter of unauthenticated public routes. Authenticated requests are limited by the
+organization's plan (below).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RATE_LIMIT_REQUESTS_PER_SECOND` | `100` | Global requests per second per client |
+| `RATE_LIMIT_REQUESTS_PER_SECOND` | `100` | Public routes: requests per second per client |
 | `RATE_LIMIT_BURST_SIZE` | `200` | Burst capacity for sudden traffic |
-| `RATE_LIMIT_FAIL_CLOSED` | `false` | `true` rejects requests (and gRPC calls) while Redis cannot answer, instead of letting them through. Set it on a hosted service |
+| `RATE_LIMIT_FAIL_CLOSED` | `true` with `REDIS_URL` outside development, else `false` | `true` refuses requests (`429`, gRPC `RESOURCE_EXHAUSTED`) while Redis cannot answer, instead of letting them through without a limit. Set `false` on a private install that should rather go on without limits (default up to 0.1.133) |
+
+**While Redis is down** and `RATE_LIMIT_FAIL_CLOSED` is `true`, new work is refused with a `429` and
+`Retry-After: 5`: enqueues, claims, inbound webhooks, reads, the dashboard and the admin API.
+`/health/ready` stays `200`, so a load balancer does not take the server out. What only reports on work
+that was taken before is answered as usual: `complete`, `fail`, `release` and `heartbeat` of a job, the heartbeat of a
+worker (REST and gRPC), and the events Stripe sends to `/api/v1/billing/webhook`. Otherwise every job that
+is running when Redis fails would lose its lease and run a second time.
 
 ### Per-Client Rate Limiting
 
 Rate limits are tracked per client:
 - **Organization**: authenticated routes share one token bucket per organization, sized by the plan
-  (requests per second and burst; see [API Reference > Rate Limits](./api-usage.md#rate-limits))
+  (requests per second and burst; see [API Reference > Rate Limits](./api-usage.md#rate-limits)).
+  REST and gRPC calls count in the same bucket, and in the same window of a key
 - **API Key**: an optional per-key `rate_limit` in requests per **minute**, checked first, then the
   organization bucket (a request the key refuses spends no organization token; it can only lower the limit)
 - **IP Address**: See [Client IP Resolution](#client-ip-resolution) below. It also keys the
-  failed-auth budget, `check-email`, `check-slug` and the email-login throttles
-  (`POST /auth/email/start`: 3 per minute and 10 per hour per client; `POST /auth/email/verify`:
-  5 guesses per 10 minutes per address and client, plus 20 per address from all clients).
+  failed-auth budget, `check-email`, `check-slug` and the limits on signing in by email
+  (see below).
   An IPv6 client counts as its whole /64.
 - There is no User-Agent fallback: an unidentified caller is keyed on its TCP peer address.
 
-Throttled email-login routes answer `429 RATE_LIMIT_EXCEEDED` with a `Retry-After` header.
+**Signing in by email** has limits of its own. They are counted in Postgres (table `sign_in_counts`),
+so they hold without Redis and over all servers, and `RATE_LIMIT_FAIL_CLOSED` does not concern them.
+Over a limit the answer is `429 RATE_LIMIT_EXCEEDED` with `Retry-After`.
+
+| Limit | Counted per |
+|---|---|
+| 3 codes a minute, 10 an hour (`POST /auth/email/start`) | client |
+| 5 codes an hour for the same address | client and address |
+| 5 wrong codes, 5 more with each new mail, at most 10 an hour (`POST /auth/email/verify`) | client and address |
+| 20 mails an hour; after that asking keeps the mailed code valid and sends nothing | address |
+| 40 wrong codes an hour, 120 as long as a client is at its first two | address, over all clients that did not sign in with it in the last 90 days |
+| 120 wrong codes; asking again makes a new code then | code, over the same clients |
+| 5 billing-email codes an hour (`POST /organizations/billing-email/verification`) | organization |
+| 10 billing-email codes an hour | client |
+| 50 wrong billing-email codes an hour | address |
+
+One code is valid per address, and asking again mails the same one. So a stranger who asks for codes
+or types wrong ones for somebody else's address takes nothing away from its owner. Only the last limit
+on wrong codes can stop an owner, for up to an hour, and only when more than 40 networks guess at the
+address and the owner uses a network that never signed in with it before; an API key still works then.
 
 Authenticated REST responses that went through the organization or key limiter also carry
 `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (a Unix time in seconds) and
@@ -87,40 +116,37 @@ Redis calls as before (the token-bucket script now also returns the time to the 
 
 ### Client IP Resolution
 
-For unauthenticated traffic the limiter buckets by client IP, so where that IP comes from
-decides whether the limiter works at all. The server sees the TCP peer of every request and
-resolves the client in this order:
+For unauthenticated traffic the limiter buckets by client IP, and so do the limits on signing in.
+**Behind a proxy you have to name the header that carries it.** The address of a client is:
 
-1. `TRUSTED_CLIENT_IP_HEADER`, if you set it (e.g. `CF-Connecting-IP`). It is believed from
-   **any** peer: you are telling Spooled that a proxy of yours always sets it. If the header
-   is missing on a request, the steps below still apply (and the built-in edge headers of step
-   2 are not consulted), ending at the peer address.
-2. Otherwise the built-in edge headers, `CF-Connecting-IP` then `X-Real-IP`, but **only when the
-   TCP peer is a loopback, private (RFC 1918), link-local or IPv6 unique-local address**, i.e.
-   a proxy on the same host or network. Production's Cloudflare Tunnel connects from the docker
-   network, so it needs no configuration. A caller that reaches the backend from any other
-   address cannot choose its bucket with these headers.
-3. `X-Forwarded-For`, read from the **right**, skipping `TRUSTED_PROXY_HOPS` entries.
-4. The socket peer address.
+1. The header named by `TRUSTED_CLIENT_IP_HEADER`, whoever the request comes from.
+2. The entry of `X-Forwarded-For` that the outermost of your `TRUSTED_PROXY_HOPS` proxies wrote,
+   counted from the **right**.
+3. The address of the connection.
 
-An IPv6 address is reduced to its /64 (an IPv4-mapped address to plain IPv4) before it is used
-as a rate-limit key, because one subscriber is usually handed a whole /64.
+Nothing is guessed: without a setting no header is read, and behind a proxy all clients then share
+the proxy's address, that is one rate limit and one limit on sign-in codes. (Up to 0.1.133
+`CF-Connecting-IP` and `X-Real-IP` were read by default from a proxy in a private network. Most
+proxies pass the first one on as the client sent it, so a client could choose its own limits.) The
+server writes a warning when it sees such a header from a private address and none is named.
 
-Production logs one warning at boot while `TRUSTED_CLIENT_IP_HEADER` is unset. If your proxy
-reaches the backend from a **public** address, step 2 does not apply and every caller would share
-that proxy's one bucket: set `TRUSTED_CLIENT_IP_HEADER` (`CF-Connecting-IP` behind Cloudflare,
-`X-Real-IP` behind nginx). Setting `TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP` is also safe on the
-production stack, where the backend port is not published.
+| In front of the backend | Setting | Why |
+|---|---|---|
+| Nothing, clients connect directly | none | the connection is the client |
+| Cloudflare, also through `cloudflared` | `TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP` | Cloudflare writes it on every request |
+| nginx | `TRUSTED_CLIENT_IP_HEADER=X-Real-IP` | only with `proxy_set_header X-Real-IP $remote_addr;` in the `location`: without that line nginx passes on what the client sent |
+| Traefik | `TRUSTED_CLIENT_IP_HEADER=X-Real-IP` | Traefik replaces it unless the caller is listed in `forwardedHeaders.trustedIPs`, or `forwardedHeaders.insecure` is on |
+| Kubernetes with ingress-nginx or Traefik | `TRUSTED_CLIENT_IP_HEADER=X-Real-IP` | the shipped `spooled-config` sets it |
+| Cloudflare, then nginx, Traefik or an ingress | `TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP` | `X-Real-IP` holds Cloudflare's address there. The inner proxy must accept connections from Cloudflare only |
+| A proxy that only appends to `X-Forwarded-For` | `TRUSTED_PROXY_HOPS=1` | the number of **your own** proxies that append; its leftmost entry is whatever the caller sent |
 
-`X-Forwarded-For` is **not** consulted unless you set `TRUSTED_PROXY_HOPS`, and the default
-is `0`. Every proxy appends to that header, so its leftmost entry is whatever the caller
-sent: trusting it lets a caller mint a fresh rate-limit bucket per request, which removes
-the limiter rather than degrading it. Count only the hops **your own** proxies add — `1`
-behind a single reverse proxy, `2` behind e.g. Cloudflare → nginx.
+Name only a header that your proxy overwrites on every request, and let nobody reach the backend
+around the proxy: the named header is believed from every connection. A value that is no address is
+ignored. An IPv6 address is reduced to its /64 (an IPv4-mapped address to plain IPv4), because one
+subscriber is usually handed a whole /64.
 
-If you run behind a proxy that sets neither `CF-Connecting-IP` nor `X-Real-IP` and you
-leave `TRUSTED_PROXY_HOPS` at `0`, every request arrives with the proxy's address and all
-unauthenticated traffic shares one bucket. Set one of the two variables.
+To check it, call `GET /api/v1/auth/check-email?email=a@example.com` eleven times within a minute from
+one client: the eleventh is a `429`, and a second client in another network still gets a `200`.
 
 ### Request Size Limits
 
@@ -178,19 +204,12 @@ pool connection for as long as it runs. The job-type search (`job_type`, `q`) re
 
 ## Redis Configuration
 
-### Fallback Polling
+### Jobs without Redis
 
-When Redis is unavailable, workers use fallback polling:
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `WORKER_FALLBACK_POLL_INTERVAL_SECS` | `5` | Database poll interval when Redis is down |
-
-**How it works:**
-1. Workers subscribe to Redis pub/sub channel `org:{org_id}:queue:{name}`
-2. When jobs are enqueued, a notification is published
-3. If Redis is unavailable, workers poll the database directly
-4. Fallback polling ensures no jobs are missed
+Workers find their jobs by asking for them (`POST /jobs/claim`, gRPC `Dequeue`), and `StreamJobs` looks
+into the database once a second. Redis has no part in that: when it is down, jobs run as before, and only
+the realtime events are lost. `WORKER_FALLBACK_POLL_INTERVAL_SECS` no longer changes anything; it may
+stay in a configuration.
 
 ### Redis Tuning
 
@@ -208,7 +227,7 @@ appendfsync everysec
 
 > **Warning: the live `jobs` table is not partitioned, and nothing in Spooled reads or writes
 > `jobs_partitioned`.** Migration `20241209000009_partitioned_jobs.sql` creates that second,
-> empty table as scaffolding, and the helpers below manage only it. Do **not** follow the
+> empty table as scaffolding. Do **not** follow the
 > "swap tables" notes at the end of that migration (`ALTER TABLE jobs RENAME TO jobs_legacy;
 > ALTER TABLE jobs_partitioned RENAME TO jobs;`) on a deployment you care about:
 >
@@ -229,69 +248,50 @@ appendfsync everysec
 >   workflow progress, dependent-job release and the worker counters rely on.
 >
 > Partitioning the live table would need a purpose-built migration, planned and tested against a
-> copy of production data; it is deferred (BEJOB-17). The functions
-> below are safe to leave alone: `maintain_jobs_partitions()` only drops partitions of the
-> unused table.
-
-### Monthly Partitioning
-
-These helpers create and maintain monthly partitions of `jobs_partitioned` (by `created_at`),
-the unused table described above:
-
-```sql
--- View partition health
-SELECT * FROM check_partition_health();
-
--- Manually create partition for next month
-SELECT create_jobs_partition_for_month(CURRENT_DATE + INTERVAL '1 month');
-
--- Run full maintenance
-CALL maintain_jobs_partitions();
-```
-
-### Partition Maintenance
-
-Run daily via cron or pg_cron:
-
-```bash
-# Using external script
-./scripts/partition_maintenance.sh
-
-# Using pg_cron (in PostgreSQL)
-SELECT cron.schedule('maintain-partitions', '0 2 * * *', 'CALL maintain_jobs_partitions()');
-```
-
-### Retention Policy
-
-Default retention: **6 months**
-
-To change retention, modify `maintain_jobs_partitions()`:
-
-```sql
--- Change from 6 to 12 months
-retention_months INT := 12;
-```
+> copy of production data; it is deferred (BEJOB-17). There is nothing to schedule or maintain.
 
 ### Data Retention Sweeps
 
-The scheduler removes old data every 5 minutes, per organization, using the plan's retention
-(`custom_limits.job_retention_days` / `history_retention_days` override it):
+The scheduler removes old data every 5 minutes, per organization, using the plan's retention. The days
+below are the built-in ones. `SPOOLED_PLAN_<TIER>_JOB_RETENTION_DAYS` and
+`SPOOLED_PLAN_<TIER>_HISTORY_RETENTION_DAYS` change them for a plan, and
+`custom_limits.job_retention_days` / `history_retention_days` for one organization. The server logs the
+days in force at its start (`Finished data is deleted after this time`):
 
 | Data | Retention | Notes |
 |------|-----------|-------|
-| Completed and cancelled jobs | Job retention (Free 3 days, Starter 14, Pro 30, Enterprise 90) | A cancelled step of a workflow that still exists is kept |
+| Completed and cancelled jobs | Job retention (Free 3 days, Starter 14, Pro 30, Enterprise 90) | A step of a workflow that still exists is kept, and goes with it |
 | Failed and dead-lettered jobs, and their `dead_letter_queue` rows | Job retention | Kept while a pending, scheduled or processing job waits on them, and while their workflow exists (a failed workflow stays retryable until it is purged) |
 | Jobs that did not start before their `expires_at` | None: removed on the next pass | A job that already ran and waits for a retry is dead-lettered instead |
 | Workflows | Job retention, after they finish | Their steps are removed in the same pass |
 | `schedule_runs`, job history, delivery history | History retention (Free 1 day, Starter 7, Pro 30, Enterprise 90) | |
 | Workers | 7 days after going `offline` | Kept while a job is still assigned to them |
 
-Each statement is a bounded batch (5,000 jobs, 10,000 rows of the other kinds), so a backlog (a
-plan downgrade, a lowered override, the first passes after upgrading to 0.1.121) is worked off over
-several passes rather than in one long statement; the scheduler loop also fires cron schedules
-and recovers leases, so no statement may hold it for long. Rows another transaction holds, or that
+Each statement is a bounded batch (5,000 jobs, 10,000 rows of the other kinds) and is repeated for up to
+20 seconds while there is more, beginning with another organization each time. A backlog (a plan
+downgrade, a lowered override) is worked off in several short transactions, over several passes if it
+takes longer. Rows another transaction holds, or that
 a retry just changed, are skipped and picked up on a later pass. Deleted rows leave free space
 for reuse; the table files shrink only after `VACUUM FULL` or `pg_repack`.
+
+---
+
+## Checks that were left out
+
+Migrations add checks to `workflows`, `schedule_runs`, `schedules` and `jobs`. A row that does not fit, because
+somebody changed it by hand, does not stop the start: the check is left out, or applies to new and changed rows
+only, and every start logs `Some checks of the database do not apply` with their names. This shows them:
+
+```sql
+SELECT name, c.convalidated
+FROM unnest(ARRAY['workflows_status_check', 'schedule_runs_status_check',
+                  'schedules_job_values_check', 'jobs_dependency_mode_check']) AS name
+LEFT JOIN pg_constraint c ON c.conname = name
+WHERE c.convalidated IS NOT TRUE;
+```
+
+Correct the rows, then add the check with the `ALTER TABLE` of its migration (`migrations/202612251100*.sql` to
+`202612251103*.sql`), and run `ALTER TABLE <table> VALIDATE CONSTRAINT <name>;`.
 
 ---
 
@@ -340,16 +340,17 @@ VACUUM FULL jobs;
 
 | Metric | Description | Alert Threshold |
 |--------|-------------|-----------------|
-| `spooled_job_max_age_seconds` | Oldest pending job | > 300s warning, > 900s critical |
+| `spooled_job_max_age_seconds` | How long the oldest job has waited that a worker could take now; 0 when none waits. Delayed jobs count from the time they are due, workflow steps from their release; blocked jobs and paused queues do not count | > 300s warning, > 900s critical |
 | `spooled_jobs_pending` | Queue depth | Growing trend |
+| `spooled_pending_deletion_age_seconds` | How long the oldest deletion of a large queue or organization has been under way (`pending_deletions`); 0 when there is none | > 3600 warning: it fails again and again, see the log line `A deletion stopped` |
 | `spooled_workers_healthy` | Healthy workers | == 0 critical |
 | `spooled_jobs_deadlettered_total` | DLQ rate | > 5 in 15 min |
 | `spooled_api_request_duration_seconds` | API latency | p99 > 1s |
 | `spooled_database_connections_active` / `spooled_database_connections_max` | Pool usage | > 80% warning, > 95% critical |
-| `spooled_outgoing_webhook_deliveries_dropped_total` | Org webhook events dropped because the delivery queue (or one webhook's share) was full | Any increase |
-| `spooled_outgoing_webhook_queue_depth` | Org webhook events and deliveries queued and not resolved yet | Close to 16 x `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` (1,024 by default) |
-| `spooled_outgoing_webhook_deliveries_in_flight` | Org webhook requests in flight | At `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` for long |
-| `spooled_completion_webhooks_dropped_total` | Per-job completion webhooks dropped because their queue was full | Any increase |
+| `spooled_outgoing_webhook_deliveries_dropped_total` | Org webhook events that were not stored: too many at once, 10,000 deliveries of the webhook waiting, or a database error | Any increase |
+| `spooled_outgoing_webhook_queue_depth` | Webhook events in memory, on their way into the database. What waits there to be sent: `SELECT count(*) FROM outgoing_webhook_deliveries WHERE next_attempt_at IS NOT NULL` | Close to 16 x `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` (1,024 by default) |
+| `spooled_outgoing_webhook_deliveries_in_flight` | Webhook requests in flight | At `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` for long |
+| `spooled_completion_webhooks_dropped_total` | The same for the completion webhooks of jobs | Any increase |
 
 `spooled_api_requests_total{method,route,status}` and `spooled_api_request_duration_seconds{method,route}` use the matched route template (`unmatched` for 404s) and a status class (`2xx`, `4xx`, ...). There is no Redis metric.
 
@@ -357,7 +358,7 @@ VACUUM FULL jobs;
 
 - `GET /health` answers `503` (same JSON body) while the database is down, so `curl -f` healthchecks fail. A Redis outage, a stopped gRPC server or a stalled scheduler keep `200` and show as `"cache": false`, `"grpc": false` or `"scheduler": false` with `"status": "degraded"`. `/health/live` and `/health/ready` are unchanged.
 - The process exits non-zero (so `restart: unless-stopped` or the orchestrator restarts it) when the gRPC port is busy or the gRPC TLS certificate or key is bad, and when the gRPC server, the scheduler or the metrics server stops. A `METRICS_PORT` that cannot be bound therefore causes a restart loop.
-- On SIGTERM the gRPC health status turns `NOT_SERVING`, in-flight gRPC calls get up to 10 s while HTTP drains, and the whole shutdown is bounded by 30 s before jobs held by the instance are released and the database pool is closed. Give the container at least 40 s: `docker-compose.prod.yml` sets `stop_grace_period: 40s`; the Kubernetes base manifest sets `terminationGracePeriodSeconds: 40` (raise both together if you lengthen the shutdown).
+- On SIGTERM realtime streams and job streams end at once and their clients connect again (WebSocket close code `1001`, gRPC `UNAVAILABLE`); no job stream claims another job. The gRPC health status turns `NOT_SERVING`, in-flight gRPC calls get up to 10 s while HTTP drains, and the whole shutdown is bounded by 30 s before the database pool is closed. Give the container at least 40 s: `docker-compose.prod.yml` sets `stop_grace_period: 40s`; the Kubernetes base manifest sets `terminationGracePeriodSeconds: 40` (raise both together if you lengthen the shutdown).
 - gRPC health (`grpc.health.v1`, whole server and each service) follows database reachability, checked every 10 s. Redis state is deliberately not part of it.
 - Every Redis call is capped at 500 ms, so a stalled Redis degrades features (rate limiting, session revocation, API-key cache) instead of stalling requests. See the [Redis runbook](./runbooks/redis-unavailable.md).
 
@@ -389,7 +390,18 @@ Panels include:
 
 ### Alertmanager Configuration
 
-Alertmanager handles alert routing and notifications. Configuration: `docker/alertmanager/alertmanager.yml`
+No compose file starts an Alertmanager: firing alerts show in Prometheus under `/alerts` and
+nothing sends them anywhere. To be notified, run [Alertmanager](https://prometheus.io/docs/alerting/latest/configuration/)
+with your own receivers and add it to the Prometheus configuration:
+
+```yaml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+```
+
+The table is a suggestion for its routes.
 
 #### Alert Severity Levels
 
@@ -506,12 +518,23 @@ method (SEPA, ACH) is never linked to its organization.
 A paid plan is bought through `POST /api/v1/billing/checkout`, which creates a Checkout Session
 bound to the authenticated organization. Only such a session is trusted to say which
 organization paid. A legacy Payment Link checkout (organization named by a `client_reference_id`
-anyone can edit) links only an organization with no live subscription whose **verified** billing
-email the payer used, and never cancels a subscription; otherwise the log shows
-`Not linking a Payment Link checkout` and the customer has to be linked by hand. Variables:
+anyone can edit) links only an organization on the free plan, without a live or unpaid subscription
+and without a plan set by an operator, whose **verified** billing email the payer used, and never
+cancels a subscription; otherwise the error log shows `Not linking a Payment Link checkout` and the
+customer has to be linked by hand. Variables:
 `STRIPE_SECRET_KEY`, `STRIPE_STARTER_PRICE_ID`, `STRIPE_PRO_PRICE_ID` (checkout answers 503
 without them) and the optional `FRONTEND_URL` (where Checkout returns the customer,
 default `https://spooled.cloud`).
+
+Two error log lines ask for a look into the Stripe dashboard, because somebody paid and got nothing:
+
+- `A checkout was paid for a deleted organization`: its subscription was cancelled, the payment was
+  **not** refunded. The line names the session and the subscription.
+- `A checkout was paid for an organization that does not exist here`: the session was not created by
+  this server, for example by another install on the same Stripe account. Nothing was cancelled.
+
+A plan set with `PATCH /api/v1/admin/organizations/{id}` (`plan_tier`) is kept when Stripe reports
+something else later. To hand the plan back to Stripe, set the plan the subscription pays for.
 
 ### Login Codes: Turnstile
 
@@ -545,17 +568,19 @@ custom webhooks must include the `X-Webhook-Token` header with the correct value
 
 `docker-compose.prod.yml` forwards the settings in this table as `${NAME:-default}`. A blank value counts as unset for numeric, flag and optional-string settings, so forwarding an empty variable changes nothing.
 
+Switches take `true`, `1`, `yes` or `on`, and `false`, `0`, `no` or `off`, in any case. A switch, number or name (`EMAIL_PROVIDER`, `REGISTRATION_MODE`) that cannot be read ends the start with a message that names it.
+
 ### Database
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DATABASE_URL` | Required | PostgreSQL URL (via PgBouncer) |
-| `DATABASE_DIRECT_URL` | Optional | Direct PostgreSQL URL, bypassing PgBouncer. When set, migrations run over it (one connection) instead of `DATABASE_URL`; blank = unset |
+| `DATABASE_DIRECT_URL` | Optional | Direct PostgreSQL URL, bypassing PgBouncer. When set, migrations run over it (two connections: one holds the migration lock) instead of `DATABASE_URL`; blank = unset. Recommended behind a pooler |
 | `DATABASE_MAX_CONNECTIONS` | `25` | Connection pool max |
 | `DATABASE_MIN_CONNECTIONS` | `5` | Connection pool min |
 | `DATABASE_ACQUIRE_TIMEOUT_SECS` | `30` | How long a request waits for a pooled connection |
 | `DATABASE_LIST_STATEMENT_TIMEOUT_MS` | `5000` | Statement timeout of the job list reads (`GET /jobs`, `GET /jobs/dlq`), set with `SET LOCAL` in each list's own read-only transaction. Postgres stops a list that runs longer (also one whose client went away) and the API answers `400 QUERY_TIMEOUT`; `0` is refused because Postgres reads it as no timeout |
-| `DATABASE_TEST_BEFORE_ACQUIRE` | `false` | Validate each connection on checkout (adds about 5 ms) |
+| `DATABASE_TEST_BEFORE_ACQUIRE` | `false` | Validate each connection on every checkout (adds about 5 ms). Off, only one that was idle for a second or longer is validated, so that a restart of the database or the pooler fails no request |
 
 Postgres connections use TLS when the URL asks for it (`sslmode=require` / `verify-*`), and Redis when the URL is `rediss://` (rustls with the ring provider and the bundled public web roots; a private CA may need a different root setup). Plain `postgres://` and `redis://` URLs behave as before.
 
@@ -574,33 +599,30 @@ Postgres connections use TLS when the URL asks for it (`sslmode=require` / `veri
 | `WORKER_LEASE_DURATION_SECS` | `30` | Default job lease for a REST claim or heartbeat that sets none |
 | `GRPC_DEFAULT_LEASE_DURATION_SECS` | `300` | Lease for gRPC `Dequeue` / `StreamJobs` / `ProcessJobs` claims when the request sets none (`0` or blank = 300; at most 3600 s; at or below `WORKER_HEARTBEAT_INTERVAL_SECS` the server refuses to start). Returned by gRPC `Register`. Kept at 300 by default because the Go SDK's `StreamJobs` cannot send a lease |
 | `WORKER_MAX_CONCURRENCY` | `5` | Max jobs per worker |
-| `WORKER_FALLBACK_POLL_INTERVAL_SECS` | `5` | Poll interval when Redis unavailable |
+| `WORKER_FALLBACK_POLL_INTERVAL_SECS` | `5` | No longer used |
 
 ### Outgoing Webhooks
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OUTGOING_WEBHOOK_MAX_ATTEMPTS` | `5` | Delivery attempts per event before giving up (exponential backoff between them) |
-| `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` | `64` | Delivery senders and request slots process-wide. Also sizes the bounded queue (16 per sender; events past it are dropped and counted) and one webhook's share (a quarter of the senders and of the queue). Per-job completion webhooks get their own slots of the same size |
+| `OUTGOING_WEBHOOK_MAX_ATTEMPTS` | `5` | Delivery attempts per event before giving up: 10 seconds, 1, 5 and 25 minutes apart, every later one an hour |
+| `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` | `64` | Webhook requests in flight per server, completion webhooks of jobs included. One webhook gets at most a quarter. Also sizes the memory for events that are not stored yet (16 per request; events past it are dropped and counted) |
 
-Each in-flight delivery holds a copy of the job payload for up to the request timeout plus
-retry backoff, so raise the concurrency ceiling only with memory and socket headroom to
-match. Without it, one webhook pointed at a black-holing endpoint grows tasks and sockets
-until the process dies.
+Deliveries wait in `outgoing_webhook_deliveries` (`next_attempt_at` is set) and any server sends them, so a
+restart loses none. A server that stops lets the requests in flight end; what it had taken when it was
+killed is sent again two minutes later. Rows are removed with the plan's history retention.
 
-A webhook is disabled automatically after 20 consecutive failed deliveries
-(`enabled = false`, `last_status = "auto_disabled"`); re-enable it with
-`PUT /api/v1/outgoing-webhooks/{id}` and `{"enabled": true}`.
+A webhook is disabled automatically when at least 20 deliveries in a row have failed over at least
+24 hours (`enabled = false`, `last_status = "auto_disabled"`, the reason in `disabled_reason`); re-enable it
+with `PUT /api/v1/outgoing-webhooks/{id}` and `{"enabled": true}`.
 
 `workflow.completed` and `workflow.failed` are sent by the scheduler, not by the request that
 finished the workflow: a pass at the end of the 10 second dependency tick claims up to 500 workflows
-that ended in the last hour (`workflows.announced_completed_at` records what was sent), commits, and
-then queues the events. They are **at most once**: a restart between the claim and the recorded
-delivery, a full delivery queue (`spooled_outgoing_webhook_deliveries_dropped_total` moves) or a
-scheduler that did not run for over an hour loses them, and a workflow retried within one tick never
-announces its failure. If the scheduler is stalled (`/health` shows `"scheduler": false`) nothing is
-announced and outcomes older than an hour are skipped when it recovers. `job.deadlettered` is derived
-from `job.failed` at dispatch and goes through the same bounded queue. The `format` of a webhook
+that ended in the last hour (`workflows.announced_completed_at` records what was announced) and stores
+their deliveries in the same transaction. A scheduler that did not run for over an hour loses them, and a
+workflow retried within one tick never announces its failure. If the scheduler is stalled (`/health` shows
+`"scheduler": false`) nothing is announced and outcomes older than an hour are skipped when it recovers.
+`job.deadlettered` is derived from `job.failed`. The `format` of a webhook
 (`json`, `slack`, `discord`, `teams`) is rendered at delivery; a chat service that answers `400`
 to a delivery usually means the webhook still has the default `json` format.
 
@@ -608,7 +630,7 @@ to a delivery usually means the webhook still has the default `json` format.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `TRUSTED_CLIENT_IP_HEADER` | Unset | Edge header carrying the real client IP, believed from any peer once set. Unset: `CF-Connecting-IP`, then `X-Real-IP`, believed only from a loopback/private/link-local peer |
+| `TRUSTED_CLIENT_IP_HEADER` | Unset | Header with the client's address, **required behind a proxy**: `CF-Connecting-IP` behind Cloudflare, `X-Real-IP` behind nginx, Traefik or ingress-nginx. Unset, all clients of a proxy count as one. See [Client IP Resolution](#client-ip-resolution) |
 | `TRUSTED_PROXY_HOPS` | `0` | Entries **your own** proxies append to `X-Forwarded-For`, counted from the right. `0` means that header is never consulted |
 
 See [Client IP Resolution](#client-ip-resolution) for why the leftmost `X-Forwarded-For`
@@ -619,9 +641,8 @@ entry is not trusted.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GRPC_PORT` | `50051` | gRPC server port |
-| `GRPC_MAX_MESSAGE_SIZE` | `4194304` | Max message size (4MB) |
-| `GRPC_HEALTH_ENABLED` | `true` | Enable gRPC health service |
-| `GRPC_REFLECTION_ENABLED` | `true` | Enable gRPC reflection (disable in prod if needed) |
+
+The health and reflection services are always on, and there is no setting for the message size.
 
 ### Registration and Plans
 
@@ -660,13 +681,9 @@ curl -X PATCH "http://localhost:8080/api/v1/admin/organizations/$ORG_ID" \
 | `STRIPE_STARTER_PRICE_ID`, `STRIPE_PRO_PRICE_ID` | Unset | Price ids `POST /billing/checkout` sells and the webhook maps back to a plan |
 | `FRONTEND_URL` | `https://spooled.cloud` | Website base URL Checkout returns to (`/account/billing?checkout=success\|cancel`) |
 
-### Tracing
+### Logging
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Optional | Jaeger/OTLP endpoint |
-| `OTEL_SERVICE_NAME` | `spooled-backend` | Service name in traces |
-| `JSON_LOGS` | `false` | Enable JSON structured logging |
+The server writes JSON log lines to stdout. `RUST_LOG` sets the level (for example `info,spooled_backend=debug`).
 
 ---
 

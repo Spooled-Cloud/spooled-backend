@@ -171,7 +171,7 @@ docker-compose restart spooled-backend
 
 1. **Set connection timeouts in application**:
    ```bash
-   DATABASE_POOL_TIMEOUT=30  # Wait max 30s for connection
+   DATABASE_ACQUIRE_TIMEOUT_SECS=30  # Wait max 30s for a connection
    DATABASE_MAX_CONNECTIONS=25  # Per process
    ```
 

@@ -151,6 +151,17 @@ pub async fn api_versioning_middleware(request: Request<Body>, next: Next) -> Re
     response
 }
 
+/// Put the version header on an answer that has none: health checks, unknown
+/// routes, a request that took too long.
+pub async fn mark_api_answer(request: Request<Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .entry(API_VERSION_RESPONSE_HEADER)
+        .or_insert(HeaderValue::from_static(CURRENT_API_VERSION));
+    response
+}
+
 /// Get deprecation info for a version
 /// Returns Some(Some(sunset_date)) if deprecated with date,
 /// Some(None) if deprecated without date, None if not deprecated

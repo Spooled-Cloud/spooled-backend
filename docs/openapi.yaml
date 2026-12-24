@@ -222,8 +222,7 @@ paths:
         ones first, then by name, at most 20.
       operationId: dashboardData
       security:
-        - BearerAuth: []
-        - ApiKeyAuth: []
+        - bearerAuth: []
       responses:
         '200':
           description: Dashboard data retrieved successfully
@@ -233,6 +232,10 @@ paths:
                 $ref: '#/components/schemas/DashboardData'
         '503':
           $ref: '#/components/responses/AuthUnavailable'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /metrics:
     get:
@@ -301,11 +304,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        '503':
+        '429':
           description: |
-            The key could not be checked (`service_unavailable`): the database cannot be
-            reached, or the scan of keys created before 0.1.90 stayed busy. Retry after
-            `Retry-After` seconds.
+            More than five failed logins with the same key in a minute
+            (`rate_limit_exceeded`). Successful logins are not counted.
           headers:
             Retry-After:
               schema:
@@ -314,6 +316,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: |
+            The key could not be checked (`service_unavailable`): the database cannot be
+            reached, or too many keys are being checked. Retry after `Retry-After` seconds.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/auth/refresh:
     post:
@@ -323,6 +339,9 @@ paths:
         Exchange a valid refresh token for a new access token. A refresh token whose login
         session was logged out is refused (`401`), whether or not Redis still holds the
         revocation: the session revocation is stored in Postgres (since 0.1.126).
+        So is one whose key is revoked, expired or not a key of the organization in the token, or
+        whose organization is deleted. The new access token carries the key's current `queues`;
+        the refresh token stays the same.
       operationId: refreshToken
       security: []
       requestBody:
@@ -346,6 +365,8 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
           $ref: '#/components/responses/AuthUnavailable'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/auth/logout:
     post:
@@ -379,6 +400,10 @@ paths:
           description: Not authenticated
         '503':
           description: The revocation could not be stored; the session is still valid, retry
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/auth/me:
     get:
@@ -402,6 +427,8 @@ paths:
           description: Not authenticated
         '503':
           $ref: '#/components/responses/AuthUnavailable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/auth/validate:
     post:
@@ -432,6 +459,8 @@ paths:
                 $ref: '#/components/schemas/ValidateTokenResponse'
         '503':
           $ref: '#/components/responses/AuthUnavailable'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   # Email-based Authentication
   /api/v1/auth/check-email:
@@ -479,12 +508,16 @@ paths:
         If the email is not associated with an existing organization, verification will
         return a short-lived signup token to complete registration.
 
+        One code is valid per address, for 10 minutes after it was last asked for. Asking again
+        mails the same code, so nobody can end a code that somebody else has just received.
+
         Each client IP may request 3 codes per minute and 10 per hour (an IPv6 client counts
-        as its whole /64), and each address receives at most 5 codes per hour. When the server
+        as its whole /64), and 5 per hour for the same address. What other clients ask for does
+        not count. After 20 mails to one address in an hour the answer stays `200` and the code
+        in the mailbox stays valid, but it is not mailed again. When the server
         has `TURNSTILE_SECRET_KEY` set, the request must also carry a valid `turnstile_token`
-        (Cloudflare Turnstile); without that variable the field is ignored. A code is stored
-        only after the mail was sent, so a mail provider failure (500) does not use up the
-        address's hourly allowance.
+        (Cloudflare Turnstile); without that variable the field is ignored. A mail provider
+        failure (500) does not count for the hour.
       operationId: startEmailLogin
       security: []
       requestBody:
@@ -513,11 +546,9 @@ paths:
                 message: Complete the verification challenge and try again.
         '429':
           description: >-
-            Too many requests. Per client IP (3 per minute, 10 per hour) the answer is
-            `RATE_LIMIT_EXCEEDED` with a `Retry-After` header and
-            `details.retry_after_seconds` (also while Redis is down and the server runs with
-            `RATE_LIMIT_FAIL_CLOSED`). More than 5 codes for one address in an hour is a 429
-            without `Retry-After`.
+            Too many requests from this client IP: 3 per minute, 10 per hour, or 5 per hour for
+            the same address. `RATE_LIMIT_EXCEEDED` with a `Retry-After` header and
+            `details.retry_after_seconds`.
           headers:
             Retry-After:
               description: Seconds until the limit clears
@@ -533,7 +564,9 @@ paths:
                 details:
                   retry_after_seconds: 60
         '500':
-          description: The mail provider failed; no code was stored
+          description: The mail provider failed
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/auth/email/verify:
     post:
@@ -559,17 +592,17 @@ paths:
           description: Invalid or expired code
         '401':
           description: >-
-            `AUTHENTICATION_FAILED`: the code is wrong, expired or already used, or has
-            reached its own attempt limit
+            `AUTHENTICATION_FAILED`: the code is wrong, expired or already used, or was guessed at
+            too often (120 times); ask for a new one
         '404':
           description: No pending verification found
         '429':
           description: >-
             Too many attempts: `RATE_LIMIT_EXCEEDED` with a `Retry-After` header and
-            `details.retry_after_seconds`. Budgets are per address and client IP (5 guesses per
-            10 minutes) and per address from all clients (20 per 10 minutes). Throttling
-            never invalidates the owner's code; it only makes callers wait for the window to
-            end. Before 0.1.120 this was a 401.
+            `details.retry_after_seconds`. A client IP has 5 wrong codes per address; asking for
+            a code gives 5 more, up to 10 an hour. All clients that never signed in with the
+            address together have 40 an hour, or 120 as long as a client is at its first two.
+            Wrong codes of others never end the owner's code. Before 0.1.120 this was a 401.
           headers:
             Retry-After:
               description: Seconds until the limit clears
@@ -584,6 +617,8 @@ paths:
                 message: Too many attempts. Please try again in 7 minutes.
                 details:
                   retry_after_seconds: 420
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/auth/signup/complete:
     post:
@@ -637,6 +672,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
+        '503':
+          $ref: '#/components/responses/KeyCreationBusy'
 
   # Billing Endpoints
   /api/v1/billing/status:
@@ -660,6 +699,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/billing/checkout:
     post:
@@ -670,6 +713,9 @@ paths:
         and return its URL for the caller to redirect to. Needs an unrestricted API key (or a
         JWT issued from one).
 
+        Only the newest session of an organization can be paid: a new one closes those before
+        it, and a paid one closes the rest.
+
         The session is bound to the organization through metadata only this server sets,
         which is what makes a completed checkout trustworthy; the organization's existing
         Stripe customer is reused, otherwise Checkout is prefilled with its verified billing
@@ -679,8 +725,12 @@ paths:
 
         Replaces the public Stripe Payment Links, whose `client_reference_id` URL parameter
         anyone can edit. A legacy Payment Link checkout is still accepted by the webhook, but
-        it links only an organization with no live subscription whose verified billing email
-        the payer used, and it never cancels a subscription.
+        it links only an organization on the free plan, without a live or unpaid subscription
+        and without a plan set by an operator, whose verified billing email the payer used, and
+        it never cancels a subscription.
+
+        Deleting the organization closes its checkout pages that are still open. If one is paid
+        all the same, its new subscription is cancelled.
       operationId: createBillingCheckout
       requestBody:
         required: true
@@ -717,8 +767,8 @@ paths:
           description: >-
             `CONFLICT`: the organization already has that plan with an active or trialing
             subscription (manage it through the billing portal), or it is on a paid plan
-            (`starter`, `pro` or `enterprise`) that an operator set and has no Stripe
-            subscription: contact support to change plans. Checked before any Stripe call.
+            (`starter`, `pro` or `enterprise`) that an operator set: contact support to change
+            plans. Checked before any Stripe call.
           content:
             application/json:
               schema:
@@ -731,6 +781,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/billing/portal:
     post:
@@ -751,6 +807,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreatePortalResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/billing/webhook:
     post:
@@ -770,8 +832,15 @@ paths:
 
         A completed checkout is trusted only when it carries the organization in its metadata
         (created by `POST /billing/checkout`). Any other checkout (a legacy Payment Link) links
-        only an organization with no live subscription whose verified billing email the payer
-        used, and never cancels a subscription.
+        only an organization on the free plan, without a live or unpaid subscription and without
+        a plan set by an operator, whose verified billing email the payer used, and never cancels
+        a subscription.
+
+        Stripe delivers events in any order and dates them in whole seconds. An event older than
+        the last one applied is acknowledged and changes nothing, a subscription that has ended
+        is never attached again, and two different events of the same second are settled by
+        reading the subscription from Stripe. A plan an operator set by hand is not changed by
+        events (see `PATCH /admin/organizations/{id}`).
       operationId: stripeWebhook
       security: []
       requestBody:
@@ -850,6 +919,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GenerateSlugResponse'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/organizations:
     get:
@@ -866,6 +937,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/OrganizationSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     post:
       tags: [Organizations]
       summary: Create organization
@@ -875,6 +950,8 @@ paths:
         Only a request with a valid `X-Admin-Key` gets `409` for a billing
         email another organization has confirmed; without it the address is
         stored unconfirmed like any other.
+      # Public: no API key exists yet. With closed registration, X-Admin-Key.
+      security: []
       operationId: createOrganization
       requestBody:
         required: true
@@ -888,7 +965,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Organization'
+                $ref: '#/components/schemas/CreatedOrganization'
         '409':
           description: >-
             Organization with this slug already exists, or (admin key only) the
@@ -897,6 +974,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
+        '503':
+          $ref: '#/components/responses/KeyCreationBusy'
 
   /api/v1/organizations/{id}:
     parameters:
@@ -909,6 +990,10 @@ paths:
     get:
       tags: [Organizations]
       summary: Get organization
+      description: |
+        The organization of the API key. For a key that is restricted to queues the billing account
+        is null (`billing_email`, `billing_email_verified_at`, `pending_billing_email` and every
+        `stripe_*` field), and `settings` comes without `webhook_token`.
       operationId: getOrganization
       responses:
         '200':
@@ -919,6 +1004,10 @@ paths:
                 $ref: '#/components/schemas/Organization'
         '404':
           description: Organization not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     put:
       tags: [Organizations]
       summary: Update organization
@@ -938,15 +1027,43 @@ paths:
                 $ref: '#/components/schemas/Organization'
         '404':
           description: Organization not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
     delete:
       tags: [Organizations]
       summary: Delete organization
+      description: |
+        Permanently delete the organization and all its data. Refused with a `409` while it has
+        active jobs, workers or schedules.
+
+        An organization with more than 5,000 jobs or deliveries is retired at once: its API keys are
+        refused from then on, and its data goes in batches. The answer is `204` when that takes less
+        than 10 seconds, else `202`, and the rest goes in the background.
       operationId: deleteOrganization
       responses:
+        '202':
+          description: The API keys are revoked; the data is deleted in the background
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletionStarted'
         '204':
           description: Organization deleted
         '404':
           description: Organization not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '409':
+          description: >-
+            A subscription could not be cancelled, or the billing kept changing meanwhile, or the
+            organization has active jobs, workers or schedules.
+            Nothing was deleted
 
   /api/v1/organizations/{id}/members:
     parameters:
@@ -988,6 +1105,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/organizations/usage:
     get:
@@ -1006,6 +1125,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UsageInfo'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/organizations/billing-email/verification:
     post:
@@ -1017,8 +1140,9 @@ paths:
         unconfirmed; changing a confirmed one stores the new address in
         `pending_billing_email` instead. This sends a 6-digit code to the
         pending address when there is one, otherwise to the unconfirmed
-        `billing_email`. Shares the
-        per-address hourly code budget with email login. Requires an
+        `billing_email`. Asking again sends the same code while it is valid.
+        An organization may ask 5 times per hour, and a client IP 10 times;
+        email login has limits of its own. Requires an
         unrestricted API key or session. The code is sent even when another
         organization has confirmed the address; that is refused (`409`) only
         by `POST /api/v1/organizations/billing-email/verify`, after the code.
@@ -1036,7 +1160,14 @@ paths:
         '400':
           description: The organization has no billing email
         '429':
-          description: Too many codes sent to this address in the last hour
+          description: The organization or the client IP asked too often in the last hour
+          headers:
+            Retry-After:
+              description: Seconds until the limit clears
+              schema:
+                type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /api/v1/organizations/billing-email/verify:
     post:
@@ -1048,7 +1179,7 @@ paths:
         pending address makes it the confirmed `billing_email` and clears
         `pending_billing_email`. A code is bound to the address it was sent to;
         changing the billing email again invalidates it. Five wrong attempts
-        burn a code.
+        burn a code; ask for a new one then.
       operationId: verifyBillingEmail
       requestBody:
         required: true
@@ -1075,6 +1206,18 @@ paths:
           description: Invalid or expired code, or too many attempts
         '409':
           description: Another organization has confirmed this address
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          description: >-
+            Too many wrong codes for this address from all organizations in the last hour (50)
+          headers:
+            Retry-After:
+              description: Seconds until the limit clears
+              schema:
+                type: integer
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/organizations/webhook-token:
     get:
@@ -1094,6 +1237,10 @@ paths:
               example:
                 webhook_token: 'whk_abc123...'
                 webhook_url: 'https://api.spooled.cloud/api/v1/webhooks/org-id/custom'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/organizations/webhook-token/regenerate:
     post:
@@ -1110,6 +1257,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WebhookTokenResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/organizations/webhook-token/clear:
     post:
@@ -1145,6 +1296,12 @@ paths:
               example:
                 code: validation_error
                 message: Clearing the webhook token is not allowed. Use /organizations/webhook-token/regenerate to rotate it.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   # Admin Endpoints
   /api/v1/admin/organizations:
@@ -1161,8 +1318,10 @@ paths:
           in: query
           schema:
             type: string
-            enum: [free, starter, pro, enterprise]
-          description: Filter by plan tier
+            enum: [free, starter, pro, enterprise, deleted]
+          description: >-
+            Filter by plan tier (any case); `deleted` lists soft-deleted organizations, which the
+            unfiltered list contains too. Any other value is a 400.
         - name: search
           in: query
           schema:
@@ -1185,6 +1344,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminOrganizationList'
+        '400':
+          description: '`VALIDATION_ERROR`: unknown `plan_tier`, `sort_by` or `sort_order`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Invalid or missing admin key
 
@@ -1208,6 +1373,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminCreateOrganizationResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '400':
+          description: '`VALIDATION_ERROR`: an invalid value, for example a `billing_email` that is no address'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: The slug, or the billing email as a verified address, belongs to another organization
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: '`VALIDATION_ERROR`: a required field is missing, or a field is unknown'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/KeyCreationBusy'
 
   /api/v1/admin/organizations/{id}:
     parameters:
@@ -1233,6 +1420,8 @@ paths:
                 $ref: '#/components/schemas/AdminOrganizationDetail'
         '404':
           description: Organization not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
     patch:
       tags: [Admin]
       summary: Update organization
@@ -1240,6 +1429,9 @@ paths:
         Update organization settings including plan tier. `custom_limits` is validated: unknown
         keys, non-integer values and negative or out-of-range values are refused with
         `400 VALIDATION_ERROR` (every problem is listed in the message).
+
+        A new `plan_tier` restores a soft-deleted organization, but not one whose data is being
+        deleted (`deleting` in its details): that is a `409`.
       operationId: adminUpdateOrganization
       security:
         - AdminKeyAuth: []
@@ -1262,6 +1454,35 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            Another organization uses the `billing_email` as its verified address, the
+            organization is being deleted and cannot be restored, or its billing changed at the
+            same moment (send the request again)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: '`VALIDATION_ERROR`: unknown field, or a value of the wrong type. Nothing was changed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            `SERVICE_UNAVAILABLE`: `plan_tier` was sent for an organization with a live
+            subscription, and Stripe could not be asked what that one pays for. Nothing was changed
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     delete:
       tags: [Admin]
       summary: Delete organization
@@ -1273,6 +1494,9 @@ paths:
           disables its outgoing webhooks and removes its incoming-webhook token. Restoring
           `plan_tier` does not turn any of these back on.
         - **Hard delete** (`hard_delete=true`): Permanently removes organization and all related data (jobs, workflows, workers, etc.).
+          One with more than 5,000 jobs or deliveries is first soft-deleted, then its data goes in
+          batches: `204` when that takes less than 10 seconds, else `202`, and the organization is
+          listed with the plan `deleted` until the last batch. Its slug is free again only then.
       operationId: adminDeleteOrganization
       security:
         - AdminKeyAuth: []
@@ -1284,10 +1508,22 @@ paths:
             default: false
           description: Permanent deletion (cannot be undone)
       responses:
+        '202':
+          description: The organization is retired; its data is deleted in the background
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletionStarted'
         '204':
           description: Organization deleted
         '404':
           description: Organization not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: >-
+            A subscription could not be cancelled, or the billing kept changing meanwhile.
+            Nothing was deleted
 
   /api/v1/admin/stats:
     get:
@@ -1304,6 +1540,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PlatformStats'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /api/v1/admin/plans:
     get:
@@ -1322,6 +1560,8 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/PlanLimits'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /api/v1/admin/organizations/{id}/api-keys:
     parameters:
@@ -1335,7 +1575,9 @@ paths:
       summary: Create API key for organization
       description: >-
         Create an API key for a specific organization. `queues` follows the same rules as
-        `POST /api-keys` (an invalid entry is a 400).
+        `POST /api-keys` (an invalid entry is a 400), and so do `rate_limit` and `expires_at`:
+        up to 0.1.133 both were ignored here and the key never expired. The plan's key limit does
+        not apply.
       operationId: adminCreateApiKey
       security:
         - AdminKeyAuth: []
@@ -1351,7 +1593,23 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CreateApiKeyResponse'
+                $ref: '#/components/schemas/AdminApiKey'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '400':
+          description: '`VALIDATION_ERROR`: invalid `queues`, `rate_limit` or `expires_at`, or the organization is deleted'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: '`VALIDATION_ERROR`: `name` is missing, or a field is unknown'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/KeyCreationBusy'
 
   /api/v1/admin/organizations/{id}/reset-usage:
     parameters:
@@ -1379,6 +1637,8 @@ paths:
                     type: boolean
                   organization_id:
                     type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /api/v1/jobs:
     get:
@@ -1513,6 +1773,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     post:
       tags: [Jobs]
       summary: Create job
@@ -1540,7 +1804,8 @@ paths:
         A payload, tags or any other text containing the NUL character (`\u0000`) is a `400`.
         At the daily job limit the job is refused before it is created.
 
-        `completion_webhook` is POSTed once when the job completes, fails, or is dead-lettered.
+        `completion_webhook` is POSTed when the job completes, fails, or is dead-lettered: at least
+        once, in up to five attempts over about half an hour, always with the same `id`.
         The body that is signed (HMAC of `{timestamp}.{rawBody}` when `completion_webhook_secret`
         is set) is `{id, event, created_at, data}`. `data` is `{job_id, queue_name, status, result}`
         on success and `{job_id, queue_name, status, error}` on failure (`event` is then
@@ -1573,6 +1838,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/jobs/{id}:
     parameters:
@@ -1595,6 +1866,10 @@ paths:
                 $ref: '#/components/schemas/Job'
         '404':
           description: Job not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     delete:
       tags: [Jobs]
       summary: Cancel job
@@ -1607,6 +1882,10 @@ paths:
           description: Job not found
         '409':
           description: Job cannot be cancelled (not in pending/scheduled state)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/jobs/{id}/retry:
     parameters:
@@ -1667,6 +1946,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /api/v1/jobs/claim:
     post:
@@ -1694,6 +1975,12 @@ paths:
                 $ref: '#/components/schemas/ClaimJobsResponse'
         '404':
           description: Queue not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/jobs/{id}/complete:
     parameters:
@@ -1748,6 +2035,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/jobs/{id}/fail:
     parameters:
@@ -1801,6 +2092,62 @@ paths:
         '422':
           description: >-
             `VALIDATION_ERROR`: `worker_id`, `error` or `lease_id` is missing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/jobs/{id}/release:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags: [Jobs]
+      summary: Give a job back
+      description: |
+        For a worker that stops before it has done a claimed job. The job is `pending` again at
+        once, in its old place in the queue, and no retry is counted. A step of a cancelled
+        workflow is `cancelled` instead.
+
+        The lease ends with the call. Repeating it is a `409` `LEASE_EXPIRED`, as is anything else
+        the worker asks for with the old `lease_id`.
+      operationId: releaseJob
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReleaseJobRequest'
+      responses:
+        '200':
+          description: The job waits for another worker
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+        '404':
+          description: No such job in the organization and the key's queues
+        '409':
+          description: |
+            `LEASE_EXPIRED`: this worker no longer holds the job. `CONFLICT`: this lease has
+            completed or failed the job before.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: '`VALIDATION_ERROR`: `worker_id` or `lease_id` is missing'
           content:
             application/json:
               schema:
@@ -1860,6 +2207,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/jobs/{id}/history:
     parameters:
@@ -1921,6 +2272,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/jobs/stats:
     get:
@@ -1950,6 +2303,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/jobs/status:
     get:
@@ -1978,6 +2335,10 @@ paths:
                   $ref: '#/components/schemas/BatchJobStatus'
         '400':
           description: Too many job IDs (max 100)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/jobs/bulk:
     post:
@@ -2005,9 +2366,8 @@ paths:
 
         The request body may be up to 100 jobs at the largest plan payload cap (plus 4 KiB
         per job for the envelope), capped at 32 MiB, which is the current limit. A larger
-        body is refused (`413 PAYLOAD_TOO_LARGE`, or `400 INVALID_JSON` when the body
-        reader reports the length limit); split the batch. Every other endpoint accepts
-        bodies up to 2 MiB. Each job's payload is still checked against the plan's payload
+        body is refused (`413 PAYLOAD_TOO_LARGE`); split the batch. `POST /workflows` has the same
+        limit, every other endpoint accepts bodies up to 2 MiB. Each job's payload is still checked against the plan's payload
         limit.
       operationId: bulkEnqueueJobs
       requestBody:
@@ -2045,6 +2405,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/jobs/{id}/priority:
     parameters:
@@ -2073,6 +2439,12 @@ paths:
                 $ref: '#/components/schemas/BoostPriorityResponse'
         '404':
           description: Job not found or not in pending/scheduled state
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/jobs/dlq:
     get:
@@ -2173,6 +2545,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/jobs/dlq/retry:
     post:
@@ -2228,14 +2604,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/jobs/dlq/purge:
     post:
       tags: [Jobs]
       summary: Purge dead-letter queue
       description: |
-        Permanently delete jobs from dead-letter queue. `older_than` selects jobs dead-lettered
-        before that time (not jobs created before it).
+        Permanently delete jobs from dead-letter queue, those that were dead-lettered first when
+        there are more than `limit`. `older_than` selects jobs dead-lettered before that time (not
+        jobs created before it). A purged step of a workflow still counts as failed there.
       operationId: purgeDeadLetterQueue
       requestBody:
         required: true
@@ -2255,12 +2636,34 @@ paths:
                 $ref: '#/components/schemas/PurgeDlqResponse'
         '400':
           description: Must confirm purge operation
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/queues:
     get:
       tags: [Queues]
       summary: List queues
+      description: |
+        The queues the key may use, by name. A queue is listed when it is configured, holds jobs or
+        is the target of an active schedule; one without a configuration has the server's defaults.
+        The `X-Has-More` header says whether another page follows.
       operationId: listQueues
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            maximum: 100
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
       responses:
         '200':
           description: List of queue configurations
@@ -2270,6 +2673,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/QueueConfigSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/queues/{name}:
     parameters:
@@ -2292,6 +2699,10 @@ paths:
                 $ref: '#/components/schemas/QueueConfig'
         '404':
           description: Queue not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
     delete:
       tags: [Queues]
@@ -2299,6 +2710,18 @@ paths:
       description: |
         Delete a queue and optionally all its jobs.
         Use with caution - this operation is destructive.
+
+        With `delete_jobs`, a queue of up to 5,000 jobs is deleted in one transaction. A larger one
+        is paused at once and its jobs go in batches: the answer is `204` when that takes less than
+        10 seconds, else `202`, and the rest goes in the background, also after a restart of the
+        server. Until it is done, `GET /api/v1/queues/{name}` shows the queue as paused with the
+        `paused_reason` `The queue is being deleted`, and it cannot be resumed (`409`). Jobs
+        enqueued after the request are kept and wait until then; a second request deletes them
+        too.
+
+        With `delete_jobs` the jobs that a worker is running are deleted as well: its `complete` or
+        `fail` answers `404`. A schedule that enqueues into the queue is not touched and opens the
+        queue again with its next run; pause or delete it first.
       operationId: deleteQueue
       parameters:
         - name: delete_jobs
@@ -2308,12 +2731,22 @@ paths:
             default: false
           description: Also delete all jobs in the queue
       responses:
+        '202':
+          description: The deletion takes longer than 10 seconds and goes on in the background
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletionStarted'
         '204':
           description: Queue deleted
         '404':
           description: Queue not found
         '409':
           description: Queue has pending or processing jobs (only when delete_jobs is false)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/queues/{name}/config:
     parameters:
@@ -2332,6 +2765,9 @@ paths:
         job's `queue_name` follows. Values outside the ranges are a `400`; they used to be stored
         (a `default_timeout` of two days then made every enqueue to the queue fail) or, for
         `rate_limit`, clamped silently. Omitted fields keep their stored value.
+
+        `enabled` pauses and resumes the queue like the calls of that name: the same `paused`,
+        `paused_at` and `paused_reason` in `settings`, and the same webhooks.
       operationId: updateQueueConfig
       requestBody:
         required: true
@@ -2352,6 +2788,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: '`enabled: true` for a queue that is being deleted'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/queues/{name}/stats:
     parameters:
@@ -2374,6 +2822,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/QueueStats'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/queues/{name}/pause:
     parameters:
@@ -2387,7 +2839,8 @@ paths:
       summary: Pause queue
       description: |
         Pause job processing for this queue.
-        New jobs can still be enqueued but won't be processed until resumed.
+        New jobs can still be enqueued but won't be processed until resumed. `reason` may have 500
+        characters.
       operationId: pauseQueue
       requestBody:
         content:
@@ -2401,6 +2854,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PauseQueueResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/queues/{name}/resume:
     parameters:
@@ -2423,6 +2882,16 @@ paths:
                 $ref: '#/components/schemas/ResumeQueueResponse'
         '404':
           description: Queue not found
+        '409':
+          description: The queue is being deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/workers:
     get:
@@ -2438,6 +2907,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/WorkerSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/workers/register:
     post:
@@ -2470,9 +2943,8 @@ paths:
         '409':
           description: >-
             "This worker_id cannot be used: register with a different worker_id, or omit it to get
-            a generated one". The `worker_id` belongs to another organization, or, for a
-            queue-scoped key, to a worker of this organization that serves a queue outside the
-            key's scope. Both cases answer the same text, so it does not say which one it was.
+            a generated one". With a queue-scoped key: the `worker_id` belongs to a worker of this
+            organization that serves a queue outside the key's scope.
           content:
             application/json:
               schema:
@@ -2483,6 +2955,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/workers/{id}:
     parameters:
@@ -2504,6 +2980,10 @@ paths:
                 $ref: '#/components/schemas/Worker'
         '404':
           description: Worker not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/workers/{id}/heartbeat:
     parameters:
@@ -2515,6 +2995,11 @@ paths:
     post:
       tags: [Workers]
       summary: Send heartbeat
+      description: |
+        Without `status` the worker keeps the one it has (`draining` included); an `offline` one
+        becomes `healthy`. A worker that was offline, or silent for two minutes, needs a free place
+        under the plan's worker limit again. Without one it stays `offline`, with a `200`; it can
+        still claim jobs.
       operationId: workerHeartbeat
       requestBody:
         required: true
@@ -2527,6 +3012,12 @@ paths:
           description: Heartbeat received
         '404':
           description: Worker not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/workers/{id}/deregister:
     parameters:
@@ -2550,6 +3041,10 @@ paths:
           description: Worker deregistered
         '404':
           description: Worker not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/api-keys:
     get:
@@ -2591,6 +3086,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/ApiKeySummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     post:
       tags: [API Keys]
       summary: Create API key
@@ -2619,6 +3118,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
+        '503':
+          $ref: '#/components/responses/KeyCreationBusy'
 
   /api/v1/api-keys/{id}:
     parameters:
@@ -2640,6 +3147,10 @@ paths:
                 $ref: '#/components/schemas/ApiKeySummary'
         '404':
           description: API key not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     put:
       tags: [API Keys]
       summary: Update API key
@@ -2660,7 +3171,8 @@ paths:
         '400':
           description: >-
             `VALIDATION_ERROR`: an invalid `queues` entry (`invalid_queue_pattern`), `permissions`
-            sent, or another invalid field
+            sent, or another invalid field. `BAD_REQUEST`: a change of the key behind email
+            sign-in (`is_system: true`) other than its name or `is_active: false`
           content:
             application/json:
               schema:
@@ -2670,12 +3182,16 @@ paths:
         '429':
           description: >-
             `QUOTA_EXCEEDED` (resource `api_keys`): `is_active: true` re-activates a revoked
-            key while the organization is at its API-key limit. Turning a key off, or
-            re-activating a system key, never fails on quota.
+            key while the organization is at its API-key limit. Turning a key off never fails
+            on quota.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
     delete:
       tags: [API Keys]
       summary: Revoke API key
@@ -2685,6 +3201,10 @@ paths:
           description: API key revoked
         '404':
           description: API key not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/webhooks/{org_id}/custom:
     parameters:
@@ -2886,13 +3406,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   # Workflow Endpoints
   /api/v1/workflows:
     get:
       tags: [Workflows]
       summary: List workflows
-      description: List all workflows for the organization
+      description: |
+        List all workflows for the organization, newest first. The `X-Has-More` header says whether
+        another page follows. An unknown `status` is a `400`; it was ignored, and the answer was the
+        whole list.
+
+        A key that is limited to some queues sees the workflows that use, or have used, only those.
       operationId: listWorkflows
       parameters:
         - name: status
@@ -2920,6 +3447,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/WorkflowResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     post:
       tags: [Workflows]
       summary: Create workflow
@@ -2954,6 +3485,12 @@ paths:
             Invalid workflow definition: a circular dependency, an unknown key in `depends_on`, a
             job that lists the same key twice in `depends_on` (it used to be a 500), or a job
             field outside the ranges above (`VALIDATION_ERROR`)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/workflows/{id}:
     get:
@@ -2966,8 +3503,13 @@ paths:
         create; null for workflows created before 0.1.129, which did not store it), `job_type` is
         the payload's `job_type` (`"job"` when the payload has none), `failed_at` is the failure
         time of a `failed` or `deadletter` job (null otherwise) and `backoff_type` is always
-        `exponential`. A workflow turns `running`, with
-        `started_at` set, within about 10 s of its first job being claimed.
+        `exponential`. A workflow turns `running`, with `started_at` set, when its first job is
+        claimed.
+
+        A workflow ends `failed` when a step failed, else `cancelled` when a step was cancelled or
+        never ran, else `completed`. Steps that were deleted while it could still change (dead-letter
+        purge, queue deletion, `expires_at`) count too: they are in `progress`, and in the counters
+        of the list, but not in `jobs` any more.
 
         `progress` has `total`, `completed`, `failed`, `pending`, `processing` and `cancelled`.
         `failed` counts failed and dead-lettered jobs, the same as `failed_jobs` in the list;
@@ -2986,9 +3528,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WorkflowResponse'
+                $ref: '#/components/schemas/WorkflowDetailResponse'
         '404':
           description: Workflow not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/workflows/{id}/cancel:
     post:
@@ -2998,6 +3544,10 @@ paths:
         Cancel a workflow and all its pending jobs. Only a `pending` or `running` workflow can be
         cancelled; a `completed`, `failed` or `cancelled` one is a `409` and keeps its outcome and
         `completed_at` (cancelling used to overwrite them).
+
+        A step that a worker is running is left to it. When it completes or fails for good, the
+        counters of the workflow follow. When it would be tried again, after a failure or a lost
+        worker, it is `cancelled` instead.
       operationId: cancelWorkflow
       parameters:
         - name: id
@@ -3021,6 +3571,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/workflows/{id}/retry:
     post:
@@ -3073,6 +3627,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /api/v1/jobs/{id}/dependencies:
     get:
@@ -3093,6 +3649,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobWithDependencies'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     post:
       tags: [Workflows]
       summary: Add job dependencies
@@ -3102,6 +3662,9 @@ paths:
         (it used to be skipped with `dependencies_added: 0`). The job's `dependency_mode` and
         `dependencies_met` change only when at least one edge was added; when every edge already
         existed the job is unchanged and `dependencies_added` is 0.
+
+        Only a `pending` or `scheduled` job can wait for others. One that a worker has already, or
+        that has ended, is a `409`; the answer was a `200` while the job ran without waiting.
       operationId: addJobDependencies
       parameters:
         - name: id
@@ -3128,6 +3691,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: The job is not `pending` or `scheduled` any more
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   # Real-time Endpoints
   /api/v1/ws:
@@ -3149,17 +3724,26 @@ paths:
         Connect to this endpoint and upgrade to WebSocket protocol.
 
         ## Events
-        The server will send events for:
-        - Job status changes
-        - Queue statistics updates
-        - Worker heartbeats
-        - System health updates
+        `job.created`, `job.status`, `job.completed`, `job.failed`, `worker.registered`,
+        `worker.heartbeat` and `worker.deregistered`, whatever made them: REST, gRPC, a schedule,
+        a workflow, an inbound webhook or the server itself. The message is
+        `{"type": "<Variant>", "data": {...}}`; schema `RealtimeEvent` has every variant with its
+        fields. `Ping` comes after connecting and every 30 s, `Error` when something is wrong.
+        `queue.stats` and `system.health` are sent on SSE streams only.
+
+        Events are not stored: what happens while a client is not connected is not sent later.
+        Read the state over REST after every connect. Everything after the `101` arrives.
 
         ## Filtering
-        Use query parameters to filter events:
-        - `queue`: Filter by queue name
-        - `job_id`: Filter by specific job
-        - `events`: Comma-separated event types
+        Query parameters, each of which narrows what the socket gets:
+        - `queue`: one queue, `*` for every queue
+        - `queues`: several queues, separated by commas
+        - `job_id`: one job
+        - `worker_id`: the `worker.*` events of one worker
+        - `events`: event names, separated by commas
+
+        A filter that no event can match answers `400`: an empty value, a `*` inside a name, an
+        unknown event name, or only names that this stream never sends.
 
         ## Client Commands
         Send JSON messages to subscribe/unsubscribe:
@@ -3175,11 +3759,15 @@ paths:
         that names an invalid queue, gets an `Error` event and the socket stays open; `Ping` is
         answered with a `Ping` event. A queue outside the key's scope is ignored.
 
-        Subscriptions add up and an event is delivered when **any** of them matches (the
-        `queue` / `job_id` of the upgrade URL is the first one; a socket with none receives
-        everything the key's scope allows). One subscribe adds one subscription per named queue;
-        its `job_id` is combined (AND) with each of those queues. An unsubscribe removes the
-        subscriptions whose named fields all match, and removes nothing when it names nothing.
+        A socket starts with every event the key's scope allows. Its first subscription (the
+        `queue` / `queues` / `job_id` of the upgrade URL is one) ends that for good: from then on
+        it gets what a subscription asks for, and nothing when the last one is removed.
+        Subscriptions add up and an event is delivered when **any** of them matches. One subscribe
+        adds one subscription per named queue; its `job_id` is combined (AND) with each of those
+        queues; queue `*` is every queue. A subscribe that names nothing asks for every event, but
+        counts only while there is no other subscription. An unsubscribe removes the subscriptions
+        whose named fields all match; one that names nothing takes back only a subscribe that named
+        nothing.
 
         One socket holds at most 1000 subscriptions; a subscribe that would pass the limit adds
         nothing and gets an `Error` event. A message over 64 KiB ends the connection.
@@ -3194,10 +3782,12 @@ paths:
           token, session or key is revoked. The server sends an `Error` event first; do not
           reconnect with the same token.
         - `1000` after a maximum age of 1 hour. Reconnect.
+        - `1001` when the server stops, for example for an update. Reconnect.
         - `1011`, after an `Error` event, when the Redis event channel could not be opened or
           closed, or the authorization lookup failed. Reconnect.
 
-        At most 100 WebSockets per organization are open at once; the next gets `429`.
+        A client that takes no byte for 60 s, or needs more than 30 s for one message, is
+        disconnected. At most 100 WebSockets per organization are open at once; the next gets `429`.
       operationId: websocketHandler
       parameters:
         - name: token
@@ -3208,22 +3798,50 @@ paths:
             type: string
         - name: queue
           in: query
+          description: Only events for this queue (must be inside the key's scope, else 403); `*` is every queue
           schema:
             type: string
+        - name: queues
+          in: query
+          description: Only events for these queues, separated by commas
+          schema:
+            type: string
+          example: emails,billing
         - name: job_id
           in: query
+          description: Only events for this job
+          schema:
+            type: string
+        - name: worker_id
+          in: query
+          description: Only the `worker.*` events of this worker
           schema:
             type: string
         - name: events
           in: query
-          description: Comma-separated event types
+          description: |
+            Event names to keep, separated by commas; `*` is every event. `job.status_changed`, the
+            name the SDKs use, is `job.status`. Unknown names answer `400`.
           schema:
             type: string
+          example: job.completed,job.failed
       responses:
         '101':
           description: Switching to WebSocket protocol
+        '400':
+          description: Not a WebSocket request, or a filter that no event can match
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Invalid token, or it expired between authentication and the upgrade
+        '403':
+          description: A queue of the filter is outside the API key's queue scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: Too many WebSocket connections for the organization (100)
 
@@ -3232,11 +3850,18 @@ paths:
       tags: [Real-time]
       summary: Server-Sent Events stream
       description: |
-        Every realtime event of the organization, as named SSE events
-        (`event: job.created`, `job.status`, `job.completed`, `job.failed`, ...,
-        plus `system.health` every 10 s). Each `data:` is the
-        `{"type": "<Variant>", "data": {...}}` envelope. The key's queue scope
-        always applies. Before 0.1.114 this stream only emitted `system.health`.
+        The realtime events of the organization, as named SSE events: `event: job.created`,
+        `job.status`, `job.completed`, `job.failed`, `worker.registered`, `worker.heartbeat`,
+        `worker.deregistered`, plus `system.health` every 10 s. Each `data:` is the
+        `{"type": "<Variant>", "data": {...}}` envelope (schema `RealtimeEvent`). The key's queue
+        scope always applies.
+
+        Events are not stored, and there is no `Last-Event-ID`: what happens while a client is not
+        connected is not sent later. Read the state over REST after every connect. Everything after
+        the `200` arrives.
+
+        A filter that no event can match answers `400`, and a `job_id` that `GET /jobs/{id}` does not
+        find (or that is in none of the named queues) `404`.
 
         When the stream's event channel cannot be opened or is lost, the server sends an
         `error` event and ends the stream, so the client reconnects (since 0.1.126; before, the
@@ -3246,25 +3871,40 @@ paths:
         All four realtime endpoints end when the access JWT they were opened with expires
         (`exp` plus a 60 s validation leeway) or its session is logged out, and when the key is
         revoked or expired or the organization is deleted (re-checked at most every 2 s). SSE
-        streams also end after 30 minutes; reconnect. At most 100 `/events` streams per
-        organization are open at once.
+        streams also end after 30 minutes and when the server stops, for example for an update;
+        reconnect. A client that takes no byte for 60 s is disconnected. At most 100 `/events`
+        streams per organization are open at once.
       operationId: sseEventsHandler
       parameters:
         - name: queue
           in: query
-          description: Only events for this queue (must be inside the key's scope, else 403)
+          description: Only events for this queue (must be inside the key's scope, else 403); `*` is every queue
           schema:
             type: string
+        - name: queues
+          in: query
+          description: Only events for these queues, separated by commas
+          schema:
+            type: string
+          example: emails,billing
         - name: job_id
           in: query
-          description: Only events for this job
+          description: Only events for this job, which must exist
+          schema:
+            type: string
+        - name: worker_id
+          in: query
+          description: Only the `worker.*` events of this worker
           schema:
             type: string
         - name: events
           in: query
-          description: Comma-separated event names to keep (e.g. `job.created,job.completed`)
+          description: |
+            Event names to keep, separated by commas; `*` is every event. `job.status_changed`, the
+            name the SDKs use, is `job.status`. Unknown names answer `400`.
           schema:
             type: string
+          example: job.completed,job.failed
       responses:
         '200':
           description: SSE stream
@@ -3272,8 +3912,28 @@ paths:
             text/event-stream:
               schema:
                 $ref: '#/components/schemas/RealtimeEvent'
+        '400':
+          description: A filter that no event can match
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Invalid token, or it expired between authentication and the start of the stream
+        '403':
+          description: A queue of the filter is outside the API key's queue scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: |
+            `job_id` is unknown, belongs to another organization, or is in a queue outside the key's
+            scope or the filter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: Too many SSE connections for the organization (100 `/events` streams)
 
@@ -3283,8 +3943,10 @@ paths:
       summary: Job status SSE stream
       description: |
         Subscribe to status updates for a specific job. The stream ends when the job reaches a
-        terminal status, when the access token expires or its session is logged out, and after
-        30 minutes. At most 100 job streams per organization are open at once.
+        terminal status, when the access token expires or its session is logged out, after
+        30 minutes and when the server stops. At most 100 job streams per organization are open at
+        once. It sends `job.status` only: the current status first (with an empty `old_status`),
+        then every change it sees, looking every 2 s.
       operationId: sseJobHandler
       parameters:
         - name: id
@@ -3324,8 +3986,9 @@ paths:
       description: |
         Subscribe to statistics updates for a specific queue. The counts are computed once per
         queue every few seconds and shared by all streams of that queue. The stream ends when
-        the access token expires or its session is logged out, and after 30 minutes. At most 100
-        queue streams per organization are open at once.
+        the access token expires or its session is logged out, after 30 minutes and when the server
+        stops. At most 100 queue streams per organization are open at once. It sends `queue.stats`
+        only, every 5 s.
       operationId: sseQueueHandler
       parameters:
         - name: name
@@ -3413,6 +4076,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     post:
       tags: [Schedules]
       summary: Create schedule
@@ -3440,6 +4107,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/schedules/{id}:
     get:
@@ -3462,13 +4135,21 @@ paths:
                 $ref: '#/components/schemas/Schedule'
         '404':
           description: Schedule not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     put:
       tags: [Schedules]
       summary: Update schedule
       description: |
         Update an existing schedule. A new `cron_expression` or `timezone` recomputes the next
         run and is a `400` when the expression names a date that never occurs or has no upcoming
-        run.
+        run. Sending the stored values again leaves the next run as it is, also when it is due.
+
+        `queue_name` moves the schedule to another queue, by the rules of a new schedule: the
+        queue must be one of the API key's (`403`), and a new queue counts against the plan's
+        queue limit (`429`).
 
         `is_active: true` on a paused schedule re-activates it like `POST /schedules/{id}/resume`:
         it is checked against the plan's schedule limit (429 `QUOTA_EXCEEDED`) and the next run is
@@ -3505,7 +4186,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
-          description: '`payload_template` is larger than the plan''s payload cap'
+          description: >-
+            `payload_template` is larger than the plan's payload cap, or `queue_name` is outside
+            the API key's queues
           content:
             application/json:
               schema:
@@ -3514,12 +4197,17 @@ paths:
           description: Schedule not found
         '429':
           description: >-
-            `QUOTA_EXCEEDED` (resource `schedules`): `is_active: true` re-activates a paused
-            schedule while the organization is at its schedule limit
+            `QUOTA_EXCEEDED` (resource `schedules` or `queues`): `is_active: true` re-activates a
+            paused schedule while the organization is at its schedule limit, or the plan has no
+            room for the queue it would open
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
     delete:
       tags: [Schedules]
       summary: Delete schedule
@@ -3536,6 +4224,10 @@ paths:
           description: Schedule deleted
         '404':
           description: Schedule not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/schedules/{id}/pause:
     post:
@@ -3558,12 +4250,18 @@ paths:
                 $ref: '#/components/schemas/Schedule'
         '404':
           description: Schedule not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/schedules/{id}/resume:
     post:
       tags: [Schedules]
       summary: Resume schedule
-      description: Resume a paused schedule
+      description: >-
+        Resume a paused schedule. The next run counts from now. A schedule that is not paused
+        stays as it is, also when its next run is due.
       operationId: resumeSchedule
       parameters:
         - name: id
@@ -3588,6 +4286,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /api/v1/schedules/{id}/trigger:
     post:
@@ -3623,6 +4323,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /api/v1/schedules/{id}/history:
     get:
@@ -3667,6 +4369,10 @@ paths:
                   $ref: '#/components/schemas/ScheduleRun'
         '404':
           description: Schedule not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   # Outgoing Webhook Endpoints
   /api/v1/outgoing-webhooks:
@@ -3684,12 +4390,21 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/OutgoingWebhook'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     post:
       tags: [Outgoing Webhooks]
       summary: Create outgoing webhook
       description: |
         Create a new outgoing webhook configuration.
         The webhook will be called when any of the subscribed events occur.
+
+        A delivery is stored before it is sent and survives a restart of the server. It is
+        repeated until the URL answers 2xx or five attempts have failed: 10 seconds, 1 minute,
+        5 minutes and 25 minutes after the attempt before. Delivery is **at least once**, so the
+        same one can arrive twice; the `id` in the body is the same on every attempt.
 
         Deliveries (and `POST /outgoing-webhooks/{id}/test`, and the per-job `completion_webhook`
         callbacks) never follow redirects: a `3xx` answer is the response, the delivery is
@@ -3711,6 +4426,12 @@ paths:
                 $ref: '#/components/schemas/OutgoingWebhook'
         '400':
           description: Invalid request
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
 
   /api/v1/outgoing-webhooks/{id}:
     parameters:
@@ -3733,6 +4454,10 @@ paths:
                 $ref: '#/components/schemas/OutgoingWebhook'
         '404':
           description: Webhook not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
     put:
       tags: [Outgoing Webhooks]
       summary: Update outgoing webhook
@@ -3766,6 +4491,10 @@ paths:
           description: Webhook not found
         '429':
           description: Plan webhook cap reached (QUOTA_EXCEEDED) when re-enabling
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidBody'
     delete:
       tags: [Outgoing Webhooks]
       summary: Delete outgoing webhook
@@ -3775,6 +4504,10 @@ paths:
           description: Webhook deleted
         '404':
           description: Webhook not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/outgoing-webhooks/{id}/test:
     parameters:
@@ -3799,6 +4532,10 @@ paths:
                 $ref: '#/components/schemas/TestWebhookResponse'
         '404':
           description: Webhook not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/outgoing-webhooks/{id}/deliveries:
     parameters:
@@ -3831,6 +4568,10 @@ paths:
                   $ref: '#/components/schemas/OutgoingWebhookDelivery'
         '404':
           description: Webhook not found
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /api/v1/outgoing-webhooks/{id}/retry/{delivery_id}:
     parameters:
@@ -3860,9 +4601,11 @@ paths:
         - Cannot retry successful deliveries (returns 400)
         - Maximum 10 total attempts per delivery (returns 400 when exceeded)
         - Deliveries removed by the plan retention sweep can no longer be retried
-        - Only one retry of a delivery sends at a time. A retry that loses to another retry of the
-          same delivery (the automatic retry waiting out its backoff, or a second click) answers
-          `409` and sends nothing; a delivery that succeeded in the meantime answers success
+        - While an attempt of the same delivery is on its way (or after a second click) the answer
+          is `409` and nothing is sent; a delivery that succeeded in the meantime answers success
+
+        It sends at once, also while the next automatic attempt is still waiting
+        (`next_attempt_at`). If it fails, the planned attempts stay as they were.
       operationId: retryOutgoingWebhookDelivery
       responses:
         '200':
@@ -3887,15 +4630,49 @@ paths:
           description: Webhook or delivery not found
         '409':
           description: >-
-            `CONFLICT` ("A retry of this delivery is already in progress"): another retry of this
-            delivery owns it
+            `CONFLICT` ("A retry of this delivery is already in progress"): an attempt of this
+            delivery is on its way
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
 components:
   responses:
+    Unauthorized:
+      description: Missing or invalid credential
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RateLimited:
+      description: Rate limit exceeded; wait the number of seconds in `Retry-After`
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InvalidBody:
+      description: A field is missing or has the wrong type
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    KeyCreationBusy:
+      description: >-
+        `SERVICE_UNAVAILABLE`: too many keys are being created on this server right now. Nothing
+        was created; repeat the request after `Retry-After` seconds
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     AuthUnavailable:
       description: |
         Authentication is temporarily unavailable: the database could not be reached while
@@ -3920,6 +4697,21 @@ components:
       description: Admin API key for platform administration
 
   schemas:
+    DeletionStarted:
+      type: object
+      description: The deletion took effect, and the rest of the rows goes in the background.
+      required: [success, status, message]
+      properties:
+        success:
+          type: boolean
+          example: true
+        status:
+          type: string
+          enum: [deleting]
+        message:
+          type: string
+          example: The deletion has started and finishes in the background
+
     HealthResponse:
       type: object
       required: [status, database, cache]
@@ -3999,6 +4791,9 @@ components:
       type: object
       required: [organization_id, api_key_id, queues, issued_at, expires_at]
       properties:
+        organization:
+          type: object
+          nullable: true
         organization_id:
           type: string
         api_key_id:
@@ -4048,6 +4843,7 @@ components:
         name:
           type: string
         description:
+          nullable: true
           type: string
         cron_expression:
           type: string
@@ -4072,16 +4868,20 @@ components:
         is_active:
           type: boolean
         last_run_at:
+          nullable: true
           type: string
           format: date-time
         next_run_at:
+          nullable: true
           type: string
           format: date-time
         run_count:
           type: integer
         tags:
-          type: object
+          nullable: true
+          description: Any JSON value, as stored; usually an array of strings
         metadata:
+          nullable: true
           type: object
         created_at:
           type: string
@@ -4108,7 +4908,7 @@ components:
             (day-of-month and day-of-week) are restricted, a day matches if either does; a field
             that starts with `*` (`*` or `*/N`) is unrestricted, so the day fields then combine
             with AND (`0 0 */2 * 1` = odd days that are Mondays), as in Vixie cron. A date that
-            never occurs (`0 0 30 2 *`) is a 400.
+            never occurs (`0 0 30 2 *`) is a 400. The shortest interval is one second.
         timezone:
           type: string
           default: UTC
@@ -4136,8 +4936,10 @@ components:
           maximum: 86400
         tags:
           type: object
+          description: Copied into every job. At most 64 KB as JSON
         metadata:
           type: object
+          description: At most 64 KB as JSON
 
     CreateScheduleResponse:
       type: object
@@ -4150,6 +4952,7 @@ components:
         cron_expression:
           type: string
         next_run_at:
+          nullable: true
           type: string
           format: date-time
 
@@ -4164,6 +4967,11 @@ components:
           type: string
         timezone:
           type: string
+        queue_name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Move the schedule to this queue; the rules of `CreateScheduleRequest`
         payload_template:
           type: object
         priority:
@@ -4176,8 +4984,10 @@ components:
           type: boolean
         tags:
           type: object
+          description: At most 64 KB as JSON
         metadata:
           type: object
+          description: At most 64 KB as JSON
 
     TriggerScheduleResponse:
       type: object
@@ -4198,6 +5008,7 @@ components:
         schedule_id:
           type: string
         job_id:
+          nullable: true
           type: string
         status:
           type: string
@@ -4208,6 +5019,7 @@ components:
             ended `failed`, `deadletter` or `cancelled`. A run with no job (nothing was
             enqueued, or retention removed the job) keeps the status stored with the run.
         error_message:
+          nullable: true
           type: string
         started_at:
           type: string
@@ -4249,6 +5061,25 @@ components:
       type: object
       required: [id, name, slug, plan_tier, settings, created_at, updated_at]
       properties:
+        custom_limits:
+          type: object
+          nullable: true
+        stripe_customer_id:
+          type: string
+          nullable: true
+        stripe_subscription_id:
+          type: string
+          nullable: true
+        stripe_subscription_status:
+          type: string
+          nullable: true
+        stripe_current_period_end:
+          type: string
+          format: date-time
+          nullable: true
+        stripe_cancel_at_period_end:
+          type: boolean
+          nullable: true
         id:
           type: string
         name:
@@ -4259,6 +5090,7 @@ components:
           type: string
           enum: [free, starter, pro, enterprise]
         billing_email:
+          nullable: true
           type: string
           format: email
           description: Stored lower-cased.
@@ -4359,7 +5191,7 @@ components:
           type: string
           minLength: 3
           maxLength: 50
-          pattern: '^[a-z0-9][a-z0-9-]*[a-z0-9]$'
+          pattern: '^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$'
         billing_email:
           type: string
           format: email
@@ -4382,6 +5214,9 @@ components:
             unconfirmed.
         settings:
           type: object
+          description: >-
+            Replaces the stored settings. `webhook_token` in it is ignored: the server makes it
+            (`POST /api/v1/organizations/webhook-token/regenerate`)
 
     JobHistoryEvent:
       type: object
@@ -4394,11 +5229,12 @@ components:
         event_type:
           type: string
           description: >-
-            Lifecycle event: `processing` (a claim), `completed`, `retry_scheduled` (a failure or a
+            Lifecycle event: `processing` (a claim), `released` (given back by its worker), `completed`, `retry_scheduled` (a failure or a
             lost lease with retries left), `deadlettered`, `retried` (by a person: job, dead-letter
             queue or workflow retry, named in `details.source`; `details.reopened` marks a
             dependent that came back with the job) or `cancelled` (`details.source` for a request,
-            `details.reason` for a sweep). REST and gRPC record the same events. The creation is
+            `details.reason` when the server did it: a job it waits for was deleted or cannot
+            complete, or its workflow was cancelled). REST and gRPC record the same events. The creation is
             not recorded: see the job's `created_at`.
         worker_id:
           type: [string, 'null']
@@ -4426,6 +5262,16 @@ components:
           updated_at,
         ]
       properties:
+        workflow_id:
+          type: string
+          nullable: true
+        dependency_mode:
+          type: string
+          nullable: true
+          description: "`all` or `any`"
+        dependencies_met:
+          type: boolean
+          nullable: true
         id:
           type: string
         organization_id:
@@ -4442,47 +5288,60 @@ components:
         payload:
           type: object
         result:
+          nullable: true
           type: object
         retry_count:
           type: integer
         max_retries:
           type: integer
         last_error:
+          nullable: true
           type: string
         created_at:
           type: string
           format: date-time
         scheduled_at:
+          nullable: true
           type: string
           format: date-time
         started_at:
+          nullable: true
           type: string
           format: date-time
         completed_at:
+          nullable: true
           type: string
           format: date-time
         expires_at:
+          nullable: true
           type: string
           format: date-time
         priority:
           type: integer
         tags:
-          type: object
+          nullable: true
+          description: Any JSON value, as stored; usually an array of strings
         timeout_seconds:
           type: integer
         parent_job_id:
+          nullable: true
           type: string
         completion_webhook:
+          nullable: true
           type: string
           format: uri
         assigned_worker_id:
+          nullable: true
           type: string
         lease_id:
+          nullable: true
           type: string
         lease_expires_at:
+          nullable: true
           type: string
           format: date-time
         idempotency_key:
+          nullable: true
           type: string
         updated_at:
           type: string
@@ -4518,12 +5377,15 @@ components:
           type: string
           format: date-time
         scheduled_at:
+          nullable: true
           type: string
           format: date-time
         started_at:
+          nullable: true
           type: string
           format: date-time
         completed_at:
+          nullable: true
           type: string
           format: date-time
 
@@ -4643,6 +5505,7 @@ components:
         default_timeout:
           type: integer
         rate_limit:
+          nullable: true
           type: integer
           description: Stored and returned; not enforced yet (planned).
         enabled:
@@ -4667,6 +5530,7 @@ components:
         default_timeout:
           type: integer
         rate_limit:
+          nullable: true
           type: integer
           description: Stored and returned; not enforced yet (planned).
         enabled:
@@ -4689,11 +5553,11 @@ components:
           maximum: 86400
           description: Seconds. Values outside 1-86400 are a 400
         rate_limit:
-          type: integer
+          type: [integer, 'null']
           minimum: 1
           maximum: 100000
           description: >-
-            Values outside 1-100000 are a 400 (they were clamped). Stored and returned; not
+            Values outside 1-100000 are a 400 (they were clamped). `null` removes it. Stored and returned; not
             enforced yet (planned). Workers are not throttled to this many jobs per second.
         enabled:
           type: boolean
@@ -4717,6 +5581,10 @@ components:
           type: string
         pending_jobs:
           type: integer
+        scheduled_jobs:
+          type: integer
+          description: >-
+            Delayed jobs, and retries that wait out their backoff. They are not in `pending_jobs`
         processing_jobs:
           type: integer
         completed_jobs_24h:
@@ -4728,9 +5596,14 @@ components:
           type: integer
           description: Jobs in the queue's dead-letter queue now
         avg_processing_time_ms:
+          nullable: true
           type: number
         max_job_age_seconds:
           type: integer
+          nullable: true
+          description: >-
+            How long the oldest job has waited that a worker could take now. A delayed job counts
+            from the time it is due, a workflow step from its release; null when none waits.
         active_workers:
           type: integer
 
@@ -4767,6 +5640,7 @@ components:
         hostname:
           type: string
         worker_type:
+          nullable: true
           type: string
         max_concurrency:
           type: integer
@@ -4781,6 +5655,7 @@ components:
         metadata:
           type: object
         version:
+          nullable: true
           type: string
         registered_at:
           type: string
@@ -4854,10 +5729,10 @@ components:
             its identity instead of leaving the old row to occupy the plan's
             worker cap until the stale-worker reaper clears it (about two
             minutes). Omit it and the server mints a UUID, which is the previous
-            behaviour. An id already owned by a different organization is
-            rejected with 409, and so is, for a queue-scoped key, an id of a
-            worker of this organization that serves a queue outside the key's
-            scope (one neutral message for both).
+            behaviour. An id belongs to its organization: another one may use
+            the same. With a queue-scoped key, an id of a worker of this
+            organization that serves a queue outside the key's scope is
+            rejected with 409.
         queue_name:
           type: string
           minLength: 1
@@ -4923,6 +5798,7 @@ components:
             Queues the key may use. Empty or `*` means every queue; otherwise exact queue names
             and `prefix.*` patterns (see `CreateApiKeyRequest`).
         rate_limit:
+          nullable: true
           type: integer
           description: >-
             Per-key cap in requests per minute (1-10000). Checked together with the organization's
@@ -4940,6 +5816,7 @@ components:
           type: string
           format: date-time
         last_used:
+          nullable: true
           type: string
           format: date-time
           description: >-
@@ -4947,6 +5824,7 @@ components:
             minutes rather than on every request. Do not read it as the
             timestamp of the most recent call.
         expires_at:
+          nullable: true
           type: string
           format: date-time
 
@@ -4981,6 +5859,7 @@ components:
         expires_at:
           type: string
           format: date-time
+          description: With a time zone (`Z` or an offset). A date without one is a `422`
       description: |
         API keys have no per-permission scopes; narrow a key with `queues`. A
         request that sends `permissions` is rejected with 400 VALIDATION_ERROR
@@ -4990,6 +5869,10 @@ components:
       type: object
       required: [id, key, name, created_at]
       properties:
+        queues:
+          type: array
+          items:
+            type: string
         id:
           type: string
         key:
@@ -5001,6 +5884,7 @@ components:
           type: string
           format: date-time
         expires_at:
+          nullable: true
           type: string
           format: date-time
 
@@ -5022,10 +5906,20 @@ components:
           type: integer
           minimum: 1
           maximum: 10000
+          nullable: true
           description: >-
+            Leave it out to keep the current cap; `null` removes it (up to 0.1.133 `null` was ignored).
             Per-key cap in requests per minute. Checked together with the organization's plan rate
             limit (first, so a refusal does not use an organization token), so it can only lower
             that limit for this key, never raise it.
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            When the key stops working; must be in the future. Leave it out to keep the current
+            expiry; `null` removes it. Extending an expired key is checked against the plan's
+            API-key limit (429 `QUOTA_EXCEEDED`).
         is_active:
           type: boolean
           description: >-
@@ -5229,7 +6123,7 @@ components:
         limit:
           type: integer
           minimum: 1
-          maximum: 1000
+          maximum: 100
           default: 100
 
     RetryDlqResponse:
@@ -5257,6 +6151,11 @@ components:
       type: object
       required: [confirm]
       properties:
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          nullable: true
         queue_name:
           type: string
           maxLength: 100
@@ -5295,6 +6194,7 @@ components:
           type: string
           format: date-time
         reason:
+          nullable: true
           type: string
 
     ResumeQueueResponse:
@@ -5411,6 +6311,7 @@ components:
         name:
           type: string
         description:
+          nullable: true
           type: string
         status:
           type: string
@@ -5427,12 +6328,15 @@ components:
           type: string
           format: date-time
         started_at:
+          nullable: true
           type: string
           format: date-time
         completed_at:
+          nullable: true
           type: string
           format: date-time
         metadata:
+          nullable: true
           type: object
 
     AddDependenciesRequest:
@@ -5546,8 +6450,10 @@ components:
         deadletter:
           type: integer
         avg_wait_time_ms:
+          nullable: true
           type: number
         avg_processing_time_ms:
+          nullable: true
           type: number
 
     QueueSummary:
@@ -5608,12 +6514,30 @@ components:
           type: string
           format: date-time
         completed_at:
+          nullable: true
           type: string
           format: date-time
 
     # Real-time Events
     RealtimeEvent:
       type: object
+      description: |
+        One realtime event. `type` is the variant; the SSE `event:` name and the name in `events=`
+        is the one in brackets. Unknown types and fields may be added: ignore them.
+
+        | `type` | Sent when | Streams |
+        |---|---|---|
+        | `JobCreated` (`job.created`) | a job is created, not for an idempotent repeat | `/ws`, `/events` |
+        | `JobStatusChange` (`job.status`) | a job's status changes: claimed, completed, failed, cancelled, retried, its lease lost. Not when a delayed job becomes due: it counts as `pending` from then on | `/ws`, `/events`, `/events/jobs/{id}` |
+        | `JobCompleted` (`job.completed`) | right after the change to `completed`, with the result | `/ws`, `/events` |
+        | `JobFailed` (`job.failed`) | an attempt fails, right after the change to `scheduled` (it is retried) or `deadletter` | `/ws`, `/events` |
+        | `WorkerRegistered` (`worker.registered`) | a worker registers, also again | `/ws`, `/events` |
+        | `WorkerHeartbeat` (`worker.heartbeat`) | the status of a worker changes: by a heartbeat, or to `offline` when it has sent none for more than 2 minutes. Not for every heartbeat | `/ws`, `/events` |
+        | `WorkerDeregistered` (`worker.deregistered`) | a worker deregisters | `/ws`, `/events` |
+        | `QueueStats` (`queue.stats`) | every 5 s | `/events/queues/{name}` |
+        | `SystemHealth` (`system.health`) | every 10 s | `/events` |
+        | `Ping` | after connecting, every 30 s, and as the answer to a `Ping` | `/ws` |
+        | `Error` | the stream has a problem; `message` says which | all |
       required: [type, data]
       properties:
         type:
@@ -5633,6 +6557,73 @@ components:
             - Error
         data:
           type: object
+          required: [timestamp]
+          properties:
+            timestamp:
+              type: string
+              format: date-time
+            job_id:
+              type: string
+              description: Job events
+            queue_name:
+              type: string
+              description: Job, worker and queue events
+            priority:
+              type: integer
+              description: "`JobCreated`"
+            old_status:
+              type: string
+              description: "`JobStatusChange`"
+            new_status:
+              type: string
+              description: "`JobStatusChange`"
+            duration_ms:
+              type: integer
+              format: int64
+              description: "`JobCompleted`: from the claim to the completion"
+            result:
+              description: "`JobCompleted`: what the worker sent, any JSON; absent when it sent none"
+            error:
+              type: string
+              description: "`JobFailed`"
+            retry_count:
+              type: integer
+              description: "`JobFailed`: retries so far, this one included when there is one"
+            worker_id:
+              type: string
+              description: Worker events
+            hostname:
+              type: string
+              description: "`WorkerRegistered`"
+            status:
+              type: string
+              enum: [healthy, degraded, draining, offline]
+              description: "`WorkerHeartbeat`"
+            pending:
+              type: integer
+              format: int64
+              description: "`QueueStats`"
+            processing:
+              type: integer
+              format: int64
+              description: "`QueueStats`"
+            completed:
+              type: integer
+              format: int64
+              description: "`QueueStats`"
+            failed:
+              type: integer
+              format: int64
+              description: "`QueueStats`: failed and dead-lettered"
+            database:
+              type: boolean
+              description: "`SystemHealth`"
+            redis:
+              type: boolean
+              description: "`SystemHealth`"
+            message:
+              type: string
+              description: "`Error`"
 
     # Outgoing Webhook Schemas
     OutgoingWebhook:
@@ -5653,7 +6644,6 @@ components:
           type: array
           description: >-
             Subscribed events; see CreateOutgoingWebhookRequest.events for the newer ones
-            (`workflow.completed` and `workflow.failed` are announced at most once).
           items:
             type: string
             enum:
@@ -5682,27 +6672,36 @@ components:
         enabled:
           type: boolean
           description: >-
-            Set to false automatically after 20 consecutive failed deliveries,
-            together with last_status = auto_disabled. Re-enable with
+            Set to false automatically when at least 20 deliveries in a row have
+            failed over at least 24 hours, together with last_status =
+            auto_disabled and a disabled_reason. Re-enable with
             PUT /api/v1/outgoing-webhooks/{id} and {"enabled": true}; that is
             charged against the plan webhook cap and can return
             429 QUOTA_EXCEEDED.
         failure_count:
           type: integer
           description: >-
-            Consecutive failed deliveries. Incremented once per delivery, not
-            once per retry attempt, and reset to 0 by any successful delivery
+            Consecutive failed deliveries. Incremented when a delivery is given
+            up, not by each attempt, and reset to 0 by any successful delivery
             including a successful manual retry.
         last_triggered_at:
+          nullable: true
           type: string
           format: date-time
         last_status:
+          nullable: true
           type: string
           enum: [success, failed, auto_disabled]
           description: >-
-            Outcome of the most recent delivery. auto_disabled means the
-            consecutive-failure threshold was reached and the webhook was
-            disabled.
+            Outcome of the most recent attempt. auto_disabled means that the
+            server disabled the webhook, see disabled_reason.
+        disabled_reason:
+          type: string
+          nullable: true
+          description: >-
+            Why the server disabled the webhook: how many deliveries failed, since
+            when, and the last error. Null unless it did, and after the webhook is
+            enabled again
         created_at:
           type: string
           format: date-time
@@ -5733,14 +6732,12 @@ components:
               `deadletter`, with the same `data`.
             - `job.retried`: a `failed`, `deadletter` or `cancelled` job put back to `pending` by
               `POST /api/v1/jobs/{id}/retry`, `POST /api/v1/jobs/dlq/retry` or
-              `POST /api/v1/workflows/{id}/retry` (`data.old_status`, `data.source`).
+              `POST /api/v1/workflows/{id}/retry` (`data.old_status`, `data.source`), and the
+              dependents that come back with it.
             - `workflow.completed` / `workflow.failed`: a workflow finished with no / at least
               one failed or dead-lettered job (a cancelled workflow sends neither). Announced
-              **at most once** per outcome: a scheduler pass every 10 s marks the outcome
-              announced and commits, then queues the event in memory. So no outcome is sent
-              twice, but one is lost if the process stops between that commit and the delivery
-              being recorded, if the delivery queue is full at that moment, or if recording the
-              delivery fails; a failed workflow retried with `POST /api/v1/workflows/{id}/retry`
+              once per outcome by a scheduler pass every 10 s, which stores the deliveries with
+              it. A failed workflow retried with `POST /api/v1/workflows/{id}/retry`
               before the next pass (within about 10 s) never announces that `workflow.failed`,
               only the outcome it reaches after the retry; an outcome more than an hour old at
               the pass is never sent. Confirm with `GET /api/v1/workflows/{id}`.
@@ -5798,9 +6795,10 @@ components:
           maxLength: 2048
         events:
           type: array
+          minItems: 1
           description: >-
-            Replaces the subscribed events; the values of CreateOutgoingWebhookRequest.events
-            (`workflow.completed` and `workflow.failed` are announced at most once).
+            Replaces the subscribed events, at least one; the values of
+            CreateOutgoingWebhookRequest.events
           items:
             type: string
         secret:
@@ -5824,7 +6822,7 @@ components:
           type: boolean
           description: >-
             Set true to re-enable a webhook, including one that was
-            auto-disabled after 20 consecutive failed deliveries. Re-enabling is
+            disabled by the server (see disabled_reason). Re-enabling is
             charged against the plan webhook cap and can return
             429 QUOTA_EXCEEDED.
 
@@ -5835,10 +6833,12 @@ components:
         success:
           type: boolean
         status_code:
+          nullable: true
           type: integer
         response_time_ms:
           type: integer
         error:
+          nullable: true
           type: string
 
     OutgoingWebhookDelivery:
@@ -5856,6 +6856,7 @@ components:
         status:
           type: string
           enum: [pending, success, failed]
+          description: "`pending`: no attempt has ended yet"
         status_code:
           type: integer
           nullable: true
@@ -5869,15 +6870,25 @@ components:
           nullable: true
           description: >-
             Why the delivery failed (`HTTP 503`, a transport error such as a refused connection or
-            timeout, or `Invalid webhook URL: ...`); null on success
+            timeout, `Invalid webhook URL: ...`, or `Not sent: ...`); null on success
         attempts:
           type: integer
+          description: Attempts so far, manual ones included
+        next_attempt_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            When the server sends it (again) by itself; null when no attempt is planned. A
+            `failed` delivery with this set is not given up yet
         created_at:
           type: string
           format: date-time
         delivered_at:
+          nullable: true
           type: string
           format: date-time
+          description: When it was delivered; null for a failure
 
     # Webhook Token Schema
     WebhookTokenResponse:
@@ -5899,6 +6910,8 @@ components:
       type: object
       required: [plan, limits, usage, warnings]
       properties:
+        plan_display_name:
+          type: string
         plan:
           type: string
           enum: [free, starter, pro, enterprise]
@@ -5976,6 +6989,9 @@ components:
     UsageItem:
       type: object
       properties:
+        is_disabled:
+          type: boolean
+          description: The plan allows none of this resource
         current:
           type: integer
         limit:
@@ -6017,30 +7033,14 @@ components:
 
     AdminOrganizationSummary:
       type: object
+      required: [id, name, slug, plan_tier, created_at, updated_at, usage]
       properties:
         id:
           type: string
-        name:
-          type: string
-        slug:
-          type: string
-        plan_tier:
-          type: string
-        is_active:
+        deleting:
           type: boolean
-        jobs_today:
-          type: integer
-        active_jobs:
-          type: integer
-        created_at:
-          type: string
-          format: date-time
-
-    AdminOrganizationDetail:
-      type: object
-      properties:
-        id:
-          type: string
+          description: >-
+            Its data is being deleted in the background; it cannot be restored. Absent otherwise
         name:
           type: string
         slug:
@@ -6049,70 +7049,105 @@ components:
           type: string
         billing_email:
           type: string
-        is_active:
-          type: boolean
-        settings:
-          type: object
-        stripe_customer_id:
-          type: string
           nullable: true
-          description: Stripe customer ID linked to this organization
-        stripe_subscription_id:
-          type: string
-          nullable: true
-          description: Stripe subscription ID for billing
-        stripe_subscription_status:
-          type: string
-          nullable: true
-          description: Stripe subscription status (active, past_due, canceled, etc.)
-        stripe_current_period_end:
-          type: string
-          format: date-time
-          nullable: true
-          description: Current billing period end date
-        stripe_cancel_at_period_end:
-          type: boolean
-          nullable: true
-          description: Whether subscription will cancel at period end
-        usage:
-          $ref: '#/components/schemas/ResourceUsage'
-        resource_counts:
-          type: object
-          properties:
-            queues:
-              type: integer
-            workers:
-              type: integer
-            api_keys:
-              type: integer
-            schedules:
-              type: integer
-            workflows:
-              type: integer
-            webhooks:
-              type: integer
         created_at:
           type: string
           format: date-time
         updated_at:
           type: string
           format: date-time
+        usage:
+          type: object
+          required: [jobs_today, active_jobs, queues, workers, api_keys]
+          properties:
+            jobs_today: {type: integer}
+            active_jobs: {type: integer}
+            queues: {type: integer}
+            workers: {type: integer}
+            api_keys: {type: integer}
+
+    AdminOrganizationDetail:
+      type: object
+      required: [id, name, slug, plan_tier, settings, created_at, updated_at, usage_info, api_keys_count, total_jobs]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        slug:
+          type: string
+        plan_tier:
+          type: string
+        plan_set_by_operator:
+          type: boolean
+          description: >-
+            An operator set `plan_tier` by hand and it is not the plan the Stripe subscription pays
+            for. Stripe events do not change it.
+        billing_email:
+          type: string
+          nullable: true
+        settings:
+          type: object
+        custom_limits:
+          type: object
+          nullable: true
+        stripe_customer_id:
+          type: string
+          nullable: true
+        stripe_subscription_id:
+          type: string
+          nullable: true
+        stripe_subscription_status:
+          type: string
+          nullable: true
+        stripe_current_period_end:
+          type: string
+          format: date-time
+          nullable: true
+        stripe_cancel_at_period_end:
+          type: boolean
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        usage_info:
+          $ref: '#/components/schemas/UsageInfo'
+        api_keys_count:
+          type: integer
+        total_jobs:
+          type: integer
 
     AdminUpdateOrganizationRequest:
       type: object
       description: |
-        Update organization settings. All fields are optional.
-        
+        Update organization settings. All fields are optional; a field that is left out keeps its
+        value, and a field that is not listed here is refused with `422`.
+
         When setting `stripe_subscription_id`, the backend will auto-reconcile with Stripe API
         to fetch the correct plan tier, subscription status, and billing period from Stripe.
+
+        `plan_tier` is the operator's decision: later Stripe events (a renewal, a change in the
+        portal, the end of the subscription) keep it. Stripe decides again once the plan set here
+        is the one the subscription pays for, when another `stripe_subscription_id` is linked
+        without a `plan_tier`, or when the organization buys a plan through
+        `POST /billing/checkout`. A live subscription goes on charging whatever is set here.
       properties:
         name:
           type: string
+          minLength: 3
+          maxLength: 100
         plan_tier:
           type: string
           enum: [free, starter, pro, enterprise]
         is_active:
           type: boolean
+          description: >-
+            Kept for clients that send it. `true` is accepted for an organization that is not
+            deleted and changes nothing; `false` is a `400`, because an organization cannot be
+            suspended. Use `DELETE` without `hard_delete` to stop it and keep its data.
         billing_email:
           type: string
           format: email
@@ -6121,6 +7156,9 @@ components:
             clears a change the organization still had pending.
         settings:
           type: object
+          description: >-
+            Replaces the stored settings. `webhook_token` in it is ignored: the server makes it
+            (`POST /api/v1/organizations/webhook-token/regenerate`)
         custom_limits:
           type: object
           nullable: true
@@ -6139,7 +7177,8 @@ components:
               Before 0.1.126 it was enforced as one request per second.
 
             Unknown keys, non-integers and any other negative or out-of-range value are a
-            `400 VALIDATION_ERROR`.
+            `400 VALIDATION_ERROR`, and so is a `max_payload_size_bytes` above 1 MiB (1048576), the
+            largest payload the API accepts.
           properties:
             max_jobs_per_day: {type: integer, nullable: true, minimum: -1}
             max_active_jobs: {type: integer, nullable: true, minimum: -1}
@@ -6149,7 +7188,7 @@ components:
             max_schedules: {type: integer, nullable: true, minimum: -1}
             max_workflows: {type: integer, nullable: true, minimum: -1}
             max_webhooks: {type: integer, nullable: true, minimum: -1}
-            max_payload_size_bytes: {type: integer, nullable: true, minimum: 0}
+            max_payload_size_bytes: {type: integer, nullable: true, minimum: 0, maximum: 1048576}
             rate_limit_requests_per_second: {type: integer, nullable: true, minimum: 0}
             rate_limit_burst: {type: integer, nullable: true, minimum: 0}
             job_retention_days: {type: integer, nullable: true, minimum: 0, maximum: 36500}
@@ -6165,31 +7204,43 @@ components:
           nullable: true
           description: Link a Stripe subscription (triggers auto-reconciliation with Stripe)
           example: sub_1Sf9GgDtp6Ou1g6CEOL29LqS
-        stripe_subscription_status:
-          type: string
-          nullable: true
-          description: Subscription status (usually auto-filled by reconciliation)
-          enum: [active, past_due, canceled, unpaid, incomplete, trialing]
 
     PlatformStats:
       type: object
+      required: [organizations, jobs, workers, system]
       properties:
-        total_organizations:
-          type: integer
-        active_organizations:
-          type: integer
-        total_jobs_24h:
-          type: integer
-        completed_jobs_24h:
-          type: integer
-        failed_jobs_24h:
-          type: integer
-        active_workers:
-          type: integer
-        organizations_by_plan:
+        organizations:
           type: object
-          additionalProperties:
-            type: integer
+          properties:
+            total: {type: integer}
+            by_plan:
+              type: array
+              items:
+                type: object
+                properties:
+                  plan: {type: string}
+                  count: {type: integer}
+            created_today: {type: integer}
+            created_this_week: {type: integer}
+        jobs:
+          type: object
+          properties:
+            total_active: {type: integer}
+            pending: {type: integer}
+            processing: {type: integer}
+            completed_24h: {type: integer}
+            failed_24h: {type: integer}
+        workers:
+          type: object
+          properties:
+            total: {type: integer}
+            healthy: {type: integer}
+            degraded: {type: integer}
+        system:
+          type: object
+          properties:
+            api_version: {type: string}
+            uptime_seconds: {type: integer}
 
     # Job Processing Schemas
     ClaimJobsRequest:
@@ -6241,9 +7292,11 @@ components:
         timeout_seconds:
           type: integer
         lease_expires_at:
+          nullable: true
           type: string
           format: date-time
         lease_id:
+          nullable: true
           type: string
           description: >-
             Fencing token for this lease. Echo it back in complete/fail/heartbeat
@@ -6257,7 +7310,8 @@ components:
           type: object
           description: >-
             Optional result data to store with the job. NUL characters (`\u0000`), which the
-            database cannot store, are removed; a completion is never refused for its text.
+            database cannot store, are removed; a completion is never refused for its text. The
+            whole request may have 2 MiB; over gRPC a result may have 1 MiB.
         worker_id:
           type: string
         lease_id:
@@ -6285,6 +7339,21 @@ components:
             Required lease fencing token from the claim response. Failure
             succeeds only if it matches the job's current lease (409
             LEASE_EXPIRED otherwise). A missing value is a 422 VALIDATION_ERROR.
+
+    ReleaseJobRequest:
+      type: object
+      required: [worker_id, lease_id]
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The worker that claimed the job
+        lease_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Lease id from the claim
 
     HeartbeatJobRequest:
       type: object
@@ -6489,23 +7558,27 @@ components:
     # Billing Schemas
     BillingStatus:
       type: object
-      required: [plan_tier]
+      required: [plan_tier, has_stripe_customer]
       properties:
         plan_tier:
           type: string
           enum: [free, starter, pro, enterprise]
         has_stripe_customer:
           type: boolean
-        stripe_customer_id:
+        stripe_subscription_id:
           type: string
-        subscription_status:
+          nullable: true
+        stripe_subscription_status:
           type: string
-          enum: [active, canceled, past_due, trialing, incomplete]
-        current_period_end:
+          nullable: true
+          description: Stripe subscription status (active, past_due, canceled, ...)
+        stripe_current_period_end:
           type: string
           format: date-time
-        cancel_at_period_end:
+          nullable: true
+        stripe_cancel_at_period_end:
           type: boolean
+          nullable: true
 
     CreateCheckoutRequest:
       type: object
@@ -6591,36 +7664,130 @@ components:
           type: string
           minLength: 3
           maxLength: 50
+          pattern: '^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$'
         billing_email:
           type: string
           format: email
         plan_tier:
           type: string
           enum: [free, starter, pro, enterprise]
-          default: free
+          description: Defaults to the server's `DEFAULT_PLAN_TIER` (`free` unless it is set)
         settings:
           type: object
+          description: At most 64 KB. `webhook_token` is always generated
+        custom_limits:
+          type: object
+          nullable: true
+          description: Same rules as in `AdminUpdateOrganizationRequest`
 
     AdminCreateOrganizationResponse:
       type: object
-      required: [id, name, slug, plan_tier, api_key]
+      required: [organization, api_key]
+      properties:
+        organization:
+          $ref: '#/components/schemas/Organization'
+        api_key:
+          $ref: '#/components/schemas/AdminApiKey'
+
+    AdminApiKey:
+      type: object
+      required: [id, key, name, created_at]
       properties:
         id:
           type: string
+        key:
+          type: string
+          description: The API key itself, shown only once
         name:
-          type: string
-        slug:
-          type: string
-        plan_tier:
-          type: string
-        api_key:
-          type: string
-          description: Initial API key (shown only once)
-        api_key_id:
           type: string
         created_at:
           type: string
           format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the key stops working; null means never
+        rate_limit:
+          type: integer
+          nullable: true
+          description: The key's own cap in requests per minute; null means the plan's limit only
+
+    CreatedOrganization:
+      type: object
+      required: [organization, api_key]
+      properties:
+        organization:
+          $ref: '#/components/schemas/Organization'
+        api_key:
+          $ref: '#/components/schemas/InitialApiKey'
+
+    WorkflowDetailResponse:
+      type: object
+      required: [id, organization_id, name, status, jobs, dependencies, progress, created_at]
+      properties:
+        id: {type: string}
+        organization_id: {type: string}
+        name: {type: string}
+        description: {type: string, nullable: true}
+        status:
+          type: string
+          enum: [pending, running, completed, failed, cancelled]
+        jobs:
+          type: array
+          items:
+            type: object
+            properties:
+              key: {type: string, nullable: true}
+              id: {type: string}
+              organization_id: {type: string}
+              queue: {type: string}
+              job_type: {type: string}
+              payload: {}
+              status: {type: string}
+              priority: {type: integer}
+              attempt: {type: integer}
+              max_retries: {type: integer}
+              backoff_type: {type: string}
+              timeout_ms: {type: integer, nullable: true}
+              created_at: {type: string, format: date-time}
+              scheduled_at: {type: string, format: date-time, nullable: true}
+              started_at: {type: string, format: date-time, nullable: true}
+              completed_at: {type: string, format: date-time, nullable: true}
+              failed_at: {type: string, format: date-time, nullable: true}
+              next_retry_at: {type: string, format: date-time, nullable: true}
+              result: {nullable: true}
+              error:
+                type: object
+                nullable: true
+                properties:
+                  type: {type: string}
+                  message: {type: string}
+                  stack: {type: string, nullable: true}
+              metadata: {type: object, nullable: true}
+              workflow_id: {type: string, nullable: true}
+              parent_job_id: {type: string, nullable: true}
+        dependencies:
+          type: array
+          items:
+            type: object
+            properties:
+              parent_job_id: {type: string}
+              child_job_id: {type: string}
+              dependency_type: {type: string}
+        progress:
+          type: object
+          properties:
+            total: {type: integer}
+            completed: {type: integer}
+            failed: {type: integer}
+            pending: {type: integer}
+            processing: {type: integer}
+            cancelled: {type: integer}
+        created_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time, nullable: true}
+        completed_at: {type: string, format: date-time, nullable: true}
+        metadata: {type: object, nullable: true}
 
 security:
   - bearerAuth: []

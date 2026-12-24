@@ -182,10 +182,11 @@ pub struct OrganizationInfo {
     pub billing_email: Option<String>,
 }
 
-/// Maximum login attempts per key prefix per minute
-const LOGIN_RATE_LIMIT: i64 = 5;
-/// Rate limit window in seconds
-const LOGIN_RATE_LIMIT_WINDOW: i64 = 60;
+/// Failed logins with one key per window. Successful ones are not counted: many
+/// processes share a key, and each of them signs in.
+const FAILED_LOGIN_LIMIT: u32 = 5;
+/// Window of [`FAILED_LOGIN_LIMIT`] in seconds; it starts with the first failure.
+const FAILED_LOGIN_WINDOW_SECS: u64 = 60;
 
 /// Login handler - exchange API key for JWT tokens
 ///
@@ -198,7 +199,8 @@ const LOGIN_RATE_LIMIT_WINDOW: i64 = 60;
 ///
 /// `503` with `Retry-After` when the key could not be checked (the legacy-key
 /// scan stayed busy, or the database is unreachable): a retry can succeed, so
-/// it must not look like a bad key (401) or a server bug (500).
+/// it must not look like a bad key (401) or a server bug (500). `429` with
+/// `Retry-After` after [`FAILED_LOGIN_LIMIT`] failures with the same key.
 pub async fn login(
     State(state): State<AppState>,
     crate::api::middleware::client_ip::PeerAddr(peer): crate::api::middleware::client_ip::PeerAddr,
@@ -211,12 +213,17 @@ pub async fn login(
         .await
         .map_err(|(status, body)| {
             let mut response = (status, body).into_response();
-            if status == StatusCode::SERVICE_UNAVAILABLE {
+            let retry_after = match status {
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    Some(crate::api::middleware::auth::AUTH_RETRY_AFTER_SECS)
+                }
+                StatusCode::TOO_MANY_REQUESTS => Some(FAILED_LOGIN_WINDOW_SECS),
+                _ => None,
+            };
+            if let Some(secs) = retry_after {
                 response.headers_mut().insert(
                     axum::http::header::RETRY_AFTER,
-                    axum::http::HeaderValue::from(
-                        crate::api::middleware::auth::AUTH_RETRY_AFTER_SECS,
-                    ),
+                    axum::http::HeaderValue::from(secs),
                 );
             }
             response
@@ -232,39 +239,33 @@ async fn login_inner(
     // `sp_live_` / `sp_test_`: safe to log, unlike the key itself.
     let key_prefix = req.api_key.chars().take(8).collect::<String>();
 
-    // Rate limit login attempts to prevent brute force.
     // Bucket on a hash of the FULL submitted key: bucketing on the 8-char
     // prefix put every "sp_live_" key in one shared bucket, so 5 failed
     // attempts by anyone locked out logins for every customer (and gave
     // attackers a trivial login DoS).
-    let rate_limit_id = {
+    let failures_key = {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(req.api_key.as_bytes());
-        hex::encode(&hasher.finalize()[..8])
+        format!("login_failures:{}", hex::encode(&hasher.finalize()[..8]))
     };
-
     if let Some(ref cache) = state.cache {
-        let rate_key = format!("login_attempts:{}", rate_limit_id);
-
-        // Check current attempt count
-        if let Ok(Some(count_str)) = cache.get(&rate_key).await {
-            if let Ok(count) = count_str.parse::<i64>() {
-                if count >= LOGIN_RATE_LIMIT {
-                    warn!(prefix = %key_prefix, "Login rate limit exceeded");
-                    return Err((
-                        StatusCode::TOO_MANY_REQUESTS,
-                        Json(ErrorResponse::rate_limited()),
-                    ));
-                }
-            }
+        let failures = cache.get(&failures_key).await.ok().flatten();
+        if failures.is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n >= FAILED_LOGIN_LIMIT)) {
+            warn!(prefix = %key_prefix, "Login rate limit exceeded");
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrorResponse::rate_limited()),
+            ));
         }
-
-        // Increment attempt count
-        let _ = cache
-            .increment(&rate_key, LOGIN_RATE_LIMIT_WINDOW as u64)
-            .await;
     }
+    let count_failure = || async {
+        if let Some(ref cache) = state.cache {
+            let _ = cache
+                .check_rate_limit(&failures_key, FAILED_LOGIN_LIMIT, FAILED_LOGIN_WINDOW_SECS)
+                .await;
+        }
+    };
 
     // Resolve the key through the auth middleware's path: record cache, negative
     // cache, the indexed lookup_hash, then the bounded legacy scan behind the
@@ -287,6 +288,7 @@ async fn login_inner(
         Ok(key) if key.is_active => key,
         Ok(_) | Err((StatusCode::UNAUTHORIZED, _)) => {
             warn!(prefix = %key_prefix, "Login attempt with invalid API key");
+            count_failure().await;
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorResponse::unauthorized()),
@@ -312,6 +314,7 @@ async fn login_inner(
     if let Some(expires_at) = api_key.expires_at {
         if expires_at < Utc::now() {
             warn!(api_key_id = %api_key.id, "Login attempt with expired API key");
+            count_failure().await;
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorResponse::unauthorized()),
@@ -444,73 +447,38 @@ pub async fn refresh_token(
         ));
     }
 
-    // Verify API key is still active before refreshing
-    // Previously, revoked API keys could still use their refresh tokens
-    let api_key_active: Option<(bool,)> =
-        sqlx::query_as("SELECT is_active FROM api_keys WHERE id = $1")
-            .bind(&token_data.claims.api_key_id)
-            .fetch_optional(state.db.pool())
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to check API key status");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse::internal()),
-                )
-            })?;
-
-    match api_key_active {
-        Some((true,)) => {
-            // API key is active, proceed with refresh
-        }
-        Some((false,)) => {
+    // The key has to belong to the organization the token names, be active and
+    // unexpired, and the organization must not be deleted: what the new access
+    // token is checked for on its first use.
+    let key: Option<(bool, Option<DateTime<Utc>>, Vec<String>)> = sqlx::query_as(
+        "SELECT k.is_active, k.expires_at, k.queues FROM api_keys k \
+         INNER JOIN organizations o ON o.id = k.organization_id \
+         WHERE k.id = $1 AND k.organization_id = $2 AND o.plan_tier <> 'deleted'",
+    )
+    .bind(&token_data.claims.api_key_id)
+    .bind(&token_data.claims.org_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|e| {
+        error!(error = %e, "Failed to check API key status");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse::internal()),
+        )
+    })?;
+    let queues = match key {
+        Some((true, expires_at, queues)) if expires_at.is_none_or(|at| at >= Utc::now()) => queues,
+        _ => {
             warn!(
                 api_key_id = %token_data.claims.api_key_id,
-                "Attempted to refresh token for revoked API key"
+                "Attempted to refresh a token whose API key is revoked, expired or deleted"
             );
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorResponse::unauthorized()),
             ));
         }
-        None => {
-            warn!(
-                api_key_id = %token_data.claims.api_key_id,
-                "Attempted to refresh token for deleted API key"
-            );
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse::unauthorized()),
-            ));
-        }
-    }
-
-    // Also check if API key has expired
-    let api_key_expiry: Option<(Option<DateTime<Utc>>,)> =
-        sqlx::query_as("SELECT expires_at FROM api_keys WHERE id = $1")
-            .bind(&token_data.claims.api_key_id)
-            .fetch_optional(state.db.pool())
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to check API key expiration");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse::internal()),
-                )
-            })?;
-
-    if let Some((Some(expires_at),)) = api_key_expiry {
-        if expires_at < Utc::now() {
-            warn!(
-                api_key_id = %token_data.claims.api_key_id,
-                "Attempted to refresh token for expired API key"
-            );
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse::unauthorized()),
-            ));
-        }
-    }
+    };
 
     // Generate new access token
     let now = Utc::now();
@@ -524,7 +492,7 @@ pub async fn refresh_token(
         exp: (now + Duration::hours(access_expiration)).timestamp(),
         nbf: now.timestamp(),
         jti: uuid::Uuid::new_v4().to_string(),
-        queues: token_data.claims.queues,
+        queues,
         token_type: "access".to_string(),
         sid: token_data.claims.sid,
     };
@@ -812,7 +780,7 @@ pub async fn validate_token(
     // to report valid:true for refresh tokens, revoked keys, and expired keys.
     // 500/503 stay errors: reporting them as valid:false would log the user out.
     match crate::api::middleware::auth::authenticate_jwt_token(&state, &body.token).await {
-        Ok(_) => {
+        Ok(ctx) => {
             let token_data = DecodingKey::from_secret(state.settings.jwt.secret.as_bytes())
                 .and_then(|key| decode::<Claims>(&body.token, &key, &Validation::default()))
                 .map_err(|_| {
@@ -824,7 +792,11 @@ pub async fn validate_token(
             Ok(Json(ValidateTokenResponse {
                 valid: true,
                 error: None,
-                claims: Some(token_data.claims),
+                // The scope the key has now, which is the one requests get.
+                claims: Some(Claims {
+                    queues: ctx.queues,
+                    ..token_data.claims
+                }),
             }))
         }
         Err((status, message)) if status == StatusCode::UNAUTHORIZED => {

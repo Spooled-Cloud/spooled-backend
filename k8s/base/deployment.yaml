@@ -22,6 +22,8 @@ spec:
         prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: spooled-backend
+      # A Service called pgbouncer would otherwise set PGBOUNCER_PORT=tcp://...
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -63,28 +65,13 @@ spec:
               containerPort: 50051
               protocol: TCP
           
+          # Every key of spooled-config reaches the server, so a value added
+          # there or in an overlay needs no entry here.
+          envFrom:
+            - configMapRef:
+                name: spooled-config
+
           env:
-            # Server configuration
-            - name: RUST_LOG
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: RUST_LOG
-                  optional: true
-            - name: RUST_ENV
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: RUST_ENV
-                  optional: true
-            # CORS allow-list (browser origins permitted to call the API).
-            # Must include the dashboard origin or the SPA is CORS-blocked.
-            - name: CORS_ALLOWED_ORIGINS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: CORS_ALLOWED_ORIGINS
-                  optional: true
             - name: HOST
               value: "0.0.0.0"
             - name: PORT
@@ -93,60 +80,25 @@ spec:
               value: "9090"
             - name: GRPC_PORT
               value: "50051"
-            
-            # Pod information
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            
-            # Database configuration (via PgBouncer)
+
+            # Database (through PgBouncer) and, for migrations, directly
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: spooled-secrets
                   key: database-url
-            # Direct connection for migrations (bypasses PgBouncer)
             - name: DATABASE_DIRECT_URL
               valueFrom:
                 secretKeyRef:
                   name: spooled-secrets
                   key: database-direct-url
                   optional: true
-            - name: DATABASE_MAX_CONNECTIONS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: DATABASE_MAX_CONNECTIONS
-                  optional: true
-            - name: DATABASE_MIN_CONNECTIONS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: DATABASE_MIN_CONNECTIONS
-                  optional: true
-            
-            # Redis configuration
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:
                   name: spooled-secrets
                   key: redis-url
-            - name: REDIS_POOL_SIZE
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: REDIS_POOL_SIZE
-                  optional: true
-            
+
             # Authentication
             - name: JWT_SECRET
               valueFrom:
@@ -154,60 +106,28 @@ spec:
                   name: spooled-secrets
                   key: jwt-secret
 
-            # X-Admin-Key for /api/v1/admin/* (optional; unset = admin API off)
+            # X-Admin-Key for /api/v1/admin/* (unset = admin API off)
             - name: ADMIN_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: spooled-secrets
                   key: admin-api-key
                   optional: true
+            # Bearer token for /metrics (unset = open)
+            - name: METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: spooled-secrets
+                  key: metrics-token
+                  optional: true
+            - name: TURNSTILE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: spooled-secrets
+                  key: turnstile-secret-key
+                  optional: true
 
-            # Registration and the plan of new organizations
-            - name: REGISTRATION_MODE
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: REGISTRATION_MODE
-                  optional: true
-            - name: DEFAULT_PLAN_TIER
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: DEFAULT_PLAN_TIER
-                  optional: true
-
-            # Login-code email. RUST_ENV=production refuses EMAIL_PROVIDER=console
-            # (the default), so production must set EMAIL_PROVIDER in spooled-config.
-            - name: EMAIL_PROVIDER
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: EMAIL_PROVIDER
-                  optional: true
-            - name: EMAIL_FROM_ADDRESS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: EMAIL_FROM_ADDRESS
-                  optional: true
-            - name: EMAIL_FROM_NAME
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: EMAIL_FROM_NAME
-                  optional: true
-            - name: SMTP_HOST
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: SMTP_HOST
-                  optional: true
-            - name: SMTP_PORT
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: SMTP_PORT
-                  optional: true
+            # Login-code email
             - name: EMAIL_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -226,14 +146,7 @@ spec:
                   name: spooled-secrets
                   key: smtp-password
                   optional: true
-            
-            # Webhook secrets (optional)
-            - name: GITHUB_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: spooled-secrets
-                  key: github-webhook-secret
-                  optional: true
+
             # Stripe billing (all optional; required together for paid plans to work)
             - name: STRIPE_SECRET_KEY
               valueFrom:
@@ -265,69 +178,7 @@ spec:
                   name: spooled-secrets
                   key: stripe-billing-portal-config-id
                   optional: true
-            
-            # OpenTelemetry / Distributed Tracing
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: OTEL_EXPORTER_OTLP_ENDPOINT
-                  optional: true
-            - name: OTEL_SERVICE_NAME
-              value: "spooled-backend"
-            - name: OTEL_RESOURCE_ATTRIBUTES
-              value: "service.namespace=$(POD_NAMESPACE),service.instance.id=$(POD_NAME)"
-            
-            # Logging
-            - name: JSON_LOGS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: JSON_LOGS
-                  optional: true
-            
-            # Security
-            - name: ENABLE_HSTS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: ENABLE_HSTS
-                  optional: true
-            
-            # Worker configuration
-            - name: WORKER_HEARTBEAT_INTERVAL_SECS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: WORKER_HEARTBEAT_INTERVAL_SECS
-                  optional: true
-            - name: WORKER_LEASE_DURATION_SECS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: WORKER_LEASE_DURATION_SECS
-                  optional: true
-            - name: WORKER_MAX_CONCURRENCY
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: WORKER_MAX_CONCURRENCY
-                  optional: true
-            - name: WORKER_FALLBACK_POLL_INTERVAL_SECS
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: WORKER_FALLBACK_POLL_INTERVAL_SECS
-                  optional: true
-            
-            # Rate limiting
-            - name: RATE_LIMIT_REQUESTS_PER_SECOND
-              valueFrom:
-                configMapKeyRef:
-                  name: spooled-config
-                  key: RATE_LIMIT_REQUESTS_PER_SECOND
-                  optional: true
-          
+
           resources:
             requests:
               cpu: 100m

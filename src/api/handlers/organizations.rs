@@ -13,9 +13,10 @@ use uuid::Uuid;
 use crate::api::handlers::require_unrestricted_key;
 use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
+use crate::deletions::Deleted;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ApiKeyContext, CreateOrganizationRequest, Organization, OrganizationSummary,
+    columns, ApiKeyContext, CreateOrganizationRequest, Organization, OrganizationSummary,
     UpdateOrganizationRequest,
 };
 
@@ -404,11 +405,14 @@ pub async fn list(
     Extension(ctx): Extension<ApiKeyContext>,
 ) -> AppResult<Json<Vec<OrganizationSummary>>> {
     // Users can only see their own organization
-    let organizations =
-        sqlx::query_as::<_, Organization>("SELECT * FROM organizations WHERE id = $1")
-            .bind(&ctx.organization_id)
-            .fetch_all(state.db.pool())
-            .await?;
+    let organizations = sqlx::query_as::<_, Organization>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&ctx.organization_id)
+    .fetch_all(state.db.pool())
+    .await?;
 
     let summaries: Vec<OrganizationSummary> = organizations.into_iter().map(Into::into).collect();
     Ok(Json(summaries))
@@ -440,6 +444,17 @@ fn validate_slug(slug: &str) -> Result<(), AppError> {
 /// Maximum settings JSON size
 const MAX_SETTINGS_SIZE: usize = 64 * 1024; // 64KB
 
+/// Refuse organization settings larger than [`MAX_SETTINGS_SIZE`].
+pub(crate) fn check_settings_size(settings: &serde_json::Value) -> AppResult<()> {
+    let size = settings.to_string().len();
+    if size > MAX_SETTINGS_SIZE {
+        return Err(AppError::BadRequest(format!(
+            "Settings too large: {size} bytes (max: {MAX_SETTINGS_SIZE} bytes)"
+        )));
+    }
+    Ok(())
+}
+
 /// Normalize a billing email the way every lookup compares it.
 pub fn normalize_billing_email(email: &str) -> String {
     email.trim().to_lowercase()
@@ -460,11 +475,14 @@ pub fn normalize_billing_email(email: &str) -> String {
 /// not count: they never resolve a login, and letting them block an address
 /// would let anyone stop its real owner from signing up. Soft-deleted orgs do
 /// not count either, matching the email-login lookups.
-pub async fn billing_email_taken(
-    pool: &sqlx::PgPool,
+pub async fn billing_email_taken<'e, E>(
+    executor: E,
     email: &str,
     exclude_org_id: Option<&str>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let (taken,): (bool,) = sqlx::query_as(
         r#"
         SELECT EXISTS (
@@ -478,9 +496,21 @@ pub async fn billing_email_taken(
     )
     .bind(email.trim())
     .bind(exclude_org_id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(taken)
+}
+
+/// The unique index behind [`billing_email_taken`]: that check answers the usual
+/// case, the index the two requests that pass it at the same moment.
+const LOGIN_EMAIL_INDEX: &str = "uq_organizations_login_email";
+
+/// Whether a write failed because another live organization holds the verified
+/// billing email.
+pub(crate) fn is_login_email_conflict(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|e| e.constraint() == Some(LOGIN_EMAIL_INDEX))
 }
 
 /// Create a new organization
@@ -556,6 +586,13 @@ pub async fn create(
         }
     }
 
+    // Before the key is hashed; the insert decides between two at the same moment.
+    let slug_conflict =
+        || AppError::Conflict("Organization with this slug already exists".to_string());
+    if slug_taken(&state, &request.slug).await? {
+        return Err(slug_conflict());
+    }
+
     // Stored unverified: whoever calls this route has not proven they own the
     // address, so email login ignores it until the verification code flow runs.
     let billing_email = request
@@ -585,9 +622,7 @@ pub async fn create(
     );
     let key_prefix: String = raw_key.chars().take(8).collect();
     // Hash before the transaction so a slow bcrypt does not hold the connection.
-    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key, bcrypt::DEFAULT_COST)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to hash API key: {}", e)))?;
+    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key).await?;
     let lookup_hash = crate::models::api_key_lookup_hash(&raw_key);
 
     let key_name = "Initial Admin Key".to_string();
@@ -597,11 +632,10 @@ pub async fn create(
     // an organization that nobody could authenticate to.
     let mut tx = state.db.pool().begin().await?;
     let org = sqlx::query_as::<_, Organization>(
-        r#"
+        concat!(r#"
         INSERT INTO organizations (id, name, slug, plan_tier, billing_email, settings, created_at, updated_at)
         VALUES ($1, $2, $3, $7, $4, $5, $6, $6)
-        RETURNING *
-        "#,
+        RETURNING "#, columns!(organizations)),
     )
     .bind(&org_id)
     .bind(&request.name)
@@ -615,7 +649,7 @@ pub async fn create(
     .await
     .map_err(|e| {
         if e.to_string().contains("duplicate key") {
-            AppError::Conflict("Organization with this slug already exists".to_string())
+            slug_conflict()
         } else {
             AppError::Database(e)
         }
@@ -678,19 +712,30 @@ pub async fn get(
         return Err(AppError::NotFound(format!("Organization {} not found", id)));
     }
 
-    let mut org = sqlx::query_as::<_, OrganizationWithPendingEmail>(
-        "SELECT * FROM organizations WHERE id = $1",
-    )
+    let mut org = sqlx::query_as::<_, OrganizationWithPendingEmail>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        ", pending_billing_email FROM organizations WHERE id = $1"
+    ))
     .bind(&id)
     .fetch_optional(state.db.pool())
     .await?
     .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
 
-    // Queue-scoped keys must not read the inbound webhook ingestion secret.
+    // A queue-scoped key belongs to a worker. It must not read the inbound webhook
+    // secret, nor the billing account, which `GET /billing/status` refuses it too.
     if !ctx.is_unrestricted() {
         if let Some(obj) = org.organization.settings.as_object_mut() {
             obj.remove("webhook_token");
         }
+        org.pending_billing_email = None;
+        org.organization.billing_email = None;
+        org.organization.billing_email_verified_at = None;
+        org.organization.stripe_customer_id = None;
+        org.organization.stripe_subscription_id = None;
+        org.organization.stripe_subscription_status = None;
+        org.organization.stripe_current_period_end = None;
+        org.organization.stripe_cancel_at_period_end = None;
     }
 
     Ok(Json(org))
@@ -711,11 +756,15 @@ pub async fn members(
         return Err(AppError::NotFound(format!("Organization {} not found", id)));
     }
 
-    let org = sqlx::query_as::<_, Organization>("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    let org = sqlx::query_as::<_, Organization>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
 
     #[derive(sqlx::FromRow)]
     struct ApiKeyRow {
@@ -730,7 +779,7 @@ pub async fn members(
         SELECT id, name, queues, created_at
         FROM api_keys
         WHERE organization_id = $1 AND is_active = TRUE
-        ORDER BY created_at ASC
+        ORDER BY created_at ASC, id ASC
         "#,
     )
     .bind(&id)
@@ -742,7 +791,8 @@ pub async fn members(
     let members = keys
         .into_iter()
         .map(|k| {
-            let role = if k.queues.iter().any(|q| q == "*") {
+            // No entry at all means every queue, as everywhere else.
+            let role = if k.queues.is_empty() || k.queues.iter().any(|q| q == "*") {
                 "owner"
             } else {
                 "member"
@@ -779,12 +829,19 @@ pub async fn update(
         return Err(AppError::NotFound(format!("Organization {} not found", id)));
     }
 
-    // Check if org exists
-    let existing = sqlx::query_as::<_, Organization>("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    // Read under a lock and written in the same transaction: a name change used to
+    // write back the settings as they were before, with the webhook token that a
+    // concurrent request had just replaced.
+    let mut tx = state.db.pool().begin().await?;
+    let existing = sqlx::query_as::<_, Organization>(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1 FOR NO KEY UPDATE"
+    ))
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
 
     // No duplicate check: a 409 here would let any API key holder test which
     // addresses have an account (email enumeration). The address is stored
@@ -801,15 +858,7 @@ pub async fn update(
 
     // Validate settings size to prevent large payloads
     let settings = if let Some(ref new_settings) = request.settings {
-        let settings_str = serde_json::to_string(new_settings)
-            .map_err(|_| AppError::BadRequest("Invalid settings JSON".to_string()))?;
-        if settings_str.len() > MAX_SETTINGS_SIZE {
-            return Err(AppError::BadRequest(format!(
-                "Settings too large: {} bytes (max: {} bytes)",
-                settings_str.len(),
-                MAX_SETTINGS_SIZE
-            )));
-        }
+        check_settings_size(new_settings)?;
         preserve_webhook_token(&existing.settings, new_settings.clone())?
     } else {
         existing.settings
@@ -821,7 +870,7 @@ pub async fn update(
     // one waits in `pending_billing_email`, and sending the active address
     // again withdraws it. Without a verified address there is nothing to keep,
     // and the new one replaces it, unverified. Every CASE reads the old row.
-    let org = sqlx::query_as::<_, OrganizationWithPendingEmail>(
+    let org = sqlx::query_as::<_, OrganizationWithPendingEmail>(concat!(
         r#"
         UPDATE organizations
         SET name = $1,
@@ -849,15 +898,17 @@ pub async fn update(
             settings = $3,
             updated_at = NOW()
         WHERE id = $4
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(organizations),
+        ", pending_billing_email"
+    ))
     .bind(&name)
     .bind(&billing_email)
     .bind(&settings)
     .bind(&id)
-    .fetch_one(state.db.pool())
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok(Json(org))
 }
@@ -867,11 +918,14 @@ pub async fn update(
 /// Users can only delete their own organization
 /// Now checks for active resources before deletion to prevent orphaned data
 /// Note: This is a dangerous operation and should have additional safeguards
+///
+/// `204`, or `202` when there is more data than a request should wait for; the
+/// organization's keys are refused from then on.
 pub async fn delete(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
-) -> AppResult<StatusCode> {
+) -> AppResult<Deleted> {
     require_unrestricted_key(&ctx, "delete the organization")?;
 
     // Verify user belongs to this organization
@@ -925,48 +979,23 @@ pub async fn delete(
     }
 
     // Stop billing first: if the subscription cannot be canceled, keep the org.
-    let org = sqlx::query_as::<_, Organization>("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
-    crate::api::handlers::billing::cancel_subscription_before_org_delete(&state, &org).await?;
-
-    // CRITICAL: Get API key hashes BEFORE deleting, for cache invalidation
-    let api_key_hashes: Vec<(String,)> =
-        sqlx::query_as("SELECT key_hash FROM api_keys WHERE organization_id = $1")
-            .bind(&id)
-            .fetch_all(state.db.pool())
-            .await?;
-
-    let result = sqlx::query("DELETE FROM organizations WHERE id = $1")
-        .bind(&id)
-        .execute(state.db.pool())
-        .await?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::NotFound(format!("Organization {} not found", id)));
-    }
-
-    // CRITICAL: Invalidate all cached API keys for this org
-    // Without this, deleted org's API keys remain valid in cache for up to 1 hour!
-    if let Some(ref cache) = state.cache {
-        for (key_hash,) in api_key_hashes {
-            let hash_prefix = if key_hash.len() >= 16 {
-                &key_hash[..16]
-            } else {
-                &key_hash
-            };
-            let reverse_key = format!("api_key_reverse:{}", hash_prefix);
-            if let Ok(Some(lookup_hash)) = cache.get(&reverse_key).await {
-                let cache_key = format!("api_key:{}", lookup_hash);
-                let _ = cache.delete(&cache_key).await;
-                let _ = cache.delete(&reverse_key).await;
-            }
+    // Again when a checkout linked another one meanwhile.
+    for _ in 0..crate::api::handlers::billing::DELETE_ATTEMPTS {
+        let Some(stopped) =
+            crate::api::handlers::billing::cancel_subscription_before_org_delete(&state, &id)
+                .await?
+        else {
+            break;
+        };
+        let (pool, cache) = (state.db.pool_arc(), state.cache.as_ref());
+        let announce = state.announcer();
+        match crate::deletions::delete_organization(&pool, cache, &announce, &id, &stopped).await? {
+            Ok(Some(deleted)) => return Ok(deleted),
+            Ok(None) => break,
+            Err(crate::deletions::StillCharged) => continue,
         }
     }
-
-    Ok(StatusCode::NO_CONTENT)
+    Err(crate::api::handlers::billing::not_deleted(&state, &id).await?)
 }
 
 /// Get organization usage and plan limits
@@ -1002,17 +1031,17 @@ pub async fn get_webhook_token(
 ) -> AppResult<Json<WebhookTokenResponse>> {
     require_unrestricted_key(&ctx, "read organization webhook tokens")?;
 
-    let org: Organization = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&ctx.organization_id)
-        .fetch_one(state.db.pool())
-        .await
-        .map_err(|_| AppError::NotFound("Organization not found".to_string()))?;
+    let org: Organization = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&ctx.organization_id)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(|_| AppError::NotFound("Organization not found".to_string()))?;
 
-    let webhook_token = org
-        .settings
-        .get("webhook_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let webhook_token = usable_webhook_token(&org.settings).map(str::to_string);
 
     let base_url = state
         .settings
@@ -1049,21 +1078,23 @@ pub async fn regenerate_webhook_token(
     // Generate new webhook token
     let new_token = generate_webhook_token();
 
-    // Get current settings and update webhook_token
-    let org: Organization = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&ctx.organization_id)
-        .fetch_one(state.db.pool())
-        .await
-        .map_err(|_| AppError::NotFound("Organization not found".to_string()))?;
-
-    let settings = settings_with_webhook_token(org.settings, &new_token);
+    // Under a lock, so that a settings change in between is not undone.
+    let mut tx = state.db.pool().begin().await?;
+    let settings: serde_json::Value =
+        sqlx::query_scalar("SELECT settings FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(&ctx.organization_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Organization not found".to_string()))?;
+    let settings = settings_with_webhook_token(settings, &new_token);
 
     sqlx::query("UPDATE organizations SET settings = $1, updated_at = $2 WHERE id = $3")
         .bind(&settings)
         .bind(Utc::now())
         .bind(&ctx.organization_id)
-        .execute(state.db.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
 
     let base_url = state
         .settings
@@ -1112,7 +1143,10 @@ pub async fn clear_webhook_token(
 ///
 /// `POST .../webhook-token/regenerate` used `as_object_mut()` and skipped the
 /// write when settings was an array/string, then still returned the new token.
-fn settings_with_webhook_token(existing: serde_json::Value, token: &str) -> serde_json::Value {
+pub(crate) fn settings_with_webhook_token(
+    existing: serde_json::Value,
+    token: &str,
+) -> serde_json::Value {
     let mut settings = if existing.is_object() {
         existing
     } else {
@@ -1127,35 +1161,37 @@ fn settings_with_webhook_token(existing: serde_json::Value, token: &str) -> serd
     settings
 }
 
-/// Carry `webhook_token` across a settings replace.
+/// Settings that replace the stored ones, with the stored `webhook_token`.
 ///
-/// `PUT /organizations/{id}` and `PATCH /admin/organizations/{id}` replace
-/// `settings` wholesale. `as_object_mut()` is None for a JSON array/string/number,
-/// so a merge that only touched objects dropped the token — even though
-/// `clear_webhook_token` is not allowed to remove it.
+/// The token is made by the server only. Whatever `PUT /organizations/{id}` or
+/// `PATCH /admin/organizations/{id}` carry in its place is dropped: an empty one
+/// would open the ingestion route, and an old one comes back when a client writes
+/// settings it had read before a rotation. Dropped, not refused, because clients
+/// read the settings, change them and send all of them back. An organization
+/// without a usable token gets one.
 pub(crate) fn preserve_webhook_token(
     existing: &serde_json::Value,
     incoming: serde_json::Value,
 ) -> Result<serde_json::Value, AppError> {
-    let existing_tok = existing.get("webhook_token").cloned();
-    match incoming {
-        serde_json::Value::Object(mut obj) => {
-            if let Some(tok) = existing_tok {
-                obj.entry("webhook_token".to_string()).or_insert(tok);
-            }
-            Ok(serde_json::Value::Object(obj))
-        }
-        other => {
-            if existing_tok.is_some() {
-                Err(AppError::BadRequest(
-                    "settings must be a JSON object while a webhook token is configured"
-                        .to_string(),
-                ))
-            } else {
-                Ok(other)
-            }
-        }
+    let stored = usable_webhook_token(existing);
+    if !incoming.is_object() {
+        return match stored {
+            Some(_) => Err(AppError::BadRequest(
+                "settings must be a JSON object while a webhook token is configured".to_string(),
+            )),
+            None => Ok(incoming),
+        };
     }
+    let token = stored.map_or_else(generate_webhook_token, str::to_string);
+    Ok(settings_with_webhook_token(incoming, &token))
+}
+
+/// The inbound webhook token in `settings`, unless it is missing or empty.
+fn usable_webhook_token(settings: &serde_json::Value) -> Option<&str> {
+    settings
+        .get("webhook_token")
+        .and_then(|token| token.as_str())
+        .filter(|token| !token.trim().is_empty())
 }
 
 /// Generate a secure webhook token for incoming webhooks

@@ -5,6 +5,7 @@
 pub mod handlers;
 pub mod middleware;
 pub mod pagination;
+pub mod serve;
 
 // Cursor pagination exports for API consumers
 #[allow(unused_imports)]
@@ -27,11 +28,13 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+use crate::announce::Announcer;
 use crate::cache::RedisCache;
 use crate::config::Settings;
 use crate::db::Database;
 use crate::observability::Metrics;
 use crate::outgoing_webhooks::service::OutgoingWebhookService;
+use crate::shutdown::Shutdown;
 
 use self::middleware::api_versioning_middleware;
 
@@ -48,6 +51,8 @@ pub struct AppState {
     pub start_time: std::time::Instant,
     /// Org-level outgoing webhook dispatcher (job/queue/worker/schedule events).
     pub outgoing_webhooks: Arc<OutgoingWebhookService>,
+    /// Ends the realtime streams when the server stops.
+    pub shutdown: Shutdown,
 }
 
 impl AppState {
@@ -80,7 +85,13 @@ impl AppState {
             stripe,
             start_time: std::time::Instant::now(),
             outgoing_webhooks,
+            shutdown: Shutdown::default(),
         }
+    }
+
+    /// Sends the events of jobs and workers.
+    pub fn announcer(&self) -> Announcer {
+        Announcer::new(self.cache.clone(), Arc::clone(&self.outgoing_webhooks))
     }
 }
 
@@ -95,6 +106,7 @@ pub(crate) fn cors_exposed_headers() -> Vec<axum::http::header::HeaderName> {
         "retry-after",
         "x-request-id",
         "x-has-more",
+        "x-api-version",
     ]
     .into_iter()
     .map(axum::http::header::HeaderName::from_static)
@@ -102,11 +114,40 @@ pub(crate) fn cors_exposed_headers() -> Vec<axum::http::header::HeaderName> {
 }
 
 /// Build the main application router
+pub fn router(state: AppState) -> Router {
+    let routes = Router::new()
+        // Health endpoints (public - no auth required)
+        .route("/health", get(handlers::health::health_check))
+        .route("/health/live", get(handlers::health::liveness))
+        .route("/health/ready", get(handlers::health::readiness))
+        // Dashboard endpoint moved to /api/v1 to require authentication
+        // Previously was at /health/dashboard without auth middleware, causing runtime errors
+        // Metrics endpoint (Prometheus format)
+        .route("/metrics", get(handlers::metrics::prometheus_metrics))
+        // API v1 with versioning middleware
+        .nest(
+            "/api/v1",
+            api_v1_router(state.clone())
+                .layer(axum::middleware::from_fn(api_versioning_middleware)),
+        )
+        .fallback(middleware::error_body::route_not_found)
+        .method_not_allowed_fallback(middleware::error_body::method_not_allowed);
+    with_middleware(routes, &state, REQUEST_TIMEOUT).with_state(state)
+}
+
+/// Upper bound for the start of an answer.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What applies to every request, whether a route matches it or not.
 ///
-/// CORS is now configurable based on environment
+/// CORS is configurable based on environment
 /// - Development: Allow any origin (for local testing)
 /// - Production: Restrict to configured origins only
-pub fn router(state: AppState) -> Router {
+fn with_middleware(
+    routes: Router<AppState>,
+    state: &AppState,
+    timeout: Duration,
+) -> Router<AppState> {
     use crate::config::Environment;
 
     // Response headers a cross-origin dashboard must be able to read.
@@ -152,6 +193,7 @@ pub fn router(state: AppState) -> Router {
                 axum::http::header::HeaderName::from_static("x-request-id"),
                 axum::http::header::HeaderName::from_static("x-admin-key"),
                 axum::http::header::HeaderName::from_static("x-organization-id"),
+                axum::http::header::HeaderName::from_static("x-api-version"),
             ])
             .expose_headers(exposed_headers.clone())
     } else {
@@ -165,7 +207,7 @@ pub fn router(state: AppState) -> Router {
     };
 
     #[allow(deprecated)] // TimeoutLayer::new is deprecated but with_status_code is not yet stable
-    let timeout_layer = TimeoutLayer::new(Duration::from_secs(30));
+    let timeout_layer = TimeoutLayer::new(timeout);
 
     let middleware = ServiceBuilder::new()
         // Outermost, so the duration covers every other layer (timeout included).
@@ -177,7 +219,9 @@ pub fn router(state: AppState) -> Router {
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
-        .layer(timeout_layer)
+        // On every answer, whoever gives it: clients tell the API by it from a
+        // proxy that answers in its place.
+        .layer(axum::middleware::from_fn(middleware::mark_api_answer))
         .layer(cors)
         // Security headers (X-Frame-Options, nosniff, Referrer-Policy, CSP,
         // Permissions-Policy, HSTS when ENABLE_HSTS=true). The middleware
@@ -185,39 +229,24 @@ pub fn router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(
             middleware::security_headers_middleware,
         ))
-        // Innermost: give every 4xx/5xx the standard `{code, message}` JSON body
-        // before compression sees it (extractor rejections, plain-text handler
-        // errors and empty router 404/405s were not JSON).
+        // Give every 4xx/5xx the standard `{code, message}` JSON body before
+        // compression sees it (extractor rejections, plain-text handler errors
+        // and empty router 404/405s were not JSON).
         .layer(axum::middleware::from_fn(
             middleware::error_body::normalize_error_body,
-        ));
+        ))
+        // Innermost, so that its 408 gets the CORS headers and the JSON body too:
+        // a browser reported a slow call as a CORS error.
+        .layer(timeout_layer);
 
-    Router::new()
-        // Health endpoints (public - no auth required)
-        .route("/health", get(handlers::health::health_check))
-        .route("/health/live", get(handlers::health::liveness))
-        .route("/health/ready", get(handlers::health::readiness))
-        // Dashboard endpoint moved to /api/v1 to require authentication
-        // Previously was at /health/dashboard without auth middleware, causing runtime errors
-        // Metrics endpoint (Prometheus format)
-        .route("/metrics", get(handlers::metrics::prometheus_metrics))
-        // API v1 with versioning middleware
-        .nest(
-            "/api/v1",
-            api_v1_router(state.clone())
-                .layer(axum::middleware::from_fn(api_versioning_middleware)),
-        )
-        .fallback(middleware::error_body::route_not_found)
-        .method_not_allowed_fallback(middleware::error_body::method_not_allowed)
-        .layer(middleware)
-        .with_state(state)
+    routes.layer(middleware)
 }
 
 /// Jobs accepted by one `/jobs/bulk` request (see `BulkEnqueueRequest`).
 const BULK_MAX_JOBS: usize = 100;
 /// JSON envelope allowance per bulk item (priority, idempotency key, schedule...).
 const BULK_ITEM_OVERHEAD_BYTES: usize = 4 * 1024;
-/// Hard ceiling for a `/jobs/bulk` body. 100 jobs at a 1 MiB payload cap would
+/// Hard ceiling for a `/jobs/bulk` or `/workflows` body. 100 jobs at a 1 MiB payload cap would
 /// be ~100 MiB buffered per request, so the cap stays at 32 MiB; a batch that
 /// needs more is split by the client. Every other route keeps axum's 2 MiB default.
 const BULK_BODY_LIMIT_CEILING: usize = 32 * 1024 * 1024;
@@ -340,6 +369,7 @@ fn api_v1_router(state: AppState) -> Router<AppState> {
         .route("/jobs/{id}/complete", post(handlers::jobs::complete))
         .route("/jobs/{id}/fail", post(handlers::jobs::fail))
         .route("/jobs/{id}/heartbeat", post(handlers::jobs::heartbeat))
+        .route("/jobs/{id}/release", post(handlers::jobs::release))
         .route("/jobs/{id}/history", get(handlers::jobs::history))
         // Dead Letter Queue Management
         .route("/jobs/dlq", get(handlers::jobs::list_dlq))
@@ -376,7 +406,11 @@ fn api_v1_router(state: AppState) -> Router<AppState> {
         .route("/api-keys/{id}", delete(handlers::api_keys::revoke))
         // Workflows
         .route("/workflows", get(handlers::workflows::list))
-        .route("/workflows", post(handlers::workflows::create))
+        // A workflow carries many job payloads in one request, as a bulk enqueue does.
+        .route(
+            "/workflows",
+            post(handlers::workflows::create).layer(DefaultBodyLimit::max(bulk_body_limit())),
+        )
         .route("/workflows/{id}", get(handlers::workflows::get))
         .route("/workflows/{id}/cancel", post(handlers::workflows::cancel))
         .route("/workflows/{id}/retry", post(handlers::workflows::retry))
@@ -534,6 +568,38 @@ fn api_v1_router(state: AppState) -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request that took too long was answered without a body and without
+    /// `X-Api-Version`, like a proxy that gives up.
+    #[tokio::test]
+    async fn a_timeout_is_an_answer_of_the_api() {
+        use tower::ServiceExt;
+
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:9/nothing").unwrap();
+        let state = AppState::new(
+            Database::from_pool(Arc::new(pool)),
+            None,
+            Metrics::new(),
+            Settings::load_for_testing(),
+        );
+        let slow = Router::new().fallback(std::future::pending::<()>);
+        let request = axum::http::Request::get("/slow")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = with_middleware(slow, &state, Duration::from_millis(50))
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(response.headers()["x-api-version"], "1");
+        let body = axum::body::to_bytes(response.into_body(), 1000)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "REQUEST_TIMEOUT");
+        assert!(body["message"].is_string());
+    }
 
     #[test]
     fn bulk_body_limit_fits_100_default_free_jobs_and_respects_the_ceiling() {

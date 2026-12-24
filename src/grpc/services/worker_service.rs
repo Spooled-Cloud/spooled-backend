@@ -8,19 +8,22 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::Utc;
 use sqlx::PgPool;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
+use crate::announce::Announcer;
+use crate::api::handlers::workers::{record_worker_beat, store_worker, WorkerBeat, WorkerRow};
 use crate::api::middleware::limits::{check_resource_limit_conn, lock_resource};
 use crate::cache::RedisCache;
 use crate::config::PlanLimits;
+use crate::error::AppError;
 use crate::grpc::auth::authenticate_request_with_cache;
 use crate::grpc::proto::{
     worker_service_server::WorkerService, DeregisterRequest, DeregisterResponse, HeartbeatRequest,
     HeartbeatResponse, RegisterWorkerRequest, RegisterWorkerResponse,
 };
+use crate::grpc::{rate_limited, rate_limited_until};
 use crate::models::WORKER_ID_UNAVAILABLE;
 use crate::observability::Metrics;
 
@@ -54,7 +57,7 @@ pub struct WorkerServiceImpl {
     pool: Arc<PgPool>,
     metrics: Arc<Metrics>,
     cache: Option<RedisCache>,
-    outgoing_webhooks: Arc<crate::outgoing_webhooks::service::OutgoingWebhookService>,
+    announce: Announcer,
     /// Mirror REST `RATE_LIMIT_FAIL_CLOSED`.
     rate_limit_fail_closed: bool,
     /// `Register` reports `GRPC_DEFAULT_LEASE_DURATION_SECS` (the lease an
@@ -74,23 +77,25 @@ impl WorkerServiceImpl {
         Self {
             pool,
             metrics,
+            announce: Announcer::new(cache.clone(), outgoing_webhooks),
             cache,
-            outgoing_webhooks,
             rate_limit_fail_closed,
             worker_settings,
         }
     }
 
     /// Same policy as QueueService: a Redis error allows the call unless
-    /// `RATE_LIMIT_FAIL_CLOSED` is set, and fail-closed without Redis denies.
+    /// `RATE_LIMIT_FAIL_CLOSED` is set, and fail-closed without Redis denies. A
+    /// heartbeat is allowed in any case: it brings in no new work.
     async fn enforce_rate_limits(
         &self,
         org_id: &str,
         api_key_id: &str,
         api_key_per_minute: Option<i32>,
+        fail_closed: bool,
     ) -> Result<(), Status> {
         let Some(ref cache) = self.cache else {
-            if self.rate_limit_fail_closed {
+            if fail_closed {
                 return Err(Status::resource_exhausted(
                     "Rate limit unavailable (Redis not configured)",
                 ));
@@ -140,14 +145,14 @@ impl WorkerServiceImpl {
         // Key window first: a key 429 must not spend an org token.
         if let Some(per_min) = api_key_per_minute {
             let per_min = per_min.max(1) as u32;
-            let key = format!("rate_limit:grpc:api_key:{}", api_key_id);
+            let key = crate::api::middleware::plan_rate_limit::api_key_window_key(api_key_id);
             match cache.check_rate_limit(&key, per_min, 60).await {
                 Ok(rl) if !rl.allowed => {
-                    return Err(Status::resource_exhausted("Rate limit exceeded"));
+                    return Err(rate_limited_until(rl.reset_at));
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    if self.rate_limit_fail_closed {
+                    if fail_closed {
                         warn!(error = %e, api_key_id = %api_key_id, "Redis error during gRPC api-key rate limit — denying (fail-closed)");
                         return Err(Status::resource_exhausted("Rate limit unavailable"));
                     }
@@ -156,17 +161,17 @@ impl WorkerServiceImpl {
             }
         }
 
-        let bucket_key = format!("rate_limit:grpc:org:{}", org_id);
+        let bucket_key = crate::api::middleware::plan_rate_limit::org_bucket_key(org_id);
         match cache
             .check_token_bucket(&bucket_key, org_limits.rps, org_limits.burst)
             .await
         {
             Ok(result) if !result.allowed => {
-                return Err(Status::resource_exhausted("Rate limit exceeded"));
+                return Err(rate_limited(result.retry_after_ms));
             }
             Ok(_) => {}
             Err(e) => {
-                if self.rate_limit_fail_closed {
+                if fail_closed {
                     warn!(error = %e, org_id = %org_id, "Redis error during gRPC org rate limit — denying (fail-closed)");
                     return Err(Status::resource_exhausted("Rate limit unavailable"));
                 }
@@ -375,8 +380,13 @@ impl WorkerService for WorkerServiceImpl {
         let auth =
             authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
                 .await?;
-        self.enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
-            .await?;
+        self.enforce_rate_limits(
+            &auth.organization_id,
+            &auth.api_key_id,
+            auth.rate_limit,
+            self.rate_limit_fail_closed,
+        )
+        .await?;
         let req = request.into_inner();
 
         // Validate queue name
@@ -404,7 +414,6 @@ impl WorkerService for WorkerServiceImpl {
         // a restarting worker takes its row back instead of adding one that
         // holds a slot of the plan's worker cap until the reaper runs.
         let worker_id = requested_worker_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let now = Utc::now();
 
         // Check the cap and insert in one transaction under the advisory lock
         // REST takes, so concurrent registrations cannot overshoot it.
@@ -427,7 +436,7 @@ impl WorkerService for WorkerServiceImpl {
         if !crate::models::queue_scope_is_unrestricted(&auth.queues) {
             let existing: Option<(String, Vec<String>)> = sqlx::query_as(
                 "SELECT queue_name, queue_names FROM workers \
-                 WHERE id = $1 AND organization_id = $2 FOR UPDATE",
+                 WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1 FOR UPDATE",
             )
             .bind(&worker_id)
             .bind(&auth.organization_id)
@@ -448,7 +457,7 @@ impl WorkerService for WorkerServiceImpl {
         // charged against the cap; otherwise a worker at the limit could not
         // restart. Uses the same rule as the count itself.
         let (already_registered,): (bool,) = sqlx::query_as(
-            "SELECT EXISTS (SELECT 1 FROM workers WHERE id = $1 AND organization_id = $2 \
+            "SELECT EXISTS (SELECT 1 FROM workers WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1 \
              AND worker_counts_toward_cap(status, last_heartbeat))",
         )
         .bind(&worker_id)
@@ -474,65 +483,23 @@ impl WorkerService for WorkerServiceImpl {
             return Err(status);
         }
 
-        // Insert or update worker
-        let result = sqlx::query(
-            r#"
-            INSERT INTO workers (
-                id, organization_id, queue_name, queue_names, max_concurrent_jobs,
-                hostname, worker_type, version, metadata, status,
-                last_heartbeat, current_job_count, created_at, updated_at
-            )
-            VALUES ($1, $2, $3, ARRAY[$3], $4, $5, $6, $7, $8::JSONB, 'healthy', $9, 0, $9, $9)
-            ON CONFLICT (id) DO UPDATE SET
-                queue_name = EXCLUDED.queue_name,
-                queue_names = EXCLUDED.queue_names,
-                max_concurrent_jobs = EXCLUDED.max_concurrent_jobs,
-                hostname = EXCLUDED.hostname,
-                worker_type = EXCLUDED.worker_type,
-                version = EXCLUDED.version,
-                metadata = EXCLUDED.metadata,
-                status = 'healthy',
-                last_heartbeat = EXCLUDED.last_heartbeat,
-                updated_at = EXCLUDED.updated_at
-            -- Guards a caller-supplied id from taking over another org's worker.
-            WHERE workers.organization_id = EXCLUDED.organization_id
-            RETURNING id
-            "#,
-        )
-        .bind(&worker_id)
-        .bind(&auth.organization_id)
-        .bind(&req.queue_name)
-        .bind(max_concurrent)
-        .bind(&req.hostname)
-        .bind(if req.worker_type.is_empty() {
-            None
-        } else {
-            Some(&req.worker_type)
-        })
-        .bind(if req.version.is_empty() {
-            None
-        } else {
-            Some(&req.version)
-        })
-        .bind(&metadata_json)
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| {
+        let row = WorkerRow {
+            org_id: &auth.organization_id,
+            worker_id: &worker_id,
+            queue_name: &req.queue_name,
+            hostname: &req.hostname,
+            worker_type: Some(req.worker_type.as_str()).filter(|text| !text.is_empty()),
+            version: Some(req.version.as_str()).filter(|text| !text.is_empty()),
+            max_concurrent_jobs: max_concurrent,
+            metadata: &metadata_json,
+        };
+        store_worker(&mut tx, row).await.map_err(|e| {
             tracing::error!(error = %e, "Failed to register worker");
             if crate::error::is_nul_refusal(&e) {
                 return Status::invalid_argument(crate::models::NUL_REFUSED);
             }
             Status::internal("Failed to register worker")
         })?;
-
-        if result.is_none() {
-            warn!(
-                org_id = %auth.organization_id,
-                "Worker ID conflict - worker belongs to different organization"
-            );
-            return Err(Status::already_exists(WORKER_ID_UNAVAILABLE));
-        }
 
         tx.commit().await.map_err(|e| {
             tracing::error!(error = %e, "Failed to commit worker registration");
@@ -554,15 +521,11 @@ impl WorkerService for WorkerServiceImpl {
             "Worker registered via gRPC"
         );
 
-        self.outgoing_webhooks.spawn_dispatch(
-            auth.organization_id.clone(),
-            "worker.registered".to_string(),
-            worker_id.clone(),
-            serde_json::json!({
-                "worker_id": worker_id,
-                "queue_name": req.queue_name,
-                "hostname": req.hostname,
-            }),
+        self.announce.worker_registered(
+            &auth.organization_id,
+            &worker_id,
+            &req.queue_name,
+            &req.hostname,
         );
 
         Ok(Response::new(RegisterWorkerResponse {
@@ -585,8 +548,13 @@ impl WorkerService for WorkerServiceImpl {
         let auth =
             authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
                 .await?;
-        self.enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
-            .await?;
+        self.enforce_rate_limits(
+            &auth.organization_id,
+            &auth.api_key_id,
+            auth.rate_limit,
+            false,
+        )
+        .await?;
         let req = request.into_inner();
 
         if req.worker_id.is_empty() {
@@ -597,8 +565,8 @@ impl WorkerService for WorkerServiceImpl {
         // Empty metadata binds NULL so the stored metadata is kept.
         let metadata_json = Self::metadata_json(&req.metadata)?;
 
-        let worker_queues: Option<(String, Vec<String>)> = sqlx::query_as(
-            "SELECT queue_name, queue_names FROM workers WHERE id = $1 AND organization_id = $2",
+        let stored: Option<(String, Vec<String>, String)> = sqlx::query_as(
+            "SELECT queue_name, queue_names, status FROM workers WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1",
         )
         .bind(&req.worker_id)
         .bind(&auth.organization_id)
@@ -609,7 +577,7 @@ impl WorkerService for WorkerServiceImpl {
             Status::internal("Heartbeat failed")
         })?;
 
-        let Some((queue_name, queue_names)) = worker_queues else {
+        let Some((queue_name, queue_names, old_status)) = stored else {
             warn!(
                 worker_id = %req.worker_id,
                 org_id = %auth.organization_id,
@@ -621,7 +589,7 @@ impl WorkerService for WorkerServiceImpl {
             }));
         };
 
-        let queues = Self::effective_worker_queues(queue_name, queue_names);
+        let queues = Self::effective_worker_queues(queue_name.clone(), queue_names);
         if !auth.can_access_all_queues(&queues) {
             warn!(
                 worker_id = %req.worker_id,
@@ -634,42 +602,32 @@ impl WorkerService for WorkerServiceImpl {
             }));
         }
 
-        let result = sqlx::query_as::<_, (String,)>(
-            r#"
-            UPDATE workers
-            SET
-                last_heartbeat = NOW(),
-                status = CASE
-                    WHEN status = 'draining' OR $1 = 'draining' THEN 'draining'
-                    WHEN $1 IS NOT NULL THEN $1
-                    WHEN status = 'offline' THEN 'healthy'
-                    ELSE status
-                END,
-                current_job_count = $2,
-                metadata = COALESCE($3::JSONB, metadata),
-                updated_at = NOW()
-            WHERE id = $4 AND organization_id = $5
-            RETURNING status
-            "#,
-        )
-        .bind(requested_status)
-        .bind(req.current_jobs.clamp(0, MAX_CURRENT_JOBS))
-        .bind(&metadata_json)
-        .bind(&req.worker_id)
-        .bind(&auth.organization_id)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to process heartbeat");
-            if crate::error::is_nul_refusal(&e) {
-                return Status::invalid_argument(crate::models::NUL_REFUSED);
-            }
-            Status::internal("Heartbeat failed")
-        })?;
+        let beat = WorkerBeat {
+            org_id: &auth.organization_id,
+            worker_id: &req.worker_id,
+            status: requested_status,
+            keeps_draining: true,
+            current_jobs: req.current_jobs.clamp(0, MAX_CURRENT_JOBS),
+            metadata: metadata_json,
+        };
+        let status = record_worker_beat(self.pool.as_ref(), beat)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to process heartbeat");
+                match &e {
+                    AppError::Database(e) if crate::error::is_nul_refusal(e) => {
+                        Status::invalid_argument(crate::models::NUL_REFUSED)
+                    }
+                    _ => Status::internal("Heartbeat failed"),
+                }
+            })?;
 
-        let acknowledged = result.is_some();
-        let should_drain =
-            Self::should_drain_from_status(result.as_ref().map(|(status,)| status.as_str()));
+        if let Some(status) = status.as_ref().filter(|status| **status != old_status) {
+            self.announce
+                .worker_status(&auth.organization_id, &req.worker_id, &queue_name, status);
+        }
+        let acknowledged = status.is_some();
+        let should_drain = Self::should_drain_from_status(status.as_deref());
 
         if !acknowledged {
             warn!(
@@ -698,8 +656,13 @@ impl WorkerService for WorkerServiceImpl {
         let auth =
             authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
                 .await?;
-        self.enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
-            .await?;
+        self.enforce_rate_limits(
+            &auth.organization_id,
+            &auth.api_key_id,
+            auth.rate_limit,
+            self.rate_limit_fail_closed,
+        )
+        .await?;
         let req = request.into_inner();
 
         if req.worker_id.is_empty() {
@@ -707,7 +670,7 @@ impl WorkerService for WorkerServiceImpl {
         }
 
         let worker_queues: Option<(String, Vec<String>)> = sqlx::query_as(
-            "SELECT queue_name, queue_names FROM workers WHERE id = $1 AND organization_id = $2",
+            "SELECT queue_name, queue_names FROM workers WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1",
         )
         .bind(&req.worker_id)
         .bind(&auth.organization_id)
@@ -727,7 +690,7 @@ impl WorkerService for WorkerServiceImpl {
             return Ok(Response::new(DeregisterResponse { success: false }));
         };
 
-        let queues = Self::effective_worker_queues(queue_name, queue_names);
+        let queues = Self::effective_worker_queues(queue_name.clone(), queue_names);
         if !auth.can_access_all_queues(&queues) {
             warn!(
                 worker_id = %req.worker_id,
@@ -749,12 +712,15 @@ impl WorkerService for WorkerServiceImpl {
             Status::internal("Failed to release worker jobs")
         })?;
 
-        if released > 0 {
+        if !released.is_empty() {
             info!(
                 worker_id = %req.worker_id,
-                released_jobs = released,
+                released_jobs = released.len(),
                 "Released jobs from deregistering worker"
             );
+        }
+        for job in &released {
+            self.announce.job_released(job);
         }
 
         // Then mark worker as offline, reading the status it had under the row
@@ -764,13 +730,13 @@ impl WorkerService for WorkerServiceImpl {
             r#"
             WITH previous AS (
                 SELECT id, status FROM workers
-                WHERE id = $1 AND organization_id = $2
+                WHERE organization_id = $2 AND own_worker_id(organization_id, id) = $1
                 FOR UPDATE
             )
             UPDATE workers w
             SET status = 'offline', updated_at = NOW()
             FROM previous
-            WHERE w.id = previous.id AND w.organization_id = $2
+            WHERE w.id = previous.id
             RETURNING previous.status
             "#,
         )
@@ -797,14 +763,8 @@ impl WorkerService for WorkerServiceImpl {
                 org_id = %auth.organization_id,
                 "Worker deregistered via gRPC"
             );
-            self.outgoing_webhooks.spawn_dispatch(
-                auth.organization_id.clone(),
-                "worker.deregistered".to_string(),
-                req.worker_id.clone(),
-                serde_json::json!({
-                    "worker_id": req.worker_id,
-                }),
-            );
+            self.announce
+                .worker_deregistered(&auth.organization_id, &req.worker_id, &queue_name);
         }
 
         Ok(Response::new(DeregisterResponse { success }))

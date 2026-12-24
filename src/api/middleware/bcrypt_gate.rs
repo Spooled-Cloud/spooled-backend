@@ -11,6 +11,13 @@
 //! ask for it. Legacy-key scans additionally take turns, one at a time per
 //! transport ([`ScanLane`]), and wait for a turn only as long as a scan is
 //! expected to take ([`legacy_scan_turn`]).
+//!
+//! Hashing a new key has places and a queue of its own ([`hash`]). Creating an
+//! organization needs no credential in open registration, so a burst of that must
+//! not stand in front of the checks every customer's requests wait for.
+//!
+//! No wait here is longer than [`MAX_WAIT`]; a request that gets no place is
+//! answered 503 with `Retry-After`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -18,9 +25,28 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 
+use crate::error::{AppError, AppResult};
+
 /// Concurrent verifications allowed in this process.
 static VERIFY_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(verify_concurrency())));
+
+/// Concurrent hashes of new keys allowed in this process, apart from the verifies.
+static HASH_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(hash_concurrency())));
+
+/// Requests that hash a new key or wait to. One more is refused at once.
+static HASH_QUEUE: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(hash_concurrency() * HASHES_PER_PLACE));
+
+/// Length of the queue per place: about five seconds of hashing.
+const HASHES_PER_PLACE: usize = 20;
+
+/// Longest a request waits for a place, well under the 30 s request timeout.
+const MAX_WAIT: Duration = Duration::from_secs(10);
+
+/// `Retry-After` when no place to hash a new key came free.
+const HASH_RETRY_AFTER_SECS: u64 = 5;
 
 /// Bcrypt cost API keys are hashed with (`bcrypt::DEFAULT_COST`). A hash whose
 /// cost cannot be read is estimated at it.
@@ -52,15 +78,20 @@ fn verify_concurrency() -> usize {
     (cores / 2).clamp(1, 4)
 }
 
+/// A quarter of the cores, 1 or 2: new keys are rare, and checks come first.
+fn hash_concurrency() -> usize {
+    (verify_concurrency() / 2).max(1)
+}
+
 /// Check `token` against a stored bcrypt hash without blocking an async worker.
 ///
 /// A malformed hash is a mismatch, as before. `Err` means the check could not
-/// run at all; callers must not read that as "no match", or a valid key could
-/// be negatively cached.
+/// run at all, or that no place came free within [`MAX_WAIT`]; callers must not
+/// read that as "no match", or a valid key could be negatively cached.
 pub(crate) async fn verify(token: &str, hash: &str) -> anyhow::Result<bool> {
     let token = token.to_owned();
     let hash = hash.to_owned();
-    run_bounded(move || {
+    run_bounded(&VERIFY_PERMITS, move || {
         let started = Instant::now();
         match bcrypt::verify(token, &hash) {
             Ok(matched) => {
@@ -73,28 +104,56 @@ pub(crate) async fn verify(token: &str, hash: &str) -> anyhow::Result<bool> {
     .await
 }
 
-/// Hash a new key secret at `cost` without blocking an async worker: on the
-/// blocking pool, behind the same permits as [`verify`]. Key creation
-/// (`POST /organizations`, `POST /api-keys`, email signup and login, admin
-/// create and key rotation) hashed inline at cost 12, parking a runtime
-/// thread for ~250 ms per call; public organization create made that
-/// reachable without a key (API-7).
-pub(crate) async fn hash(secret: &str, cost: u32) -> anyhow::Result<String> {
+/// Hash the secret of a new key without blocking an async worker, in the places
+/// for that. `503` with `Retry-After` when the queue is full: whatever can refuse
+/// the request without a hash (a plan limit, a slug that is taken) should be
+/// asked first.
+pub(crate) async fn hash(secret: &str) -> AppResult<String> {
+    let busy = || AppError::Busy {
+        message: "Too many keys are being created right now. Please try again shortly.".to_string(),
+        retry_after_secs: HASH_RETRY_AFTER_SECS,
+    };
+    let _queued = HASH_QUEUE.try_acquire().map_err(|_| busy())?;
     let secret = secret.to_owned();
-    Ok(run_bounded(move || bcrypt::hash(secret, cost)).await??)
+    match run_bounded(&HASH_PERMITS, move || {
+        bcrypt::hash(secret, bcrypt::DEFAULT_COST)
+    })
+    .await
+    {
+        Ok(hashed) => {
+            hashed.map_err(|e| AppError::Internal(format!("Failed to hash API key: {e}")))
+        }
+        Err(e) if e.is::<NoPlace>() => Err(busy()),
+        Err(e) => Err(AppError::Internal(format!("Failed to hash API key: {e}"))),
+    }
 }
 
-/// Run `work` on the blocking pool once a verify permit is free.
+/// Hash the secret of the key behind email sessions, in the places for checks:
+/// signing in must not wait for the keys other people create. The secret is
+/// random and nobody ever sees it, so a lower cost does.
+pub(crate) async fn hash_for_sign_in(secret: &str) -> anyhow::Result<String> {
+    let secret = secret.to_owned();
+    Ok(run_bounded(&VERIFY_PERMITS, move || bcrypt::hash(secret, 10)).await??)
+}
+
+/// No place came free within [`MAX_WAIT`].
+#[derive(Debug, thiserror::Error)]
+#[error("no place for bcrypt work came free in time")]
+struct NoPlace;
+
+/// Run `work` on the blocking pool once one of `places` is free.
 ///
 /// The permit moves into the blocking task, so a caller that is cancelled
 /// mid-verify (client gone, request timeout) does not free its slot while the
 /// hash is still being computed.
-async fn run_bounded<R, F>(work: F) -> anyhow::Result<R>
+async fn run_bounded<R, F>(places: &Arc<Semaphore>, work: F) -> anyhow::Result<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let permit = Arc::clone(&VERIFY_PERMITS).acquire_owned().await?;
+    let permit = tokio::time::timeout(MAX_WAIT, Arc::clone(places).acquire_owned())
+        .await
+        .map_err(|_elapsed| NoPlace)??;
     Ok(tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()
@@ -455,6 +514,29 @@ mod tests {
         drop(rest);
     }
 
+    /// With every place taken a request waits a bounded time, and says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_without_a_place_is_told_to_come_back() {
+        let places = Arc::new(Semaphore::new(0));
+        let refused = run_bounded(&places, || ()).await.unwrap_err();
+        assert!(refused.is::<NoPlace>(), "{refused}");
+
+        let taken = HASH_PERMITS
+            .acquire_many(hash_concurrency() as u32)
+            .await
+            .unwrap();
+        match hash("sp_test_gate").await {
+            Err(AppError::Busy {
+                retry_after_secs, ..
+            }) => assert_eq!(retry_after_secs, HASH_RETRY_AFTER_SECS),
+            other => panic!("expected Busy, got {other:?}"),
+        }
+        // Checking a key does not notice.
+        let hashed = hash_for_sign_in("sp_test_gate").await.unwrap();
+        assert!(verify("sp_test_gate", &hashed).await.unwrap());
+        drop(taken);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_verifies_never_exceed_the_permits() {
         let running = Arc::new(AtomicUsize::new(0));
@@ -463,7 +545,7 @@ mod tests {
             .map(|_| {
                 let running = Arc::clone(&running);
                 let peak = Arc::clone(&peak);
-                tokio::spawn(run_bounded(move || {
+                tokio::spawn(run_bounded(&VERIFY_PERMITS, move || {
                     let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(20));

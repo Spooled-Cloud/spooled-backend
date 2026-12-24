@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use tracing::{debug, warn};
 
-use super::service::OutgoingWebhookService;
+use super::service::{Event, OutgoingWebhookService};
 
 pub const JOB_FAILED: &str = "job.failed";
 pub const JOB_DEADLETTERED: &str = "job.deadlettered";
@@ -153,32 +153,27 @@ pub const ANNOUNCE_WORKFLOW_OUTCOMES_SQL: &str = r#"
 /// can be sent) or the scheduler's terminate sweep. Returns how many were
 /// announced.
 ///
-/// At most once, by design: the claim (`ANNOUNCE_WORKFLOW_OUTCOMES_SQL`)
-/// commits `announced_completed_at` before the events reach the in-memory
-/// delivery queue (`spawn_dispatch`), and nothing re-sends a claimed outcome.
-/// So no outcome is sent twice, whichever and however many instances run
-/// the pass, but one is lost when:
-/// - the process stops between that commit and the consumer recording the
-///   delivery rows;
-/// - the delivery queue (or the webhook's share of it) is full, so the event
-///   is dropped and counted, or recording the deliveries fails;
+/// The claim and the deliveries are stored in one transaction, so an outcome is
+/// announced once, whichever and however many instances run the pass, and no
+/// restart loses it. It is not announced when:
 /// - the workflow is reopened before the pass sees the outcome: a
 ///   `POST /workflows/{id}/retry` clears `completed_at`, so a workflow that
 ///   fails and is retried within one pass interval (the scheduler's 10 s
 ///   dependency tick) never announces that `workflow.failed`, only the
 ///   outcome it reaches afterwards;
 /// - the outcome is more than an hour old when a pass first sees it
-///   (no scheduler ran, or a pass failed before this step, for that long).
+///   (no scheduler ran, or a pass failed before this step, for that long);
+/// - too many deliveries of the webhook are waiting already.
 ///
-/// Documented in docs/guides/webhooks.md and docs/openapi.yaml; making it
-/// at-least-once needs a durable outbox, not this claim.
+/// Documented in docs/guides/webhooks.md and docs/openapi.yaml.
 pub async fn announce_workflow_outcomes(
     pool: &PgPool,
     webhooks: &std::sync::Arc<OutgoingWebhookService>,
 ) -> Result<usize> {
+    let mut tx = pool.begin().await?;
     let outcomes: Vec<WorkflowOutcome> = sqlx::query_as(ANNOUNCE_WORKFLOW_OUTCOMES_SQL)
         .bind(WORKFLOW_OUTCOME_BATCH)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
     for outcome in &outcomes {
         let Some(event) = workflow_outcome_event(&outcome.status) else {
@@ -186,14 +181,17 @@ pub async fn announce_workflow_outcomes(
             warn!(workflow_id = %outcome.id, status = %outcome.status, "Unexpected workflow outcome");
             continue;
         };
-        webhooks.spawn_dispatch(
+        let event = Event::new(
             outcome.organization_id.clone(),
             event.to_string(),
             outcome.id.clone(),
             outcome.payload(),
         );
+        webhooks.store(&mut tx, &event).await?;
     }
+    tx.commit().await?;
     if !outcomes.is_empty() {
+        webhooks.wake();
         debug!(count = outcomes.len(), "Announced workflow outcomes");
     }
     Ok(outcomes.len())

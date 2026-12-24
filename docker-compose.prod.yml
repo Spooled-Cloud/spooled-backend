@@ -45,6 +45,11 @@
 #   EMAIL_PROVIDER          - see Email Configuration below
 #   CLOUDFLARE_TUNNEL_TOKEN - Cloudflare tunnel token (only for the cloudflared service)
 #
+# Required behind a proxy:
+#   TRUSTED_CLIENT_IP_HEADER - CF-Connecting-IP with the cloudflared service or Cloudflare
+#                             in front, X-Real-IP behind nginx or Traefik. Without it all
+#                             clients share one rate limit and one sign-in limit.
+#
 # Host ports (published on the host; container ports never change):
 #   SPOOLED_BIND_ADDRESS - address the backend ports bind to (default 127.0.0.1;
 #                          0.0.0.0 exposes them on every interface)
@@ -91,7 +96,9 @@
 #   BACKEND_IMAGE        - Docker image (default: ghcr.io/spooled-cloud/spooled-backend:latest)
 #                          Production Portainer workflow follows :latest on purpose.
 #   GRAFANA_USER         - Grafana admin username (default: admin)
-#   GRAFANA_PASSWORD     - Grafana admin password (default: admin) - CHANGE THIS!
+#   GRAFANA_PASSWORD     - Grafana admin password. Required to start Grafana the first
+#                          time; it is read only then (later: change it in Grafana)
+#   PGADMIN_PASSWORD     - pgAdmin login password. Required for `--profile admin`
 #   GRAFANA_URL          - Grafana public URL (e.g., https://grafana.spooled.cloud)
 #
 # Cloudflare Tunnel Routes (configure in Zero Trust dashboard):
@@ -246,7 +253,6 @@ services:
       GRPC_PORT: ${GRPC_PORT:-50051}
       RUST_ENV: ${RUST_ENV:-production}
       RUST_LOG: ${RUST_LOG:-info,tower_http=info}
-      JSON_LOGS: ${JSON_LOGS:-true}
       # Public base URL of the API (webhook URLs etc.). Blank = unset.
       EXTERNAL_URL: ${EXTERNAL_URL:-}
       # Comma-separated CORS origins. Blank keeps the built-in spooled.cloud list;
@@ -274,9 +280,13 @@ services:
       # =====================
       RATE_LIMIT_REQUESTS_PER_SECOND: ${RATE_LIMIT_REQUESTS_PER_SECOND:-100}
       RATE_LIMIT_BURST_SIZE: ${RATE_LIMIT_BURST_SIZE:-200}
-      # true = reject requests (503) while Redis is down instead of failing open.
-      RATE_LIMIT_FAIL_CLOSED: ${RATE_LIMIT_FAIL_CLOSED:-false}
-      # Client-IP resolution behind a proxy (e.g. CF-Connecting-IP behind Cloudflare).
+      # true = refuse requests (429) while Redis is down; false = let them pass unlimited.
+      RATE_LIMIT_FAIL_CLOSED: ${RATE_LIMIT_FAIL_CLOSED:-true}
+      # The header with the client's address. Behind a proxy it has to be set: without
+      # it all clients count as one for rate limits and sign-in limits.
+      #   Cloudflare (also the cloudflared service below): CF-Connecting-IP
+      #   nginx with proxy_set_header X-Real-IP, Traefik:  X-Real-IP
+      # Leave it empty when clients reach the backend directly.
       TRUSTED_CLIENT_IP_HEADER: ${TRUSTED_CLIENT_IP_HEADER:-}
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       
@@ -341,16 +351,8 @@ services:
       # =====================
       # Webhooks
       # =====================
-      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
-      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       OUTGOING_WEBHOOK_MAX_ATTEMPTS: ${OUTGOING_WEBHOOK_MAX_ATTEMPTS:-5}
       OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES: ${OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES:-64}
-      
-      # =====================
-      # OpenTelemetry
-      # =====================
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-spooled-backend}
       
       # =====================
       # Metrics
@@ -376,7 +378,7 @@ services:
   #   - api.yourdomain.com -> http://backend:8080
   #   - grpc.yourdomain.com -> https://backend:50051 (HTTP2 origin ON, No TLS Verify ON)
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.2
     container_name: spooled_cloudflared
     restart: unless-stopped
     command: --protocol http2 tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
@@ -459,7 +461,7 @@ services:
     restart: unless-stopped
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_SERVER_ROOT_URL: ${GRAFANA_URL:-http://localhost:3000}
       GF_PATHS_PROVISIONING: /var/lib/grafana/provisioning
@@ -467,6 +469,11 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
+        # Never create the admin account with the password "admin".
+        if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ] && [ ! -f /var/lib/grafana/grafana.db ]; then
+          echo "GRAFANA_PASSWORD is not set: add it to .env, then start Grafana again" >&2
+          exit 1
+        fi
         mkdir -p /var/lib/grafana/provisioning/datasources \
                  /var/lib/grafana/provisioning/dashboards \
                  /var/lib/grafana/dashboards
@@ -495,6 +502,9 @@ services:
         exec /run.sh
     volumes:
       - grafana_data:/var/lib/grafana
+      # "Spooled Overview" from the repo. Missing directory (single downloaded
+      # compose file) = no dashboard, not an error.
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
     networks:
       - spooled-network
     depends_on:
@@ -510,15 +520,15 @@ services:
   # ===========================================
   # Expose via Cloudflare tunnel when needed (e.g., db.yourdomain.com)
   pgadmin:
-    image: dpage/pgadmin4:latest
+    image: dpage/pgadmin4:9.20
     container_name: spooled_pgadmin
     restart: unless-stopped
     profiles: ["admin"]
     environment:
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@spooled.cloud}
-      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
-      PGADMIN_CONFIG_SERVER_MODE: "False"
-      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+      # No default: pgAdmin refuses to set itself up without a password, and it
+      # asks for this login before it shows anything.
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-}
     volumes:
       - pgadmin_data:/var/lib/pgadmin
     depends_on:

@@ -15,25 +15,29 @@ use axum::{
     response::{sse::Event, IntoResponse, Sse},
 };
 use futures::{
-    stream::{SplitSink, Stream},
+    stream::{SplitSink, SplitStream, Stream},
     SinkExt, StreamExt,
 };
 use jsonwebtoken::{decode, DecodingKey, Validation};
 use redis::AsyncCommands;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
+pub use crate::announce::RealtimeEvent;
+
+use crate::announce::events_channel;
 use crate::api::handlers::auth::{is_token_revoked, Claims};
 use crate::api::handlers::require_queue_access;
 use crate::api::AppState;
 use crate::cache::RedisCache;
 use crate::error::{AppError, AppResult};
-use crate::models::{queue_scope_allows, queue_scope_is_unrestricted, ApiKeyContext};
+use crate::models::{queue_scope_allows, validate_no_nul, ApiKeyContext, NUL_REFUSED};
+use crate::shutdown::Hold;
 
 /// Maximum SSE connection duration (30 minutes)
 const MAX_SSE_DURATION_SECS: u64 = 1800;
@@ -57,172 +61,111 @@ const WEBSOCKET_PING_INTERVAL_SECS: u64 = 30;
 /// is a few names; the default of 64 MiB let one message occupy the runtime.
 const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
 
-/// Subscriptions one WebSocket may hold. Every event is compared with each of
-/// them, and every new one with those already there.
+/// Subscriptions one connection may hold.
 const MAX_FILTERS_PER_SOCKET: usize = 1000;
 
-/// Event types for real-time updates
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data")]
-pub enum RealtimeEvent {
-    /// Job status changed
-    JobStatusChange {
-        job_id: String,
-        queue_name: String,
-        old_status: String,
-        new_status: String,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// Job created
-    JobCreated {
-        job_id: String,
-        queue_name: String,
-        priority: i32,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// Job completed
-    JobCompleted {
-        job_id: String,
-        queue_name: String,
-        duration_ms: i64,
-        timestamp: chrono::DateTime<chrono::Utc>,
-        /// Optional job result (included if available at completion time)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        result: Option<serde_json::Value>,
-    },
-    /// Job failed
-    JobFailed {
-        job_id: String,
-        queue_name: String,
-        error: String,
-        retry_count: i32,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// Queue stats update
-    QueueStats {
-        queue_name: String,
-        pending: i64,
-        processing: i64,
-        completed: i64,
-        failed: i64,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// Worker heartbeat
-    WorkerHeartbeat {
-        worker_id: String,
-        status: String,
-        current_job_id: Option<String>,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// Worker registered
-    WorkerRegistered {
-        worker_id: String,
-        queue_name: String,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// Worker deregistered
-    WorkerDeregistered {
-        worker_id: String,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// System health update
-    SystemHealth {
-        database: bool,
-        redis: bool,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// Ping/Pong for keepalive
-    Ping {
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
-    /// Error event
-    Error {
-        message: String,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
+/// How long a client may take to read one message. Without a limit one that
+/// stopped reading kept its socket past its token, its key and its maximum age.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a client may take to answer the close frame.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Events of `events=` that the organization's channel carries, on `/ws` and on
+/// `/events`.
+const CHANNEL_EVENTS: &[&str] = &[
+    "job.created",
+    "job.status",
+    "job.completed",
+    "job.failed",
+    "worker.registered",
+    "worker.heartbeat",
+    "worker.deregistered",
+];
+
+/// `/events` makes these itself.
+const SYSTEM_HEALTH: &str = "system.health";
+
+/// Names the 1.7 SDKs offer that never arrive on these two streams. Next to a
+/// name that does, they are taken without a word: a program that lists them
+/// works today.
+const NEVER_SENT: &[&str] = &[
+    "ping",
+    "error",
+    "heartbeat",
+    "queue.stats",
+    "queue.paused",
+    "queue.resumed",
+    "job.started",
+    "job.progress",
+    "job.retrying",
+    "schedule.triggered",
+    "worker.joined",
+    "worker.left",
+    "worker.active",
+    "worker.inactive",
+];
+
+/// The names of `events=`; `None` is every event. `with_health`: the stream
+/// sends `system.health` too.
+///
+/// A name nobody knows, and a list that no event can match, are refused: the
+/// stream opened, stayed open and stayed silent.
+fn event_names(raw: Option<&str>, with_health: bool) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut wanted = Vec::new();
+    for name in raw.split(',').map(|name| name.trim().to_lowercase()) {
+        match name.as_str() {
+            "" => {}
+            "*" => return Ok(None),
+            // What the SDKs call it.
+            "job.status_changed" => wanted.push("job.status".to_string()),
+            known if CHANNEL_EVENTS.contains(&known) => wanted.push(name),
+            SYSTEM_HEALTH if with_health => wanted.push(name),
+            known if NEVER_SENT.contains(&known) || known == SYSTEM_HEALTH => {}
+            _ => {
+                return Err(format!(
+                    "Unknown event '{}'. {}",
+                    name.chars().take(100).collect::<String>(),
+                    events_sent(with_health)
+                ))
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Err(format!(
+            "'events' names no event of this stream. {}",
+            events_sent(with_health)
+        ));
+    }
+    Ok(Some(wanted))
 }
 
-impl RealtimeEvent {
-    fn queue_name(&self) -> Option<&str> {
-        match self {
-            Self::JobStatusChange { queue_name, .. }
-            | Self::JobCreated { queue_name, .. }
-            | Self::JobCompleted { queue_name, .. }
-            | Self::JobFailed { queue_name, .. }
-            | Self::QueueStats { queue_name, .. }
-            | Self::WorkerRegistered { queue_name, .. } => Some(queue_name),
-            _ => None,
-        }
-    }
-
-    fn job_id(&self) -> Option<&str> {
-        match self {
-            Self::JobStatusChange { job_id, .. }
-            | Self::JobCreated { job_id, .. }
-            | Self::JobCompleted { job_id, .. }
-            | Self::JobFailed { job_id, .. } => Some(job_id),
-            Self::WorkerHeartbeat {
-                current_job_id: Some(job_id),
-                ..
-            } => Some(job_id),
-            _ => None,
-        }
-    }
-
-    fn unverifiable_for_scoped_key(&self) -> bool {
-        matches!(
-            self,
-            Self::WorkerHeartbeat { .. } | Self::WorkerDeregistered { .. }
-        )
-    }
-
-    /// Get the event type as a string (for SSE event type)
-    pub fn event_type(&self) -> &'static str {
-        match self {
-            RealtimeEvent::JobStatusChange { .. } => "job.status",
-            RealtimeEvent::JobCreated { .. } => "job.created",
-            RealtimeEvent::JobCompleted { .. } => "job.completed",
-            RealtimeEvent::JobFailed { .. } => "job.failed",
-            RealtimeEvent::QueueStats { .. } => "queue.stats",
-            RealtimeEvent::WorkerHeartbeat { .. } => "worker.heartbeat",
-            RealtimeEvent::WorkerRegistered { .. } => "worker.registered",
-            RealtimeEvent::WorkerDeregistered { .. } => "worker.deregistered",
-            RealtimeEvent::SystemHealth { .. } => "system.health",
-            RealtimeEvent::Ping { .. } => "ping",
-            RealtimeEvent::Error { .. } => "error",
-        }
-    }
+fn events_sent(with_health: bool) -> String {
+    let health = if with_health { ", system.health" } else { "" };
+    format!("It sends {}{health}", CHANNEL_EVENTS.join(", "))
 }
 
-// `EventBroadcaster` / `OrgScopedEvent` were removed here. They were never
-// constructed outside their own unit tests — the live realtime path is Redis
-// pub/sub plus DB polling in the handlers below — while their doc comments
-// advertised org-scoped isolation ("Now requires organization_id to prevent
-// cross-tenant leakage") that the code did not implement: `subscribe_for_org`
-// ignored its argument and handed back a receiver on ONE global
-// `broadcast::channel` shared by every tenant.
-//
-// If a broadcaster is wanted later, two things must be solved first, neither of
-// which the deleted version did:
-//   1. Per-org channels (or a per-org filter applied before the channel), so one
-//      tenant's burst cannot evict another tenant's events from the ring buffer.
-//   2. Explicit `RecvError::Lagged` handling, so a slow subscriber is told it
-//      missed events instead of having its stream silently terminated.
-
-/// Validate queue filter name for safe characters
-fn validate_queue_filter(queue: &Option<String>) -> Result<(), &'static str> {
-    if let Some(q) = queue {
-        // Characters, like queue names everywhere else: a 100-character name
-        // of multi-byte letters is a valid queue.
-        if q.chars().count() > 100 {
-            return Err("Queue filter too long");
-        }
-        if !q
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '*')
-        {
-            return Err("Queue filter contains invalid characters");
-        }
+/// A queue name of a filter; `*` is every queue.
+fn validate_queue_filter(queue: &str) -> Result<(), &'static str> {
+    if queue == "*" {
+        return Ok(());
+    }
+    if queue.is_empty() {
+        return Err("Queue filter is empty");
+    }
+    // Characters, like queue names everywhere else: a 100-character name
+    // of multi-byte letters is a valid queue.
+    if queue.chars().count() > 100 {
+        return Err("Queue filter too long");
+    }
+    if !queue
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err("Queue filter contains invalid characters");
     }
     Ok(())
 }
@@ -361,7 +304,12 @@ struct ConnectionSlot {
     cache: Option<RedisCache>,
     key: String,
     id: String,
-    last_beat: Instant,
+    /// Refreshes the member. In a task of its own: a stream whose client has
+    /// stopped reading is not polled, dropped out of the set after a while and
+    /// made room for another one.
+    heartbeat: Option<tokio::task::AbortHandle>,
+    /// The end of the process waits for the member to be removed.
+    hold: Option<Hold>,
 }
 
 impl ConnectionSlot {
@@ -372,7 +320,8 @@ impl ConnectionSlot {
             cache: state.cache.clone(),
             key: realtime_connections_key(stream, org_id),
             id: uuid::Uuid::new_v4().to_string(),
-            last_beat: Instant::now(),
+            heartbeat: None,
+            hold: Some(state.shutdown.hold()),
         };
         let Some(cache) = slot.cache.clone() else {
             return Ok(slot);
@@ -392,7 +341,7 @@ impl ConnectionSlot {
             Ok::<_, anyhow::Error>(reply)
         };
         match tokio::time::timeout(CONNECTION_SET_TIMEOUT, admit).await {
-            Ok(Ok((1, _))) => Ok(slot),
+            Ok(Ok((1, _))) => {}
             Ok(Ok((_, live))) => {
                 warn!(
                     org_id = %org_id,
@@ -402,32 +351,32 @@ impl ConnectionSlot {
                     "Realtime connection limit exceeded"
                 );
                 slot.cache = None;
-                Err(live.max(0) as usize)
+                return Err(live.max(0) as usize);
             }
             Ok(Err(e)) => {
                 warn!(error = %e, org_id = %org_id, "Realtime connection cap unavailable; admitting");
-                Ok(slot)
             }
             Err(_) => {
                 warn!(org_id = %org_id, "Realtime connection cap timed out; admitting");
-                Ok(slot)
             }
         }
+        let beats = keep_alive(cache, slot.key.clone(), slot.id.clone());
+        slot.heartbeat = Some(tokio::spawn(beats).abort_handle());
+        Ok(slot)
     }
+}
 
-    /// Refresh this connection's heartbeat (re-adding it if it was pruned).
-    async fn heartbeat(&mut self) {
-        let Some(cache) = self.cache.clone() else {
-            return;
-        };
-        self.last_beat = Instant::now();
+/// Refresh a connection's heartbeat for ever (re-adding it if it was pruned).
+async fn keep_alive(cache: RedisCache, key: String, id: String) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(CONNECTION_HEARTBEAT_SECS)).await;
         let now = chrono::Utc::now().timestamp();
         let beat = async {
             let mut conn = cache.get_connection().await?;
             redis::pipe()
-                .zadd(&self.key, &self.id, now)
+                .zadd(&key, &id, now)
                 .ignore()
-                .expire(&self.key, CONNECTION_SET_TTL_SECS)
+                .expire(&key, CONNECTION_SET_TTL_SECS)
                 .ignore()
                 .query_async::<()>(&mut conn)
                 .await?;
@@ -437,20 +386,17 @@ impl ConnectionSlot {
             tokio::time::timeout(CONNECTION_SET_TIMEOUT, beat).await,
             Ok(Ok(()))
         ) {
-            debug!(key = %self.key, "Realtime connection heartbeat failed");
-        }
-    }
-
-    /// [`Self::heartbeat`] once [`CONNECTION_HEARTBEAT_SECS`] have passed.
-    async fn heartbeat_if_due(&mut self) {
-        if self.last_beat.elapsed() >= Duration::from_secs(CONNECTION_HEARTBEAT_SECS) {
-            self.heartbeat().await;
+            debug!(key = %key, "Realtime connection heartbeat failed");
         }
     }
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
+        if let Some(heartbeat) = self.heartbeat.take() {
+            heartbeat.abort();
+        }
+        let hold = self.hold.take();
         let Some(cache) = self.cache.take() else {
             return;
         };
@@ -470,6 +416,7 @@ impl Drop for ConnectionSlot {
                     // Not fatal: the member stops counting once its heartbeat is stale.
                     warn!(key = %key, "Failed to release realtime connection slot");
                 }
+                drop(hold);
             });
         }
     }
@@ -556,6 +503,8 @@ enum StreamEnd {
     AuthUnavailable,
     /// The Redis pub/sub channel could not be opened or closed.
     ChannelClosed,
+    /// The server is stopping.
+    Shutdown,
 }
 
 impl StreamEnd {
@@ -564,7 +513,7 @@ impl StreamEnd {
         match self {
             Self::TokenExpired => Some("Access token expired"),
             Self::Revoked => Some("Authorization revoked"),
-            Self::MaxAge => None,
+            Self::MaxAge | Self::Shutdown => None,
             Self::AuthUnavailable => Some("Authorization check failed"),
             Self::ChannelClosed => {
                 Some("Realtime event channel closed; reconnect to resume events")
@@ -581,6 +530,7 @@ impl StreamEnd {
             Self::MaxAge => (close_code::NORMAL, "maximum connection age reached"),
             Self::AuthUnavailable => (close_code::ERROR, "authorization check failed"),
             Self::ChannelClosed => (close_code::ERROR, "event channel closed"),
+            Self::Shutdown => (close_code::AWAY, "server is restarting"),
         };
         CloseFrame {
             code,
@@ -692,106 +642,233 @@ impl StreamAuth {
     }
 }
 
-/// One subscription. `queue` and `job_id` are ANDed. Several of these on a
-/// socket are ORed: a second subscribe must not hide events the first one
-/// asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One subscription: the events of a queue, of a job, or of a job if it is in
+/// that queue. Without either it is every event.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SubscriptionFilter {
     queue: Option<String>,
     job_id: Option<String>,
 }
 
-/// The upgrade query. Neither field set is an empty list, which matches every
-/// event the key's scope allows — the same answer as a both-empty filter.
-fn filters_from_query(query: &SubscribeQuery) -> Vec<SubscriptionFilter> {
-    if query.queue.is_some() || query.job_id.is_some() {
-        vec![SubscriptionFilter {
-            queue: query.queue.clone(),
-            job_id: query.job_id.clone(),
-        }]
-    } else {
-        Vec::new()
-    }
+/// What a connection asked for. An event is sent when any subscription matches
+/// it. Kept by name, so that an event costs the same against one subscription
+/// and against a thousand.
+#[derive(Debug, Default)]
+struct Subscriptions {
+    /// `*`
+    everything: bool,
+    queues: HashSet<String>,
+    jobs: HashSet<String>,
+    /// Queues by job id.
+    jobs_in_queues: HashMap<String, HashSet<String>>,
+    /// A connection starts with every event. Its first subscription ends that,
+    /// also when it is removed again: a page that leaves its last queue must
+    /// not get the events of all of them.
+    narrowed: bool,
+    /// A subscribe that named nothing asked for every event. It counts while
+    /// there is no other subscription, as it always has: the SDKs send it for
+    /// filters the server does not know.
+    unnamed: bool,
 }
 
-/// Scope first, then the filter list. An empty list matches everything the
-/// scope allows. One filter is an AND of its fields; the list is an OR.
-fn event_matches_filters(
-    event: &RealtimeEvent,
-    filters: &[SubscriptionFilter],
-    key_queues: &[String],
-) -> bool {
-    if !queue_scope_is_unrestricted(key_queues) && event.unverifiable_for_scoped_key() {
-        return false;
+impl Subscriptions {
+    /// The ones of the URL.
+    fn from_query(query: &SubscribeQuery) -> Self {
+        let mut subscriptions = Self::default();
+        let mut queues: Vec<Option<String>> = query.queue_names().map(Some).collect();
+        if queues.is_empty() && query.job_id.is_some() {
+            queues.push(None);
+        }
+        for queue in queues {
+            subscriptions.insert(SubscriptionFilter {
+                queue,
+                job_id: query.job_id.clone(),
+            });
+        }
+        subscriptions
     }
-    if let Some(queue) = event.queue_name() {
-        if !queue_scope_allows(key_queues, queue) {
-            return false;
+
+    fn len(&self) -> usize {
+        usize::from(self.everything)
+            + self.queues.len()
+            + self.jobs.len()
+            + self
+                .jobs_in_queues
+                .values()
+                .map(HashSet::len)
+                .sum::<usize>()
+    }
+
+    fn contains(&self, filter: &SubscriptionFilter) -> bool {
+        match (named(&filter.queue), &filter.job_id) {
+            (None, None) => self.everything,
+            (Some(queue), None) => self.queues.contains(queue),
+            (None, Some(job)) => self.jobs.contains(job),
+            (Some(queue), Some(job)) => self
+                .jobs_in_queues
+                .get(job)
+                .is_some_and(|queues| queues.contains(queue)),
         }
     }
-    if filters.is_empty() {
-        return true;
-    }
-    filters
-        .iter()
-        .any(|filter| filter_matches_event(event, filter))
-}
 
-fn filter_matches_event(event: &RealtimeEvent, filter: &SubscriptionFilter) -> bool {
-    if let Some(wanted) = filter.queue.as_deref() {
-        match event.queue_name() {
-            Some(queue) if queue == wanted => {}
-            _ => return false,
+    fn insert(&mut self, filter: SubscriptionFilter) {
+        self.narrowed = true;
+        let queue = filter.queue.filter(|queue| queue != "*");
+        match (queue, filter.job_id) {
+            (None, None) => self.everything = true,
+            (Some(queue), None) => {
+                self.queues.insert(queue);
+            }
+            (None, Some(job)) => {
+                self.jobs.insert(job);
+            }
+            (Some(queue), Some(job)) => {
+                self.jobs_in_queues.entry(job).or_default().insert(queue);
+            }
         }
     }
-    match (filter.job_id.as_deref(), event.job_id()) {
-        (Some(wanted), Some(actual)) => wanted == actual,
-        (Some(_), None) => false,
-        _ => true,
+
+    /// Adds the ones that are not there yet. Over the limit nothing is added,
+    /// so a client never ends up with an unknown part of what it asked for.
+    fn install(
+        &mut self,
+        wanted: impl Iterator<Item = SubscriptionFilter>,
+    ) -> Result<(), &'static str> {
+        let new: HashSet<SubscriptionFilter> =
+            wanted.filter(|filter| !self.contains(filter)).collect();
+        if self.len() + new.len() > MAX_FILTERS_PER_SOCKET {
+            return Err(TOO_MANY_SUBSCRIPTIONS);
+        }
+        for filter in new {
+            self.insert(filter);
+        }
+        Ok(())
+    }
+
+    /// Remove every subscription whose fields equal the ones named here. A field
+    /// that is not named fits any value, so a queue takes the jobs in it along,
+    /// and a job id leaves the subscription to a whole queue in place.
+    fn remove(&mut self, queues: &[String], job_id: Option<&str>) {
+        for queue in queues {
+            match (queue.as_str(), job_id) {
+                ("*", None) => self.everything = false,
+                ("*", Some(job)) => {
+                    self.jobs.remove(job);
+                }
+                (queue, None) => {
+                    self.queues.remove(queue);
+                    self.jobs_in_queues.retain(|_, queues| {
+                        queues.remove(queue);
+                        !queues.is_empty()
+                    });
+                }
+                (queue, Some(job)) => {
+                    if let Some(queues) = self.jobs_in_queues.get_mut(job) {
+                        queues.remove(queue);
+                        if queues.is_empty() {
+                            self.jobs_in_queues.remove(job);
+                        }
+                    }
+                }
+            }
+        }
+        if let (true, Some(job)) = (queues.is_empty(), job_id) {
+            self.jobs.remove(job);
+            self.jobs_in_queues.remove(job);
+        }
+    }
+
+    fn matches(&self, event: &RealtimeEvent) -> bool {
+        if self.len() == 0 {
+            return self.unnamed || !self.narrowed;
+        }
+        self.everything
+            || event
+                .queue_name()
+                .is_some_and(|queue| self.queues.contains(queue))
+            || event.job_id().is_some_and(|job| {
+                self.jobs.contains(job)
+                    || self.jobs_in_queues.get(job).is_some_and(|queues| {
+                        event.queue_name().is_some_and(|q| queues.contains(q))
+                    })
+            })
     }
 }
 
-fn event_matches_subscription(
-    event: &RealtimeEvent,
-    filter: &SubscriptionFilter,
-    key_queues: &[String],
-) -> bool {
-    event_matches_filters(event, std::slice::from_ref(filter), key_queues)
+/// `*` names no queue.
+fn named(queue: &Option<String>) -> Option<&str> {
+    queue.as_deref().filter(|queue| *queue != "*")
 }
 
-/// A filter matches an unsubscribe when every field the command names equals
-/// the filter's. A field the command omits is a wildcard, so unsubscribing a
-/// job id leaves a queue-only filter in place.
-fn unsubscribe_matches(
-    filter: &SubscriptionFilter,
-    queues: &[String],
-    job_id: Option<&str>,
-) -> bool {
-    let queue_ok = queues.is_empty()
-        || filter
-            .queue
-            .as_ref()
-            .is_some_and(|queue| queues.iter().any(|wanted| wanted == queue));
-    let job_ok = match job_id {
-        None => true,
-        Some(wanted) => filter.job_id.as_deref() == Some(wanted),
-    };
-    queue_ok && job_ok
+/// Whether the key may see the event. One that belongs to no queue is about the
+/// server.
+fn in_key_scope(event: &RealtimeEvent, key_queues: &[String]) -> bool {
+    event
+        .queue_name()
+        .is_none_or(|queue| queue_scope_allows(key_queues, queue))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct SubscribeQuery {
-    /// Filter by queue name (optional, validated for safe chars)
-    /// Now validated for safe characters
+    /// One queue; `*` is every queue.
     pub queue: Option<String>,
-    /// Filter by job ID (optional)
+    /// Several, separated by commas.
+    pub queues: Option<String>,
     pub job_id: Option<String>,
-    /// Filter by event types (comma-separated)
+    /// Only events of this worker, which are the `worker.*` ones.
+    pub worker_id: Option<String>,
+    /// Event names, separated by commas.
     pub events: Option<String>,
-    /// Authentication token (required)
-    /// WebSocket now requires authentication
+    /// An access JWT, for clients that cannot send a header.
     pub token: Option<String>,
 }
+
+impl SubscribeQuery {
+    fn queue_names(&self) -> impl Iterator<Item = String> + '_ {
+        let several = self.queues.iter().flat_map(|names| names.split(','));
+        self.queue
+            .iter()
+            .map(String::as_str)
+            .chain(several)
+            .map(|name| name.trim().to_string())
+    }
+
+    /// Refuse what the key may not see, and filters that nothing can match.
+    fn check(&self, ctx: &ApiKeyContext) -> Result<(), Refused> {
+        let bad = |message: &str| Err((StatusCode::BAD_REQUEST, message.to_string()));
+        for queue in self.queue_names() {
+            if let Err(message) = validate_queue_filter(&queue) {
+                return bad(message);
+            }
+            if queue != "*" && !ctx.can_access_queue(&queue) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Queue is outside API key scope".to_string(),
+                ));
+            }
+        }
+        if self.queue_names().count() > MAX_FILTERS_PER_SOCKET {
+            return bad(TOO_MANY_SUBSCRIPTIONS);
+        }
+        if self.job_id.as_deref() == Some("") {
+            return bad("Job filter is empty");
+        }
+        if let Some(Err(_)) = self.job_id.as_deref().map(validate_no_nul) {
+            return bad(NUL_REFUSED);
+        }
+        if self.worker_id.as_deref() == Some("") {
+            return bad("Worker filter is empty");
+        }
+        Ok(())
+    }
+
+    fn worker_matches(&self, event: &RealtimeEvent) -> bool {
+        self.worker_id.is_none() || self.worker_id.as_deref() == event.worker_id()
+    }
+}
+
+/// A realtime request that does not become a stream.
+type Refused = (StatusCode, String);
 
 /// WebSocket upgrade handler
 ///
@@ -804,7 +881,7 @@ pub async fn websocket_handler(
     RawQuery(raw_query): RawQuery,
     Query(query): Query<SubscribeQuery>,
     State(state): State<AppState>,
-) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
+) -> Result<impl IntoResponse, Refused> {
     // Scope the stream to the organization the `authenticate_api_key` middleware already
     // authenticated (Bearer API key, or an ACCESS JWT / api_key supplied via query). Do
     // NOT re-decode `?token=` here: the previous in-handler decode used
@@ -817,21 +894,12 @@ pub async fn websocket_handler(
     // handles of that same credential.)
     let org_id = ctx.organization_id.clone();
 
-    if query
-        .queue
-        .as_deref()
-        .is_some_and(|queue| !ctx.can_access_queue(queue))
-    {
-        return Err((StatusCode::FORBIDDEN, "Queue is outside API key scope"));
-    }
-
-    // Validate queue filter
-    if let Err(e) = validate_queue_filter(&query.queue) {
-        return Err((StatusCode::BAD_REQUEST, e));
-    }
+    query.check(&ctx)?;
+    let events = event_names(query.events.as_deref(), false)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
 
     let session = stream_session(&state, &headers, raw_query.as_deref(), &ctx)
-        .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
 
     // Take a slot in the org's connection set before the upgrade. The slot moves
     // into the upgrade callback, so a handshake that never completes drops it and
@@ -841,7 +909,7 @@ pub async fn websocket_handler(
         .map_err(|_| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
-                "Too many WebSocket connections",
+                "Too many WebSocket connections".to_string(),
             )
         })?;
 
@@ -853,30 +921,83 @@ pub async fn websocket_handler(
         session,
         Duration::from_secs(MAX_WEBSOCKET_DURATION_SECS),
     );
+    let channel = listen(&state, &org_id).await;
     Ok(ws
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_websocket(socket, query, auth, slot, state)))
+        .on_upgrade(move |socket| {
+            handle_websocket(socket, query, events, auth, slot, channel, state)
+        }))
 }
 
-async fn send_realtime(sender: &mut SplitSink<WebSocket, Message>, event: &RealtimeEvent) -> bool {
+/// Listen to the organization's events; `None` without Redis.
+///
+/// Called before the request is answered. A client that has its answer may
+/// create a job at once, and used to miss the events of the moment in which the
+/// server was still connecting to Redis.
+async fn listen(
+    state: &AppState,
+    org_id: &str,
+) -> Result<Option<redis::aio::PubSubStream>, StreamEnd> {
+    let Some(cache) = &state.cache else {
+        return Ok(None);
+    };
+    match cache.subscribe(&events_channel(org_id)).await {
+        Ok(pubsub) => Ok(Some(pubsub.into_on_message())),
+        Err(e) => {
+            warn!(error = %e, org_id = %org_id, "Realtime stream could not subscribe to the org's events");
+            Err(StreamEnd::ChannelClosed)
+        }
+    }
+}
+
+type Sender = SplitSink<WebSocket, Message>;
+
+/// `false` when the client is gone, or has not taken the message in
+/// [`SEND_TIMEOUT`].
+async fn send(sender: &mut Sender, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(SEND_TIMEOUT, sender.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn send_event(sender: &mut Sender, event: &RealtimeEvent) -> bool {
     match serde_json::to_string(event) {
-        Ok(json) => sender.send(Message::Text(json.into())).await.is_ok(),
+        Ok(json) => send(sender, Message::Text(json.into())).await,
         Err(_) => false,
     }
 }
 
-/// Send the reason a WebSocket ends (an `Error` event, then the close frame).
-async fn close_websocket(sender: &mut SplitSink<WebSocket, Message>, end: StreamEnd) {
-    if let Some(message) = end.message() {
-        let event = RealtimeEvent::Error {
-            message: message.to_string(),
-            timestamp: chrono::Utc::now(),
-        };
-        let json = serde_json::to_string(&event).unwrap_or_default();
-        let _ = sender.send(Message::Text(json.into())).await;
+async fn send_ping(sender: &mut Sender) -> bool {
+    let timestamp = chrono::Utc::now();
+    send_event(sender, &RealtimeEvent::Ping { timestamp }).await
+}
+
+fn error_event(message: &str) -> RealtimeEvent {
+    RealtimeEvent::Error {
+        message: message.to_string(),
+        timestamp: chrono::Utc::now(),
     }
-    let _ = sender.send(Message::Close(Some(end.close_frame()))).await;
+}
+
+/// Send the reason a WebSocket ends (an `Error` event, then the close frame),
+/// and give the client a moment to answer: closing with something still unread
+/// can take the close frame away from it.
+async fn close_websocket(
+    sender: &mut Sender,
+    receiver: &mut SplitStream<WebSocket>,
+    end: StreamEnd,
+) {
+    if let Some(message) = end.message() {
+        if !send_event(sender, &error_event(message)).await {
+            return;
+        }
+    }
+    if send(sender, Message::Close(Some(end.close_frame()))).await {
+        let answered = async { while let Some(Ok(_)) = receiver.next().await {} };
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, answered).await;
+    }
 }
 
 /// Handle WebSocket connection
@@ -888,126 +1009,92 @@ async fn close_websocket(sender: &mut SplitSink<WebSocket, Message>, end: Stream
 async fn handle_websocket(
     socket: WebSocket,
     query: SubscribeQuery,
+    events: Option<Vec<String>>,
     mut auth: StreamAuth,
-    mut slot: ConnectionSlot,
+    slot: ConnectionSlot,
+    channel: Result<Option<redis::aio::PubSubStream>, StreamEnd>,
     state: AppState,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let org_id = auth.org_id.clone();
-
-    // Several commands accumulate. Empty means "everything in scope", which is
-    // what a socket with no query filter did before any subscribe arrived.
-    // Take it before `query.events` is moved.
-    let mut filters = filters_from_query(&query);
-
-    // Parse event filter
-    let event_filter: Option<Vec<String>> = query
-        .events
-        .map(|e| e.split(',').map(|s| s.trim().to_lowercase()).collect());
+    let mut subscriptions = Subscriptions::from_query(&query);
 
     info!(
         org_id = %org_id,
-        filters = filters.len(),
-        events = ?event_filter,
+        subscriptions = subscriptions.len(),
+        events = ?events,
         "WebSocket connection established"
     );
 
-    // Subscribe to the org's events. A socket whose channel could not be opened,
-    // or closes later (Redis restart, failover, network blip), used to keep
-    // answering pings while never delivering another event; the client was never
-    // told (BEFLOW-12). Either case now sends an `Error` event and closes (1011),
-    // and clients reconnect and resubscribe. Without Redis there is no channel.
-    let mut messages = match state.cache {
-        Some(ref cache) => match cache.subscribe(&format!("org:{}:events", org_id)).await {
-            Ok(pubsub) => Some(pubsub.into_on_message()),
-            Err(e) => {
-                warn!(error = %e, org_id = %org_id, "WebSocket could not subscribe to org events; closing");
-                close_websocket(&mut sender, StreamEnd::ChannelClosed).await;
-                return;
-            }
-        },
-        None => None,
+    // A socket whose channel could not be opened, or closes later (Redis restart,
+    // failover, network blip), used to keep answering pings while never delivering
+    // another event; the client was never told (BEFLOW-12). Either case now sends
+    // an `Error` event and closes (1011), and clients reconnect and resubscribe.
+    let mut messages = match channel {
+        Ok(messages) => messages,
+        Err(end) => {
+            close_websocket(&mut sender, &mut receiver, end).await;
+            return;
+        }
     };
 
-    // Send initial ping
-    let ping = RealtimeEvent::Ping {
-        timestamp: chrono::Utc::now(),
-    };
-    if let Err(e) = sender
-        .send(Message::Text(serde_json::to_string(&ping).unwrap().into()))
-        .await
-    {
-        error!("Failed to send initial ping: {}", e);
+    if !send_ping(&mut sender).await {
         return;
     }
 
     let ping_every = Duration::from_secs(WEBSOCKET_PING_INTERVAL_SECS);
     let mut pings = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
     let deadline = auth.deadline;
+    let mut shutdown = std::pin::pin!(state.shutdown.begun());
 
     // Main event loop. `Some(end)` = the server ends the socket.
     let end: Option<StreamEnd> = loop {
         tokio::select! {
+            _ = &mut shutdown => break Some(StreamEnd::Shutdown),
             // Token expiry or maximum connection age.
             _ = tokio::time::sleep_until(deadline) => break Some(auth.deadline_reason),
-            // Handle incoming messages from client
             msg = receiver.next() => {
-                match msg {
+                let sent = match msg {
                     Some(Ok(Message::Text(text))) => {
                         debug!("Received text message: {}", text);
                         // Unknown text used to be ignored, so a client that sent
                         // the documented shape kept an empty filter and saw
                         // every event. Tell it, and leave the socket open.
                         let outcome = match serde_json::from_str::<ClientCommand>(&text) {
-                            Ok(cmd) => apply_client_command(&mut filters, cmd, &auth),
+                            Ok(cmd) => apply_client_command(&mut subscriptions, cmd, &auth),
                             Err(_) => Err("Unrecognized realtime command"),
                         };
                         match outcome {
-                            Ok(true) => {
-                                let pong = RealtimeEvent::Ping {
-                                    timestamp: chrono::Utc::now(),
-                                };
-                                if !send_realtime(&mut sender, &pong).await {
-                                    break None;
-                                }
-                            }
-                            Ok(false) => {}
+                            Ok(true) => send_ping(&mut sender).await,
+                            Ok(false) => true,
                             Err(message) => {
-                                let event = RealtimeEvent::Error {
-                                    message: message.to_string(),
-                                    timestamp: chrono::Utc::now(),
-                                };
-                                if !send_realtime(&mut sender, &event).await {
-                                    break None;
-                                }
+                                send_event(&mut sender, &error_event(message)).await
                             }
                         }
                     }
-                    Some(Ok(Message::Ping(data)))
-                        if sender.send(Message::Pong(data.clone())).await.is_err() =>
-                    {
-                        break None;
-                    }
+                    Some(Ok(Message::Ping(data))) => send(&mut sender, Message::Pong(data)).await,
                     Some(Ok(Message::Close(_))) => {
                         info!("Client closed WebSocket connection");
-                        break None;
+                        false
                     }
+                    Some(Ok(_)) => true,
                     Some(Err(e)) => {
                         warn!("WebSocket error: {}", e);
-                        break None;
+                        false
                     }
-                    None => {
-                        break None;
-                    }
-                    _ => {}
+                    None => false,
+                };
+                if !sent {
+                    break None;
                 }
             }
-            // Handle Redis pub/sub events
             payload = next_pubsub_payload(&mut messages) => {
                 let Some(payload) = payload else {
                     warn!(org_id = %org_id, "WebSocket org event channel closed; closing");
                     break Some(StreamEnd::ChannelClosed);
                 };
+                // A newer server on the same Redis may send what this one, and so
+                // its clients, do not know.
                 let Ok(event) = serde_json::from_str::<RealtimeEvent>(&payload) else {
                     continue;
                 };
@@ -1016,34 +1103,22 @@ async fn handle_websocket(
                 if let Err(end) = auth.recheck_if_due(&state).await {
                     break Some(end);
                 }
-                if !event_matches_filters(&event, &filters, auth.scope()) {
-                    continue;
-                }
-
-                // Apply event type filter
-                let event_type = event.event_type();
-                let should_send = event_filter.as_ref().is_none_or(|filter| {
-                    filter.iter().any(|f| f == event_type || f == "*")
-                });
-
-                if should_send {
-                    let json = serde_json::to_string(&event).unwrap_or_default();
-                    if sender.send(Message::Text(json.into())).await.is_err() {
-                        break None;
-                    }
+                if in_key_scope(&event, auth.scope())
+                    && subscriptions.matches(&event)
+                    && query.worker_matches(&event)
+                    && is_wanted(&events, &event)
+                    && !send_event(&mut sender, &event).await
+                {
+                    break None;
                 }
             }
-            // Periodic pings: re-check authorization so an idle socket also ends
-            // after logout, and refresh the connection heartbeat.
+            // Periodic pings re-check authorization too, so an idle socket also
+            // ends after logout.
             _ = pings.tick() => {
                 if let Err(end) = auth.recheck(&state).await {
                     break Some(end);
                 }
-                slot.heartbeat().await;
-                let ping = RealtimeEvent::Ping {
-                    timestamp: chrono::Utc::now(),
-                };
-                if sender.send(Message::Text(serde_json::to_string(&ping).unwrap().into())).await.is_err() {
+                if !send_ping(&mut sender).await {
                     break None;
                 }
             }
@@ -1052,12 +1127,19 @@ async fn handle_websocket(
 
     if let Some(end) = end {
         info!(org_id = %org_id, reason = ?end, "Closing WebSocket connection");
-        close_websocket(&mut sender, end).await;
+        close_websocket(&mut sender, &mut receiver, end).await;
     }
     // The pub/sub connection and the connection slot are released on drop.
     drop(messages);
     drop(slot);
     info!(org_id = %org_id, "WebSocket connection closed");
+}
+
+/// Whether `events=` lets the event through.
+fn is_wanted(events: &Option<Vec<String>>, event: &RealtimeEvent) -> bool {
+    events
+        .as_ref()
+        .is_none_or(|names| names.iter().any(|name| name == event.event_type()))
 }
 
 /// Commands that clients can send via WebSocket.
@@ -1149,31 +1231,11 @@ fn optional_command_string<E: serde::de::Error>(
 
 const TOO_MANY_SUBSCRIPTIONS: &str = "Too many subscriptions on this connection (limit 1000)";
 
-/// Adds the filters that are not there yet. Over the limit nothing is added,
-/// so a client never ends up with an unknown part of what it asked for.
-fn install_filters(
-    filters: &mut Vec<SubscriptionFilter>,
-    wanted: impl Iterator<Item = SubscriptionFilter>,
-) -> Result<(), &'static str> {
-    let before = filters.len();
-    for filter in wanted {
-        if filters.contains(&filter) {
-            continue;
-        }
-        if filters.len() == MAX_FILTERS_PER_SOCKET {
-            filters.truncate(before);
-            return Err(TOO_MANY_SUBSCRIPTIONS);
-        }
-        filters.push(filter);
-    }
-    Ok(())
-}
-
 /// `Ok(true)` means "send a pong". The error string is an `Error` event; the
 /// socket stays up. An invalid queue rejects the whole command so a bad name
 /// in a list cannot subscribe the others.
 fn apply_client_command(
-    filters: &mut Vec<SubscriptionFilter>,
+    subscriptions: &mut Subscriptions,
     cmd: ClientCommand,
     auth: &StreamAuth,
 ) -> Result<bool, &'static str> {
@@ -1184,32 +1246,29 @@ fn apply_client_command(
                 return Err(TOO_MANY_SUBSCRIPTIONS);
             }
             for queue in &queues {
-                validate_queue_filter(&Some(queue.clone()))?;
+                validate_queue_filter(queue)?;
+            }
+            if queues.is_empty() && job_id.is_none() {
+                subscriptions.unnamed = true;
+                return Ok(false);
             }
             // Out of scope is silent, matching the upgrade check. If every
             // named queue is out of scope the job id on this command is not
-            // installed either.
-            let allowed: Vec<String> = queues
-                .iter()
-                .filter(|queue| auth.allows_queue(queue))
-                .cloned()
-                .collect();
-            if !queues.is_empty() && allowed.is_empty() {
-                return Ok(false);
-            }
-            if allowed.is_empty() && job_id.is_none() {
-                return Ok(false);
-            }
-            let targets: Vec<Option<String>> = if allowed.is_empty() {
+            // installed either, and the socket gets nothing for it.
+            let targets: Vec<Option<String>> = if queues.is_empty() {
                 vec![None]
             } else {
-                allowed.into_iter().map(Some).collect()
+                queues
+                    .into_iter()
+                    .filter(|queue| queue == "*" || auth.allows_queue(queue))
+                    .map(Some)
+                    .collect()
             };
-            let wanted = targets.into_iter().map(|queue| SubscriptionFilter {
+            subscriptions.install(targets.into_iter().map(|queue| SubscriptionFilter {
                 queue,
                 job_id: job_id.clone(),
-            });
-            install_filters(filters, wanted)?;
+            }))?;
+            subscriptions.narrowed = true;
             Ok(false)
         }
         ClientCommand::Unsubscribe { queues, job_id } => {
@@ -1217,14 +1276,16 @@ fn apply_client_command(
                 return Err("Too many queues in one command");
             }
             for queue in &queues {
-                validate_queue_filter(&Some(queue.clone()))?;
+                validate_queue_filter(queue)?;
             }
-            // Naming nothing must not wipe the list. PHP sends null for the
-            // dimension it is not unsubscribing, and that used to clear it.
+            // Naming nothing takes back a subscribe that named nothing, and no
+            // other: PHP sends null for the field it is not unsubscribing.
             if queues.is_empty() && job_id.is_none() {
+                subscriptions.narrowed |= subscriptions.unnamed;
+                subscriptions.unnamed = false;
                 return Ok(false);
             }
-            filters.retain(|filter| !unsubscribe_matches(filter, &queues, job_id.as_deref()));
+            subscriptions.remove(&queues, job_id.as_deref());
             Ok(false)
         }
     }
@@ -1255,16 +1316,7 @@ pub async fn sse_job_handler(
     // taken and before the response upgrades to a stream: a missing id, another
     // organization's job and an out-of-scope queue are one indistinguishable 404, so
     // the stream is no oracle for job ids. A failed lookup is a 500 (fail closed).
-    let queue_name: Option<String> =
-        sqlx::query_scalar("SELECT queue_name FROM jobs WHERE id = $1 AND organization_id = $2")
-            .bind(&job_id)
-            .bind(&org_id)
-            .fetch_optional(state.db.pool())
-            .await?;
-    if queue_name
-        .as_deref()
-        .is_none_or(|queue| !ctx.can_access_queue(queue))
-    {
+    if visible_job_queue(&state, &ctx, &job_id).await?.is_none() {
         return Err(AppError::NotFound("Job not found".to_string()));
     }
 
@@ -1278,7 +1330,7 @@ pub async fn sse_job_handler(
     // the key or session is revoked, or the deadline (token expiry or the maximum
     // stream duration) passes.
     let stream = async_stream::stream! {
-        let mut slot = slot;
+        let _slot = slot;
 
         // Emit an SSE comment immediately so the response headers + first body
         // chunk flush right away. Without this, proxies (Cloudflare in particular)
@@ -1288,7 +1340,9 @@ pub async fn sse_job_handler(
 
         let mut last_status: Option<String> = None;
         loop {
-            tokio::time::sleep(Duration::from_secs(SSE_JOB_POLL_INTERVAL_SECS)).await;
+            if state.shutdown.within(Duration::from_secs(SSE_JOB_POLL_INTERVAL_SECS)).await {
+                break;
+            }
             if let Err(end) = auth.check_session(&state).await {
                 debug!(job_id = %job_id, reason = ?end, "SSE job stream closing");
                 break;
@@ -1361,7 +1415,6 @@ pub async fn sse_job_handler(
                     break;
                 }
             }
-            slot.heartbeat_if_due().await;
         }
     };
 
@@ -1370,6 +1423,22 @@ pub async fn sse_job_handler(
             .interval(Duration::from_secs(15))
             .text("ping"),
     ))
+}
+
+/// The queue of a job the key may see. An unknown id, a job of another
+/// organization and one in a queue outside the key's scope are all `None`.
+async fn visible_job_queue(
+    state: &AppState,
+    ctx: &ApiKeyContext,
+    job_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let queue: Option<String> =
+        sqlx::query_scalar("SELECT queue_name FROM jobs WHERE id = $1 AND organization_id = $2")
+            .bind(job_id)
+            .bind(&ctx.organization_id)
+            .fetch_optional(state.db.pool())
+            .await?;
+    Ok(queue.filter(|queue| ctx.can_access_queue(queue)))
 }
 
 /// Status counts reported by the queue stream.
@@ -1511,14 +1580,16 @@ pub async fn sse_queue_handler(
     let mut auth = StreamAuth::new(&ctx, session, Duration::from_secs(MAX_SSE_DURATION_SECS));
 
     let stream = async_stream::stream! {
-        let mut slot = slot;
+        let _slot = slot;
 
         // Flush an initial SSE comment so headers/first chunk make it past
         // proxies before the first 5s poll cycle. See sse_job_handler for context.
         yield Ok(Event::default().comment("connected"));
 
         loop {
-            tokio::time::sleep(Duration::from_secs(SSE_QUEUE_POLL_INTERVAL_SECS)).await;
+            if state.shutdown.within(Duration::from_secs(SSE_QUEUE_POLL_INTERVAL_SECS)).await {
+                break;
+            }
 
             // Re-authorize (expired token, logout, revoked/expired key, deleted org,
             // narrowed scope) before this protected poll.
@@ -1564,7 +1635,6 @@ pub async fn sse_queue_handler(
                     break;
                 }
             }
-            slot.heartbeat_if_due().await;
         }
     };
 
@@ -1578,16 +1648,15 @@ pub async fn sse_queue_handler(
 /// Interval between `system.health` events on the global SSE stream.
 const SSE_HEALTH_INTERVAL_SECS: u64 = 10;
 
-fn sse_channel_closed() -> Event {
-    let message = StreamEnd::ChannelClosed
-        .message()
-        .unwrap_or("Realtime event channel closed; reconnect to resume events");
-    let event = RealtimeEvent::Error {
-        message: message.to_string(),
-        timestamp: chrono::Utc::now(),
-    };
-    let json = serde_json::to_string(&event).unwrap_or_default();
+fn sse_event(event: &RealtimeEvent) -> Event {
+    let json = serde_json::to_string(event).unwrap_or_default();
     Event::default().event(event.event_type()).data(json)
+}
+
+fn sse_channel_closed() -> Event {
+    sse_event(&error_event(
+        StreamEnd::ChannelClosed.message().unwrap_or_default(),
+    ))
 }
 
 /// Wait for the next payload on the org pub/sub channel. Resolves to `None` once
@@ -1623,59 +1692,59 @@ pub async fn sse_events_handler(
     RawQuery(raw_query): RawQuery,
     Query(query): Query<SubscribeQuery>,
     State(state): State<AppState>,
-) -> Result<
-    Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>,
-    (StatusCode, &'static str),
-> {
-    if let Err(e) = validate_queue_filter(&query.queue) {
-        return Err((StatusCode::BAD_REQUEST, e));
-    }
-    if query
-        .queue
-        .as_deref()
-        .is_some_and(|queue| !ctx.can_access_queue(queue))
-    {
-        return Err((StatusCode::FORBIDDEN, "Queue is outside API key scope"));
-    }
+) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, Refused> {
+    query.check(&ctx)?;
+    let events = event_names(query.events.as_deref(), true)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
 
     let org_id = ctx.organization_id.clone();
     let session = stream_session(&state, &headers, raw_query.as_deref(), &ctx)
-        .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+
+    // As on `/events/jobs/{id}`: a listener for a job that does not exist, or
+    // that this key may not see, would wait for ever.
+    if let Some(job_id) = &query.job_id {
+        let queue = visible_job_queue(&state, &ctx, job_id).await.map_err(|e| {
+            error!(error = %e, "Failed to look up the job of an event stream");
+            let message = "Failed to look up the job".to_string();
+            (StatusCode::INTERNAL_SERVER_ERROR, message)
+        })?;
+        let wanted: Vec<String> = query.queue_names().collect();
+        let listed = |queue: &String| {
+            wanted.is_empty() || wanted.iter().any(|name| name == "*" || name == queue)
+        };
+        if !queue.as_ref().is_some_and(listed) {
+            return Err((StatusCode::NOT_FOUND, "Job not found".to_string()));
+        }
+    }
 
     // Per-org cap: the slot is released when the stream is dropped.
     let slot = ConnectionSlot::admit(&state, RealtimeStream::Events, &org_id)
         .await
-        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many SSE connections"))?;
+        .map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many SSE connections".to_string(),
+            )
+        })?;
     let mut auth = StreamAuth::new(&ctx, session, Duration::from_secs(MAX_SSE_DURATION_SECS));
 
     info!(org_id = %org_id, "SSE connection for all events (authenticated)");
 
-    let subscription = filters_from_query(&query);
-    let event_filter: Option<Vec<String>> = query.events.map(|e| {
-        e.split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect()
-    });
+    let subscriptions = Subscriptions::from_query(&query);
+    let channel = listen(&state, &org_id).await;
 
     let stream = async_stream::stream! {
-        let mut slot = slot;
+        let _slot = slot;
 
-        // Subscribe before the first frame, so a client that has seen `: connected`
-        // does not miss an event published right after. A failed subscribe used to
-        // fall through to health-only for the rest of the 30 minutes, and the
-        // client had no way to tell the channel was gone.
-        let mut messages = match state.cache {
-            Some(ref cache) => match cache.subscribe(&format!("org:{}:events", org_id)).await {
-                Ok(pubsub) => Some(pubsub.into_on_message()),
-                Err(e) => {
-                    warn!(error = %e, org_id = %org_id, "SSE could not subscribe to org events; closing");
-                    yield Ok(sse_channel_closed());
-                    return;
-                }
-            },
-            // No Redis configured: health only, same as the WebSocket.
-            None => None,
+        // Staying open with nothing but `system.health` would leave the client
+        // thinking it was subscribed.
+        let mut messages = match channel {
+            Ok(messages) => messages,
+            Err(_) => {
+                yield Ok(sse_channel_closed());
+                return;
+            }
         };
 
         // Flush headers and a first chunk right away so proxies (Cloudflare) do not
@@ -1686,6 +1755,7 @@ pub async fn sse_events_handler(
         let mut health = tokio::time::interval_at(Instant::now() + health_every, health_every);
         // Token expiry or the maximum stream duration, whichever is first.
         let deadline = auth.deadline;
+        let mut shutdown = Box::pin(state.shutdown.begun());
 
         loop {
             // Health tick, a pub/sub payload, or the channel closing.
@@ -1695,6 +1765,7 @@ pub async fn sse_events_handler(
                 Closed,
             }
             let tick = tokio::select! {
+                _ = &mut shutdown => break,
                 _ = tokio::time::sleep_until(deadline) => {
                     debug!(org_id = %org_id, reason = ?auth.deadline_reason, "SSE events stream deadline - closing");
                     break;
@@ -1728,11 +1799,13 @@ pub async fn sse_events_handler(
 
             let event = match payload {
                 Some(payload) => match serde_json::from_str::<RealtimeEvent>(&payload) {
-                    Ok(event) if event_matches_filters(&event, &subscription, auth.scope()) => event,
+                    Ok(event)
+                        if in_key_scope(&event, auth.scope())
+                            && subscriptions.matches(&event)
+                            && query.worker_matches(&event) => event,
                     _ => continue,
                 },
                 None => {
-                    slot.heartbeat_if_due().await;
                     let db_ok = sqlx::query("SELECT 1").execute(state.db.pool()).await.is_ok();
                     let redis_ok = match state.cache {
                         Some(ref cache) => cache.ping().await.is_ok(),
@@ -1746,16 +1819,9 @@ pub async fn sse_events_handler(
                 }
             };
 
-            let event_type = event.event_type();
-            if !event_filter
-                .as_ref()
-                .is_none_or(|filter| filter.iter().any(|f| f == event_type || f == "*"))
-            {
-                continue;
+            if is_wanted(&events, &event) {
+                yield Ok(sse_event(&event));
             }
-
-            let json = serde_json::to_string(&event).unwrap_or_default();
-            yield Ok(Event::default().event(event_type).data(json));
         }
     };
 
@@ -1770,134 +1836,211 @@ pub async fn sse_events_handler(
 mod tests {
     use super::*;
 
-    fn queue_filter(name: String) -> SubscriptionFilter {
+    fn filter(queue: Option<&str>, job_id: Option<&str>) -> SubscriptionFilter {
         SubscriptionFilter {
-            queue: Some(name),
-            job_id: None,
+            queue: queue.map(str::to_string),
+            job_id: job_id.map(str::to_string),
         }
     }
 
-    #[test]
-    fn filters_over_the_limit_are_refused_as_a_whole() {
-        let mut filters = vec![queue_filter("first".into())];
-        let wanted = (0..MAX_FILTERS_PER_SOCKET).map(|n| queue_filter(format!("q{n}")));
-        assert_eq!(
-            install_filters(&mut filters, wanted),
-            Err(TOO_MANY_SUBSCRIPTIONS)
-        );
-        assert_eq!(filters, vec![queue_filter("first".into())]);
+    fn job(job_id: &str, queue_name: &str) -> RealtimeEvent {
+        RealtimeEvent::JobCreated {
+            job_id: job_id.to_string(),
+            queue_name: queue_name.to_string(),
+            priority: 0,
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    fn worker(worker_id: &str, queue_name: &str) -> RealtimeEvent {
+        RealtimeEvent::WorkerHeartbeat {
+            worker_id: worker_id.to_string(),
+            queue_name: queue_name.to_string(),
+            status: "draining".to_string(),
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    fn command(subscriptions: &mut Subscriptions, json: &str) -> Result<bool, &'static str> {
+        let session = StreamSession::default();
+        let auth = StreamAuth::new(&ctx(&["a", "b", "c"]), session, Duration::from_secs(60));
+        apply_client_command(subscriptions, serde_json::from_str(json).unwrap(), &auth)
+    }
+
+    /// Which of these jobs arrive: `1` and `2` in queue `a`, `3` in `b`.
+    fn arriving(subscriptions: &Subscriptions) -> Vec<&'static str> {
+        [("1", "a"), ("2", "a"), ("3", "b")]
+            .into_iter()
+            .filter(|(id, queue)| subscriptions.matches(&job(id, queue)))
+            .map(|(id, _)| id)
+            .collect()
     }
 
     #[test]
-    fn a_repeated_filter_does_not_count_against_the_limit() {
-        let mut filters: Vec<_> = (0..MAX_FILTERS_PER_SOCKET)
-            .map(|n| queue_filter(format!("q{n}")))
+    fn subscriptions_over_the_limit_are_refused_as_a_whole() {
+        let mut subscriptions = Subscriptions::default();
+        subscriptions.insert(filter(Some("first"), None));
+        let names: Vec<String> = (0..MAX_FILTERS_PER_SOCKET)
+            .map(|n| format!("q{n}"))
             .collect();
-        let again = filters.clone();
-        assert_eq!(install_filters(&mut filters, again.into_iter()), Ok(()));
-        assert_eq!(filters.len(), MAX_FILTERS_PER_SOCKET);
+        let wanted = || names.iter().map(|name| filter(Some(name), None));
+        assert_eq!(subscriptions.install(wanted()), Err(TOO_MANY_SUBSCRIPTIONS));
+        assert_eq!(subscriptions.len(), 1);
+
+        // One that is there already does not count again.
+        let mut full = Subscriptions::default();
+        assert_eq!(full.install(wanted()), Ok(()));
+        assert_eq!(full.install(wanted()), Ok(()));
+        assert_eq!(full.len(), MAX_FILTERS_PER_SOCKET);
+    }
+
+    #[test]
+    fn a_connection_gets_everything_until_it_asks_for_something() {
+        let mut subscriptions = Subscriptions::default();
+        assert_eq!(arriving(&subscriptions), ["1", "2", "3"]);
+        command(&mut subscriptions, r#"{"cmd":"Subscribe","queue":"a"}"#).unwrap();
+        assert_eq!(arriving(&subscriptions), ["1", "2"]);
+        command(&mut subscriptions, r#"{"cmd":"Subscribe","job_id":"3"}"#).unwrap();
+        assert_eq!(arriving(&subscriptions), ["1", "2", "3"]);
+        command(&mut subscriptions, r#"{"cmd":"Unsubscribe","queue":"a"}"#).unwrap();
+        assert_eq!(arriving(&subscriptions), ["3"]);
+        command(&mut subscriptions, r#"{"cmd":"Unsubscribe","job_id":"3"}"#).unwrap();
+        assert!(arriving(&subscriptions).is_empty());
+    }
+
+    #[test]
+    fn an_unsubscribe_takes_what_its_fields_fit() {
+        let both = r#"{"cmd":"Subscribe","queue":"a","job_id":"1"}"#;
+        let mut subscriptions = Subscriptions::default();
+        command(&mut subscriptions, both).unwrap();
+        assert_eq!(arriving(&subscriptions), ["1"]);
+        // The queue alone is another subscription, and takes the job along.
+        command(&mut subscriptions, r#"{"cmd":"Subscribe","queue":"a"}"#).unwrap();
+        command(&mut subscriptions, r#"{"cmd":"Unsubscribe","job_id":"1"}"#).unwrap();
+        assert_eq!(arriving(&subscriptions), ["1", "2"]);
+        command(&mut subscriptions, both).unwrap();
+        command(&mut subscriptions, r#"{"cmd":"Unsubscribe","queue":"a"}"#).unwrap();
+        assert_eq!(subscriptions.len(), 0);
+        // One that fits nothing changes nothing.
+        command(&mut subscriptions, both).unwrap();
+        command(
+            &mut subscriptions,
+            r#"{"cmd":"Unsubscribe","queue":"b","job_id":"1"}"#,
+        )
+        .unwrap();
+        command(&mut subscriptions, r#"{"cmd":"Unsubscribe"}"#).unwrap();
+        assert_eq!(arriving(&subscriptions), ["1"]);
+    }
+
+    /// The SDKs send a subscribe without a name for "all events", and also for a
+    /// filter the server does not have.
+    #[test]
+    fn a_subscribe_without_a_name_is_everything_while_there_is_no_other() {
+        let mut subscriptions = Subscriptions::default();
+        let nothing = r#"{"cmd":"Subscribe","queue":null,"job_id":""}"#;
+        command(&mut subscriptions, nothing).unwrap();
+        command(&mut subscriptions, r#"{"cmd":"Subscribe","queue":"b"}"#).unwrap();
+        assert_eq!(arriving(&subscriptions), ["3"]);
+        command(&mut subscriptions, r#"{"cmd":"Unsubscribe","queue":"b"}"#).unwrap();
+        assert_eq!(arriving(&subscriptions), ["1", "2", "3"]);
+        command(&mut subscriptions, r#"{"cmd":"Unsubscribe"}"#).unwrap();
+        assert!(arriving(&subscriptions).is_empty());
+    }
+
+    #[test]
+    fn a_star_is_every_queue() {
+        let mut subscriptions = Subscriptions::default();
+        command(
+            &mut subscriptions,
+            r#"{"cmd":"Subscribe","queues":["a","*"]}"#,
+        )
+        .unwrap();
+        assert_eq!(arriving(&subscriptions), ["1", "2", "3"]);
+        command(&mut subscriptions, r#"{"cmd":"Unsubscribe","queue":"*"}"#).unwrap();
+        assert_eq!(arriving(&subscriptions), ["1", "2"]);
+        // It never matched as a part of a name.
+        assert!(command(&mut subscriptions, r#"{"cmd":"Subscribe","queue":"a*"}"#).is_err());
+    }
+
+    /// It asked for a queue the key may not see, not for all the others.
+    #[test]
+    fn a_queue_out_of_scope_is_not_every_queue() {
+        let mut subscriptions = Subscriptions::default();
+        command(&mut subscriptions, r#"{"cmd":"Subscribe","queue":"x"}"#).unwrap();
+        assert!(arriving(&subscriptions).is_empty());
+    }
+
+    #[test]
+    fn the_filters_of_the_url() {
+        let query = |queue: Option<&str>, queues: Option<&str>, job: Option<&str>| {
+            Subscriptions::from_query(&SubscribeQuery {
+                queue: queue.map(str::to_string),
+                queues: queues.map(str::to_string),
+                job_id: job.map(str::to_string),
+                ..SubscribeQuery::default()
+            })
+        };
+        assert_eq!(arriving(&query(None, None, None)), ["1", "2", "3"]);
+        assert_eq!(arriving(&query(Some("*"), None, None)), ["1", "2", "3"]);
+        assert_eq!(arriving(&query(Some("b"), None, None)), ["3"]);
+        assert_eq!(arriving(&query(None, Some("a,b"), None)), ["1", "2", "3"]);
+        assert_eq!(arriving(&query(Some("a"), Some("c"), None)), ["1", "2"]);
+        assert_eq!(arriving(&query(None, None, Some("2"))), ["2"]);
+        assert_eq!(arriving(&query(Some("*"), None, Some("2"))), ["2"]);
+        assert!(arriving(&query(Some("b"), None, Some("2"))).is_empty());
+    }
+
+    #[test]
+    fn worker_events_follow_the_queue_and_the_scope() {
+        let subscriptions = {
+            let mut only_a = Subscriptions::default();
+            only_a.insert(filter(Some("a"), None));
+            only_a
+        };
+        assert!(subscriptions.matches(&worker("w", "a")));
+        assert!(!subscriptions.matches(&worker("w", "b")));
+        let scope = vec!["a".to_string()];
+        assert!(in_key_scope(&worker("w", "a"), &scope));
+        assert!(!in_key_scope(&worker("w", "b"), &scope));
+        assert!(!in_key_scope(&job("1", "b"), &scope));
+
+        let query = SubscribeQuery {
+            worker_id: Some("w".to_string()),
+            ..SubscribeQuery::default()
+        };
+        assert!(query.worker_matches(&worker("w", "a")));
+        assert!(!query.worker_matches(&worker("v", "a")));
+        assert!(!query.worker_matches(&job("1", "a")));
+    }
+
+    #[test]
+    fn event_names_are_checked() {
+        let names = |raw: &str| event_names(Some(raw), false);
+        assert_eq!(event_names(None, false), Ok(None));
+        assert_eq!(names("*"), Ok(None));
+        assert_eq!(names("job.failed,*"), Ok(None));
+        let status = Ok(Some(vec!["job.status".to_string()]));
+        assert_eq!(names("job.status"), status);
+        assert_eq!(names(" Job.Status_Changed ,"), status);
+        // An SDK constant next to a name that is sent.
+        assert_eq!(names("job.started,job.status"), status);
+        for silent in ["", ",", "job.started", "queue.stats", "system.health"] {
+            assert!(names(silent).is_err(), "{silent:?}");
+        }
+        let unknown = names("job.created,jobs.failed").unwrap_err();
+        assert!(unknown.contains("'jobs.failed'"), "{unknown}");
+        assert!(unknown.contains("job.status, job.completed"), "{unknown}");
+        let health = vec!["system.health".to_string()];
+        assert_eq!(event_names(Some("system.health"), true), Ok(Some(health)));
     }
 
     #[test]
     fn test_queue_filter_counts_characters_not_bytes() {
         let name = "\u{6f22}".repeat(100);
         assert_eq!(name.len(), 300);
-        assert!(validate_queue_filter(&Some(name)).is_ok());
-        assert!(validate_queue_filter(&Some("a".repeat(101))).is_err());
-    }
-
-    #[test]
-    fn test_realtime_event_types() {
-        let event = RealtimeEvent::JobCreated {
-            job_id: "test".to_string(),
-            queue_name: "queue".to_string(),
-            priority: 0,
-            timestamp: chrono::Utc::now(),
-        };
-        assert_eq!(event.event_type(), "job.created");
-
-        let event = RealtimeEvent::JobCompleted {
-            job_id: "test".to_string(),
-            queue_name: "queue".to_string(),
-            duration_ms: 100,
-            timestamp: chrono::Utc::now(),
-            result: None,
-        };
-        assert_eq!(event.event_type(), "job.completed");
-
-        let event = RealtimeEvent::QueueStats {
-            queue_name: "queue".to_string(),
-            pending: 10,
-            processing: 5,
-            completed: 100,
-            failed: 2,
-            timestamp: chrono::Utc::now(),
-        };
-        assert_eq!(event.event_type(), "queue.stats");
-    }
-
-    #[test]
-    fn test_event_serialization() {
-        let event = RealtimeEvent::JobStatusChange {
-            job_id: "job-123".to_string(),
-            queue_name: "emails".to_string(),
-            old_status: "pending".to_string(),
-            new_status: "processing".to_string(),
-            timestamp: chrono::Utc::now(),
-        };
-
-        let json = serde_json::to_string(&event).unwrap();
-        assert!(json.contains("\"type\":\"JobStatusChange\""));
-        assert!(json.contains("\"job_id\":\"job-123\""));
-
-        // Deserialize back
-        let deserialized: RealtimeEvent = serde_json::from_str(&json).unwrap();
-        match deserialized {
-            RealtimeEvent::JobStatusChange { job_id, .. } => {
-                assert_eq!(job_id, "job-123");
-            }
-            _ => panic!("Wrong event type"),
-        }
-    }
-
-    #[test]
-    fn test_scoped_subscription_filters_queue_job_and_worker_events() {
-        let scope = vec!["allowed".to_string()];
-        let filter = SubscriptionFilter {
-            queue: Some("allowed".to_string()),
-            job_id: Some("job-1".to_string()),
-        };
-        let allowed = RealtimeEvent::JobCreated {
-            job_id: "job-1".to_string(),
-            queue_name: "allowed".to_string(),
-            priority: 0,
-            timestamp: chrono::Utc::now(),
-        };
-        let wrong_job = RealtimeEvent::JobCreated {
-            job_id: "job-2".to_string(),
-            queue_name: "allowed".to_string(),
-            priority: 0,
-            timestamp: chrono::Utc::now(),
-        };
-        let heartbeat = RealtimeEvent::WorkerHeartbeat {
-            worker_id: "worker".to_string(),
-            status: "healthy".to_string(),
-            current_job_id: Some("job-1".to_string()),
-            timestamp: chrono::Utc::now(),
-        };
-
-        assert!(event_matches_subscription(&allowed, &filter, &scope));
-        assert!(!event_matches_subscription(&wrong_job, &filter, &scope));
-        assert!(!event_matches_subscription(&heartbeat, &filter, &scope));
-        let job_only_filter = SubscriptionFilter {
-            queue: None,
-            job_id: Some("job-1".to_string()),
-        };
-        assert!(event_matches_subscription(
-            &heartbeat,
-            &job_only_filter,
-            &[]
-        ));
+        assert!(validate_queue_filter(&name).is_ok());
+        assert!(validate_queue_filter(&"a".repeat(101)).is_err());
+        assert!(validate_queue_filter("").is_err());
     }
 
     #[test]
@@ -1942,116 +2085,6 @@ mod tests {
         let json = r#"{"cmd":"ping"}"#;
         let cmd: ClientCommand = serde_json::from_str(json).unwrap();
         assert!(matches!(cmd, ClientCommand::Ping));
-    }
-
-    #[test]
-    fn test_subscription_list_is_or_and_unsubscribe_keeps_other_filters() {
-        let emails = SubscriptionFilter {
-            queue: Some("emails".to_string()),
-            job_id: None,
-        };
-        let job = SubscriptionFilter {
-            queue: None,
-            job_id: Some("job-1".to_string()),
-        };
-        let mut filters = vec![emails.clone(), job];
-        let other = RealtimeEvent::JobCreated {
-            job_id: "job-2".to_string(),
-            queue_name: "emails".to_string(),
-            priority: 0,
-            timestamp: chrono::Utc::now(),
-        };
-        let billing = RealtimeEvent::JobCreated {
-            job_id: "job-9".to_string(),
-            queue_name: "billing".to_string(),
-            priority: 0,
-            timestamp: chrono::Utc::now(),
-        };
-        assert!(event_matches_filters(&other, &filters, &[]));
-        assert!(!event_matches_filters(&billing, &filters, &[]));
-
-        filters.retain(|filter| !unsubscribe_matches(filter, &[], Some("job-1")));
-        assert_eq!(filters, vec![emails]);
-        assert!(event_matches_filters(&other, &filters, &[]));
-        assert!(!event_matches_filters(&billing, &filters, &[]));
-    }
-
-    #[test]
-    fn test_all_event_types() {
-        let events = vec![
-            RealtimeEvent::JobStatusChange {
-                job_id: "1".to_string(),
-                queue_name: "q".to_string(),
-                old_status: "a".to_string(),
-                new_status: "b".to_string(),
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::JobCreated {
-                job_id: "1".to_string(),
-                queue_name: "q".to_string(),
-                priority: 0,
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::JobCompleted {
-                job_id: "1".to_string(),
-                queue_name: "q".to_string(),
-                duration_ms: 100,
-                timestamp: chrono::Utc::now(),
-                result: None,
-            },
-            RealtimeEvent::JobFailed {
-                job_id: "1".to_string(),
-                queue_name: "q".to_string(),
-                error: "err".to_string(),
-                retry_count: 1,
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::QueueStats {
-                queue_name: "q".to_string(),
-                pending: 0,
-                processing: 0,
-                completed: 0,
-                failed: 0,
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::WorkerHeartbeat {
-                worker_id: "w".to_string(),
-                status: "healthy".to_string(),
-                current_job_id: None,
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::WorkerRegistered {
-                worker_id: "w".to_string(),
-                queue_name: "q".to_string(),
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::WorkerDeregistered {
-                worker_id: "w".to_string(),
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::SystemHealth {
-                database: true,
-                redis: true,
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::Ping {
-                timestamp: chrono::Utc::now(),
-            },
-            RealtimeEvent::Error {
-                message: "error".to_string(),
-                timestamp: chrono::Utc::now(),
-            },
-        ];
-
-        for event in events {
-            // Ensure all events can be serialized
-            let json = serde_json::to_string(&event).unwrap();
-            assert!(!json.is_empty());
-
-            // Ensure event_type returns a valid string
-            let event_type = event.event_type();
-            assert!(!event_type.is_empty());
-        }
     }
 
     fn ctx(queues: &[&str]) -> ApiKeyContext {

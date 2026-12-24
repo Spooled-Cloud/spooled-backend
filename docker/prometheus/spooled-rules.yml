@@ -9,7 +9,7 @@ groups:
   - name: spooled-jobs
     interval: 30s
     rules:
-      # Alert when oldest pending job is older than 5 minutes
+      # Alert when a job that could run has waited longer than 5 minutes
       - alert: JobQueueBacklog
         expr: spooled_job_max_age_seconds > 300
         for: 2m
@@ -28,6 +28,16 @@ groups:
         annotations:
           summary: "Critical job queue backlog"
           description: "Oldest pending job is {{ $value | humanizeDuration }} old. Immediate investigation required."
+
+      # The deletion of a large queue or organization goes in batches of a second
+      - alert: DeletionStuck
+        expr: spooled_pending_deletion_age_seconds > 3600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The deletion of a queue or organization does not finish"
+          description: "The oldest one started {{ $value | humanizeDuration }} ago. See pending_deletions and the log line 'A deletion stopped'."
 
       # Alert on high job failure rate
       - alert: HighJobFailureRate

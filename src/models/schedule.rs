@@ -129,9 +129,11 @@ pub struct CreateScheduleRequest {
     #[validate(range(min = 1, max = 86400, message = "Timeout must be 1-86400 seconds"))]
     pub timeout_seconds: Option<i32>,
     /// Tags for jobs
+    #[validate(custom(function = "validate_copied_size"))]
     #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub tags: Option<serde_json::Value>,
     /// Additional metadata
+    #[validate(custom(function = "validate_copied_size"))]
     #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub metadata: Option<serde_json::Value>,
 }
@@ -143,6 +145,17 @@ pub struct CreateScheduleResponse {
     pub name: String,
     pub cron_expression: String,
     pub next_run_at: Option<DateTime<Utc>>,
+}
+
+/// Tags are copied into every job, which may have 64 KB of them.
+fn validate_copied_size(value: &serde_json::Value) -> Result<(), validator::ValidationError> {
+    const MAX_BYTES: usize = 64 * 1024;
+    if serde_json::to_string(value).unwrap_or_default().len() > MAX_BYTES {
+        let mut err = validator::ValidationError::new("too_large");
+        err.message = Some("Tags and metadata must be at most 64 KB each".into());
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn validate_schedule_queue_name(name: &str) -> Result<(), validator::ValidationError> {
@@ -212,10 +225,16 @@ pub struct UpdateScheduleRequest {
     pub timeout_seconds: Option<i32>,
     /// Whether active
     pub is_active: Option<bool>,
+    /// Move the schedule to another queue, by the rules of a new one.
+    #[validate(length(min = 1, max = 100, message = "Queue name must be 1-100 characters"))]
+    #[validate(custom(function = "validate_schedule_queue_name"))]
+    pub queue_name: Option<String>,
     /// Tags
+    #[validate(custom(function = "validate_copied_size"))]
     #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub tags: Option<serde_json::Value>,
     /// Metadata
+    #[validate(custom(function = "validate_copied_size"))]
     #[validate(custom(function = "super::job::validate_json_no_nul"))]
     pub metadata: Option<serde_json::Value>,
 }
@@ -491,12 +510,13 @@ impl CronSchedule {
     /// Calculate the next run time from a given time, matching cron fields in
     /// the supplied timezone's wall clock.
     ///
-    /// DST is handled by stepping through instants: wall times skipped by a
-    /// spring-forward transition never match (that occurrence is skipped).
-    /// Wall times repeated by a fall-back transition: a schedule whose minute
-    /// is `*` or `*/N`, or whose hour is `*`, keeps firing on real time through
-    /// the repeated hour; any other schedule (e.g. `30 1 * * *`, `0 */2 * * *`)
-    /// fires on the first occurrence only, so it never runs twice.
+    /// DST is handled by stepping through instants. A schedule whose minute is
+    /// `*` or `*/N`, or whose hour is `*`, follows real time: through an hour that
+    /// repeats, and over one that is skipped. Any other schedule (e.g.
+    /// `30 1 * * *`, `0 */2 * * *`) has fixed times, and each of them runs once,
+    /// whatever the clock does: at the first of two occurrences, and right after
+    /// the gap when it is skipped (once for all times in the same gap), as in
+    /// Vixie cron. A daily job used to miss that day, a yearly one its year.
     ///
     /// Optimized to prevent CPU exhaustion attacks
     /// Previously iterated up to 31M times (1 year in seconds), now uses smarter stepping
@@ -505,7 +525,7 @@ impl CronSchedule {
         after: DateTime<Utc>,
         tz: &Z,
     ) -> Option<DateTime<Utc>> {
-        use chrono::{Datelike, Duration, Timelike};
+        use chrono::{Duration, Timelike};
 
         if !self.has_reachable_date() {
             return None;
@@ -528,9 +548,14 @@ impl CronSchedule {
         // repeated hour is one of its hours.
         let interval_like = matches!(self.minute, CronField::Any | CronField::Step { .. })
             || matches!(self.hour, CronField::Any);
-        let mut current = after_local + Duration::seconds(1);
+        let mut current = after_local.clone() + Duration::seconds(1);
         // Set to start of second
         current = current.clone().with_nanosecond(0).unwrap_or(current);
+        if !interval_like {
+            if let Some(after_gap) = self.run_after_gap(&after_local, &current, tz) {
+                return Some(after_gap);
+            }
+        }
 
         // Use smarter iteration with larger steps when possible
         // Max iterations reduced to prevent CPU exhaustion
@@ -557,51 +582,22 @@ impl CronSchedule {
             let second = current.second() as u8;
             let minute = current.minute() as u8;
             let hour = current.hour() as u8;
-            let day = current.day() as u8;
-            let month = current.month() as u8;
-            let weekday = current.weekday().num_days_from_sunday() as u8;
 
-            // Day-of-month vs day-of-week follow standard (Vixie) cron semantics:
-            // when BOTH fields are restricted, the day matches if EITHER matches
-            // (OR); if either field is unrestricted, they combine with AND (the
-            // restricted field gates, the other is always true). Previously this
-            // was an unconditional AND, so e.g. `0 0 0 15 * 1` fired only on a 15th
-            // that is also a Monday instead of "the 15th OR any Monday". A field
-            // starting with `*` is unrestricted, `*/2` included, so `0 0 */2 * 1`
-            // means odd days that are Mondays, as in Vixie cron.
-            let dom_match = Self::field_matches(&self.day_of_month, day);
-            // Sunday is both 0 and 7 in cron; chrono reports it as 0, so also
-            // match a literal 7 in the day-of-week field.
-            let dow_match = Self::field_matches(&self.day_of_week, weekday)
-                || (weekday == 0 && Self::field_matches(&self.day_of_week, 7));
-            let (dom_restricted, dow_restricted) = self.day_fields_restricted();
-            let day_matches = if dom_restricted && dow_restricted {
-                dom_match || dow_match
-            } else {
-                dom_match && dow_match
-            };
-
-            if !(day_matches && Self::field_matches(&self.month, month)) {
-                // A DATE field (day-of-month/month/day-of-week) does not match, so
-                // nothing before the next local midnight can: skip the whole day.
-                // Sparse schedules (once a year, a weekday-and-date pair) then cost
-                // about one iteration per day instead of crawling through every
-                // non-matching day minute by minute until the iteration cap.
-                current += Self::until_next_local_midnight(&current, tz).max(Duration::seconds(1));
-                iterations += 1;
-                continue;
-            }
-
-            if Self::field_matches(&self.second, second)
-                && Self::field_matches(&self.minute, minute)
-                && Self::field_matches(&self.hour, hour)
-            {
+            let date_matches = self.matches_date(current.date_naive());
+            if date_matches && self.matches_time(current.time()) {
                 return Some(current.with_timezone(&Utc));
             }
 
             // Smart stepping - skip ahead by the coarsest unit that cannot match yet.
             // This reduces iterations dramatically for typical cron expressions.
-            let step = if !Self::field_matches(&self.minute, minute)
+            let step = if !date_matches {
+                // Nothing before the next local midnight can match: skip the
+                // whole day. Sparse schedules (once a year, a weekday-and-date
+                // pair) then cost about one iteration per day instead of crawling
+                // through every non-matching day minute by minute until the
+                // iteration cap.
+                Self::until_next_local_midnight(&current, tz)
+            } else if !Self::field_matches(&self.minute, minute)
                 && !Self::field_matches(&self.hour, hour)
             {
                 // Skip to next hour if neither minute nor hour match
@@ -618,7 +614,13 @@ impl CronSchedule {
                 Duration::seconds(3600 - (minute as i64 * 60) - second as i64)
             };
 
-            current += step.max(Duration::seconds(1));
+            let next = current.clone() + step.max(Duration::seconds(1));
+            if !interval_like {
+                if let Some(after_gap) = self.run_after_gap(&current, &next, tz) {
+                    return Some(after_gap);
+                }
+            }
+            current = next;
             iterations += 1;
         }
 
@@ -629,6 +631,73 @@ impl CronSchedule {
         );
 
         None
+    }
+
+    /// Day-of-month vs day-of-week follow standard (Vixie) cron semantics: when
+    /// BOTH fields are restricted, the day matches if EITHER matches (OR); if
+    /// either field is unrestricted, they combine with AND (the restricted field
+    /// gates, the other is always true). Previously this was an unconditional AND,
+    /// so e.g. `0 0 0 15 * 1` fired only on a 15th that is also a Monday instead of
+    /// "the 15th OR any Monday". A field starting with `*` is unrestricted, `*/2`
+    /// included, so `0 0 */2 * 1` means odd days that are Mondays, as in Vixie cron.
+    fn matches_date(&self, date: chrono::NaiveDate) -> bool {
+        use chrono::Datelike;
+
+        let weekday = date.weekday().num_days_from_sunday() as u8;
+        let dom_match = Self::field_matches(&self.day_of_month, date.day() as u8);
+        // Sunday is both 0 and 7 in cron; chrono reports it as 0, so also
+        // match a literal 7 in the day-of-week field.
+        let dow_match = Self::field_matches(&self.day_of_week, weekday)
+            || (weekday == 0 && Self::field_matches(&self.day_of_week, 7));
+        let (dom_restricted, dow_restricted) = self.day_fields_restricted();
+        let day_matches = if dom_restricted && dow_restricted {
+            dom_match || dow_match
+        } else {
+            dom_match && dow_match
+        };
+        day_matches && Self::field_matches(&self.month, date.month() as u8)
+    }
+
+    fn matches_time(&self, time: chrono::NaiveTime) -> bool {
+        use chrono::Timelike;
+
+        Self::field_matches(&self.second, time.second() as u8)
+            && Self::field_matches(&self.minute, time.minute() as u8)
+            && Self::field_matches(&self.hour, time.hour() as u8)
+    }
+
+    /// The first instant after a gap of the local clock between two instants, when
+    /// one of the times it skipped is one of this schedule's.
+    fn run_after_gap<Z: chrono::TimeZone>(
+        &self,
+        from: &DateTime<Z>,
+        to: &DateTime<Z>,
+        tz: &Z,
+    ) -> Option<DateTime<Utc>> {
+        use chrono::Offset;
+
+        let offset = |at: &DateTime<Z>| i64::from(at.offset().fix().local_minus_utc());
+        let before = offset(from);
+        if offset(to) <= before {
+            return None;
+        }
+        // The second in which the clock was put forward.
+        let (mut old, mut new) = (from.timestamp(), to.timestamp());
+        while new - old > 1 {
+            let middle = old + (new - old) / 2;
+            if offset(&tz.timestamp_opt(middle, 0).single()?) > before {
+                new = middle;
+            } else {
+                old = middle;
+            }
+        }
+        let after_gap = DateTime::from_timestamp(new, 0)?;
+        let first_skipped = after_gap.naive_utc() + chrono::Duration::seconds(before);
+        let skipped = offset(&after_gap.with_timezone(tz)) - before;
+        (0..skipped)
+            .map(|second| first_skipped + chrono::Duration::seconds(second))
+            .any(|wall| self.matches_date(wall.date()) && self.matches_time(wall.time()))
+            .then_some(after_gap)
     }
 
     /// Real time from `current` to the next local midnight.
@@ -912,10 +981,10 @@ mod tests {
     }
 
     #[test]
-    fn test_next_run_skips_dst_spring_forward_gap() {
+    fn test_a_run_in_the_spring_forward_gap_comes_right_after_it() {
         // US DST starts 2026-03-08 02:00 local: clocks jump 02:00 -> 03:00, so
-        // 02:30 never exists that day. After the Mar 7 02:30 fire, next must be
-        // Mar 9 02:30 EDT (06:30 UTC), not a phantom Mar 8 instant.
+        // 02:30 never exists that day. The run of that day comes at 03:00 EDT
+        // (07:00 UTC), and the next one at 02:30 EDT again.
         let schedule = CronSchedule::parse("0 30 2 * * *").unwrap();
         let start = Utc.with_ymd_and_hms(2026, 3, 7, 0, 0, 0).unwrap();
         let first = schedule
@@ -925,7 +994,105 @@ mod tests {
         let second = schedule
             .next_run_after_in_timezone(first, "America/New_York")
             .unwrap();
-        assert_eq!(second, Utc.with_ymd_and_hms(2026, 3, 9, 6, 30, 0).unwrap());
+        assert_eq!(second, Utc.with_ymd_and_hms(2026, 3, 8, 7, 0, 0).unwrap());
+        let third = schedule
+            .next_run_after_in_timezone(second, "America/New_York")
+            .unwrap();
+        assert_eq!(third, Utc.with_ymd_and_hms(2026, 3, 9, 6, 30, 0).unwrap());
+
+        // Once a year, at a time that does not exist in 2027.
+        let yearly = CronSchedule::parse("30 2 14 3 *").unwrap();
+        let april = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+        let next = yearly
+            .next_run_after_in_timezone(april, "America/New_York")
+            .unwrap();
+        assert_eq!(next, Utc.with_ymd_and_hms(2027, 3, 14, 7, 0, 0).unwrap());
+        // From the last second before the gap too.
+        let eve = next - chrono::Duration::seconds(1);
+        assert_eq!(
+            yearly.next_run_after_in_timezone(eve, "America/New_York"),
+            Some(next)
+        );
+
+        // Every five minutes is real time: nothing is made up for.
+        let steady = CronSchedule::parse("*/5 * * * *").unwrap();
+        assert_eq!(
+            steady.next_run_after_in_timezone(next, "America/New_York"),
+            Some(next + chrono::Duration::minutes(5))
+        );
+    }
+
+    /// Two years of runs against a plain definition: each wall time that matches
+    /// gives the first instant that shows it, or the first one after the gap.
+    #[test]
+    fn fixed_times_run_once_whatever_the_clock_does() {
+        use chrono::offset::LocalResult;
+        use std::collections::BTreeSet;
+
+        // Gaps at 1, 2 and 3 o'clock, at midnight, and one of half an hour.
+        let zones = [
+            "UTC",
+            "America/New_York",
+            "Europe/Berlin",
+            "Europe/London",
+            "Europe/Kyiv",
+            "Australia/Lord_Howe",
+            "America/Santiago",
+            "America/Havana",
+            "Africa/Cairo",
+            "Asia/Beirut",
+        ];
+        let expressions = [
+            "30 2 * * *",
+            "0,30 2 * * *",
+            "15 2,3 * * *",
+            "0 2-5 * * *",
+            "0 */2 * * *",
+            "30 1 * * *",
+            "0 0 * * *",
+            "45 0 * * 0",
+            "0 3 * * 0",
+            "59 23 * * 6",
+            "10 2 1-15 3,4,9,10 *",
+            "5 0 1 * *",
+        ];
+        let start = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2028, 1, 1, 0, 0, 0).unwrap();
+        for zone in zones {
+            let tz: chrono_tz::Tz = zone.parse().unwrap();
+            for expression in expressions {
+                let cron = CronSchedule::parse(expression).unwrap();
+                let mut expected = BTreeSet::new();
+                let mut wall = start.naive_utc() - chrono::Duration::days(2);
+                while wall < end.naive_utc() + chrono::Duration::days(2) {
+                    if cron.matches_date(wall.date()) && cron.matches_time(wall.time()) {
+                        let mut shown = wall;
+                        let at = loop {
+                            match tz.from_local_datetime(&shown) {
+                                LocalResult::Single(at) | LocalResult::Ambiguous(at, _) => {
+                                    break at.with_timezone(&Utc)
+                                }
+                                LocalResult::None => shown += chrono::Duration::minutes(1),
+                            }
+                        };
+                        if at > start && at < end {
+                            expected.insert(at);
+                        }
+                    }
+                    wall += chrono::Duration::minutes(1);
+                }
+                let mut runs = BTreeSet::new();
+                let mut at = start;
+                while let Some(next) = cron.next_run_after_tz(at, &tz) {
+                    if next >= end {
+                        break;
+                    }
+                    runs.insert(next);
+                    at = next;
+                }
+                assert_eq!(runs, expected, "{expression} in {zone}");
+            }
+        }
     }
 
     #[test]

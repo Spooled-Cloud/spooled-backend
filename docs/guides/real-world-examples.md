@@ -75,27 +75,26 @@ npm install @spooled/sdk
 #### B) Create `worker-print.mjs`
 
 ```js
-import { SpooledWorker } from "@spooled/sdk";
+import { SpooledClient, SpooledWorker } from "@spooled/sdk";
 
 const apiKey = process.env.SPOOLED_API_KEY;
 const queueName = process.env.SPOOLED_QUEUE || "test";
 
 if (!apiKey) throw new Error("Missing SPOOLED_API_KEY");
 
-const worker = new SpooledWorker({
-  apiKey,
-  queueName,
-  handler: async (job) => {
-    console.log("---- New job ----");
-    console.log("Queue:", queueName);
-    console.log("Job ID:", job.id);
-    console.log("Payload:", job.payload);
-    console.log("-----------------");
-    return { ok: true };
-  },
+const client = new SpooledClient({ apiKey });
+const worker = new SpooledWorker(client, { queueName });
+
+worker.process(async (ctx) => {
+  console.log("---- New job ----");
+  console.log("Queue:", queueName);
+  console.log("Job ID:", ctx.jobId);
+  console.log("Payload:", ctx.payload);
+  console.log("-----------------");
+  return { ok: true };
 });
 
-worker.start();
+await worker.start();
 console.log(`✅ Worker started for queue: ${queueName}`);
 ```
 
@@ -303,10 +302,13 @@ jobs:
           event_path = os.environ["GITHUB_EVENT_PATH"]
           event = json.load(open(event_path))
 
+          issue, action = event["issue"], event["action"]
           body = {
             "queue_name": "github-events",
-            "event_type": "github.issue.opened",
-            "idempotency_key": f"github-issue-{event['issue']['id']}",
+            "event_type": f"github.issue.{action}",
+            # One key per event: a reopened issue is a new job, a re-run of the
+            # same event is not.
+            "idempotency_key": f"github-issue-{issue['id']}-{action}-{issue['updated_at']}",
             "payload": {
               "repo": os.environ.get("GITHUB_REPOSITORY"),
               "number": event["issue"]["number"],
@@ -318,7 +320,8 @@ jobs:
           print(json.dumps(body))
           PY
 
-          curl -sS -X POST "$SPOOLED_WEBHOOK_URL" \
+          # --fail-with-body: the step fails when the job was not accepted.
+          curl -sS --fail-with-body -X POST "$SPOOLED_WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             -H "X-Webhook-Token: $SPOOLED_WEBHOOK_TOKEN" \
             --data-binary "@payload.json"

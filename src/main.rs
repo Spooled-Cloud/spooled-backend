@@ -6,20 +6,22 @@
 // Allow dead code - components are prepared for future integration
 #![allow(dead_code)]
 
-use std::future::{Future, IntoFuture};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use tokio::signal;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+mod announce;
 mod api;
 mod cache;
 mod config;
 mod db;
+mod deletions;
 mod error;
 mod grpc;
 mod models;
@@ -28,6 +30,7 @@ mod outgoing_webhooks;
 mod queue;
 mod scheduler;
 mod security;
+mod shutdown;
 
 use crate::api::handlers::health::RuntimeHealth;
 use crate::config::Settings;
@@ -37,8 +40,22 @@ use crate::scheduler::Scheduler;
 /// Graceful shutdown timeout (max time to wait for in-flight requests)
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long the last realtime events may take on their way to Redis.
+const EVENT_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long the end of the process waits for blocking work that is left over.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Dropping the runtime waits for its blocking threads without a limit. Some
+    // stops took 3 to 10 seconds more after everything above had finished.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
+}
+
+async fn run() -> Result<()> {
     // Load environment variables from .env file if present
     let _ = dotenvy::dotenv();
 
@@ -53,6 +70,7 @@ async fn main() -> Result<()> {
         host = %settings.server.host,
         port = %settings.server.port,
         environment = %settings.server.environment,
+        rate_limit_fail_closed = settings.rate_limit.fail_closed_on_redis_error,
         "Configuration loaded"
     );
 
@@ -90,8 +108,8 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(%addr, "Server listening");
 
-    // Create shutdown channel for all components
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // One signal for all components, the realtime streams included
+    let shutdown = state.shutdown.clone();
 
     // Start gRPC server (configured via GRPC_PORT env var).
     // Build the address without "host:port" string concatenation: an IPv6 HOST (e.g. "::1")
@@ -145,7 +163,7 @@ async fn main() -> Result<()> {
     );
 
     let grpc_serve = grpc_server.serve(
-        shutdown_rx.clone(),
+        shutdown.subscribe(),
         grpc::server::GRPC_DRAIN_TIMEOUT,
         Some(Arc::clone(&runtime)),
     );
@@ -161,23 +179,21 @@ async fn main() -> Result<()> {
         state.outgoing_webhooks.clone(),
     )
     .with_runtime_health(Arc::clone(&runtime));
-    let scheduler_shutdown_rx = shutdown_rx.clone();
+    let scheduler_shutdown_rx = shutdown.subscribe();
     let scheduler_run = async move { scheduler.run(scheduler_shutdown_rx).await };
     supervise("scheduler", scheduler_run, ended_tx.clone());
     running += 1;
     info!("Background scheduler started");
 
+    // Deliveries that waited while no server ran go out now, not with the next event.
+    state.outgoing_webhooks.start();
+
     // Serve HTTP until Ctrl+C / SIGTERM, or until one of the tasks above
     // stops on its own. Then shut everything down; after a failure the
     // process exits non-zero so the container restart policy brings it back.
-    // The TCP peer rides along on every request: client-IP resolution believes
-    // CF-Connecting-IP / X-Real-IP only from an internal peer (a proxy of ours).
-    let http = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_requested(shutdown_rx.clone()))
-    .into_future();
+    // The TCP peer rides along on every request: it is the client's address
+    // unless a trusted header is configured.
+    let http = api::serve::serve(listener, app, api::serve::STALL_LIMIT, &shutdown);
     let mut http = std::pin::pin!(http);
     let mut http_done = false;
     let mut failure: Option<String> = None;
@@ -202,10 +218,13 @@ async fn main() -> Result<()> {
 
     // HTTP and gRPC drain side by side (gRPC health turns NOT_SERVING first),
     // the scheduler finishes its current pass. Prometheus scrapes need no
-    // drain.
+    // drain. Realtime and job streams would never end by themselves: they send
+    // their clients away at once.
     info!("Shutting down, draining HTTP and gRPC");
-    let _ = shutdown_tx.send(true);
+    shutdown.begin();
     metrics_task.abort();
+    // Webhooks that wait are stored; the next server sends them.
+    state.outgoing_webhooks.stop_sending();
 
     let drain = async {
         if !http_done {
@@ -224,6 +243,11 @@ async fn main() -> Result<()> {
                 None => info!(task = ended.name, "Shutdown complete"),
             }
         }
+        // The HTTP server no longer knows a WebSocket; it says goodbye itself.
+        shutdown.released().await;
+        // The events of the last requests are stored, and requests that are on
+        // their way to a receiver get their answer.
+        state.outgoing_webhooks.finish().await;
     };
 
     // Apply timeout to shutdown
@@ -236,6 +260,9 @@ async fn main() -> Result<()> {
                 "Shutdown timeout ({:?}) exceeded, forcing exit",
                 SHUTDOWN_TIMEOUT
             );
+            // Store at least the events of what did end.
+            let _ =
+                tokio::time::timeout(EVENT_FLUSH_TIMEOUT, state.outgoing_webhooks.finish()).await;
         }
     }
 
@@ -244,6 +271,11 @@ async fn main() -> Result<()> {
     // worker that may still be running it; putting it back to pending ran it
     // twice (CORE-4). Leases, the offline-worker sweep and deregistration
     // return abandoned jobs.
+
+    // Streams of other servers wait for what the last requests did.
+    if let Some(cache) = &state.cache {
+        cache.flush_published(EVENT_FLUSH_TIMEOUT).await;
+    }
 
     // Close database connections
     state.db.close().await;
@@ -318,11 +350,6 @@ fn panic_message(error: tokio::task::JoinError) -> String {
         }
         Err(error) => error.to_string(),
     }
-}
-
-/// Resolves once the shutdown flag is set.
-async fn shutdown_requested(mut shutdown: watch::Receiver<bool>) {
-    let _ = shutdown.wait_for(|stop| *stop).await;
 }
 
 /// Resolves on a shutdown signal (Ctrl+C or SIGTERM)

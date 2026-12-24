@@ -8,11 +8,11 @@ use axum::{
 };
 use chrono::Utc;
 use sqlx::{Postgres, QueryBuilder};
-use std::sync::Arc;
 use tracing::{info, warn};
 use uuid::Uuid;
 use validator::Validate;
 
+use crate::announce::{ChangedJob, JobSource, NewJob};
 use crate::api::handlers::require_queue_access;
 use crate::api::middleware::limits::{
     check_active_jobs_added, check_job_limits, check_new_queue_limit, check_new_queue_limit_conn,
@@ -22,15 +22,18 @@ use crate::api::middleware::limits::{
 };
 use crate::api::middleware::ValidatedJson;
 use crate::api::AppState;
+use crate::db::repeat_on_conflict;
+use crate::deletions::{announce_cancelled, cancelled_dependents};
 use crate::error::{AppError, AppResult};
-use crate::models::ApiKeyContext;
+use crate::models::{columns, ApiKeyContext};
 use crate::models::{
     normalize_idempotency_key, ClaimJobsRequest, ClaimJobsResponse, ClaimedJob, CompleteJobRequest,
     CreateJobRequest, CreateJobResponse, FailJobRequest, HeartbeatJobRequest, Job, JobHistory,
-    JobHistoryQuery, JobStats, JobStatsQuery, JobSummary, ListJobsQuery, DEPENDENCY_CANCEL_REASONS,
+    JobHistoryQuery, JobStats, JobStatsQuery, JobSummary, ListJobsQuery, ReleaseJobRequest,
+    DEPENDENCY_CANCEL_REASONS,
 };
 use crate::outgoing_webhooks::events;
-use crate::queue::settle::{CompletedJob, FailedJob, HeldLease, Settled};
+use crate::queue::settle::{self, HeldLease, Settled};
 use crate::queue::{QueueManager, WorkerOpOutcome};
 use axum::extract::Extension;
 
@@ -52,7 +55,7 @@ const VALID_JOB_STATUSES: &[&str] = &[
 /// Validate queue name for safe characters
 /// Prevents SQL injection via queue_name filter
 fn validate_queue_name_filter(name: &str) -> bool {
-    name.len() <= 255
+    name.chars().count() <= 255
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -365,20 +368,27 @@ fn job_list_query(
     limit: i64,
     offset: i64,
 ) -> QueryBuilder<Postgres> {
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("SELECT *");
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(concat!("SELECT ", columns!(jobs)));
     match filters.search.as_deref() {
         Some(search) if !search_types.is_empty() => {
             let part_rows = offset.saturating_add(limit).saturating_add(1);
-            qb.push(" FROM ((SELECT *");
+            qb.push(concat!(" FROM ((SELECT ", columns!(jobs)));
             scope.push_from(&mut qb, filters, true);
             push_search_columns(&mut qb, search, false);
             push_job_order(&mut qb, column, direction);
             qb.push(" LIMIT ");
             qb.push_bind(part_rows);
-            qb.push(") UNION ALL (SELECT j.* FROM UNNEST(");
+            qb.push(concat!(
+                ") UNION ALL (SELECT ",
+                columns!(jobs),
+                " FROM UNNEST("
+            ));
             qb.push_bind(search_types.to_vec());
             // `search_types` already honours a `job_type` filter.
-            qb.push("::TEXT[]) AS t(job_type) CROSS JOIN LATERAL (SELECT *");
+            qb.push(concat!(
+                "::TEXT[]) AS t(job_type) CROSS JOIN LATERAL (SELECT ",
+                columns!(jobs)
+            ));
             scope.push_from(&mut qb, filters, false);
             qb.push(" AND payload->>'job_type' = t.job_type");
             qb.push(JOB_TYPE_INDEXED);
@@ -529,21 +539,6 @@ fn push_job_order(qb: &mut QueryBuilder<Postgres>, column: &'static str, directi
     qb.push(format_args!(
         " ORDER BY {column} {direction}{nulls}, id {direction}"
     ));
-}
-
-/// Publish a realtime event to the organization-scoped events channel (best-effort).
-///
-/// The WebSocket handler subscribes to `org:{org_id}:events` and expects JSON in the
-/// `RealtimeEvent` enum shape: `{ "type": "...", "data": { ... } }`.
-async fn publish_realtime_event(
-    cache: &crate::cache::RedisCache,
-    org_id: &str,
-    event: serde_json::Value,
-) {
-    let channel = format!("org:{}:events", org_id);
-    if let Ok(payload) = serde_json::to_string(&event) {
-        let _ = cache.publish(&channel, &payload).await;
-    }
 }
 
 /// A worker presented a `lease_id` that is not the job's current lease while that
@@ -1033,46 +1028,17 @@ pub async fn create(
         }
     }
 
-    // Publish to Redis with org context for real-time subscribers
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:queue:{}", org_id, request.queue_name),
-                &returned_id,
-            )
-            .await;
-
-        // Also publish a structured realtime event for WebSocket consumers.
-        // Only publish for newly created jobs, not idempotent duplicates.
-        if created {
-            publish_realtime_event(
-                cache,
-                &org_id,
-                serde_json::json!({
-                    "type": "JobCreated",
-                    "data": {
-                        "job_id": returned_id,
-                        "queue_name": request.queue_name,
-                        "priority": priority,
-                        "timestamp": Utc::now().to_rfc3339()
-                    }
-                }),
-            )
-            .await;
-        }
-    }
-
+    // Not for an idempotent replay.
     if created {
-        state.outgoing_webhooks.spawn_dispatch(
-            org_id.clone(),
-            "job.created".to_string(),
-            returned_id.clone(),
-            serde_json::json!({
-                "job_id": returned_id,
-                "queue_name": request.queue_name,
-                "priority": priority,
-                "status": initial_status,
-            }),
+        state.announcer().job_created(
+            &org_id,
+            NewJob {
+                id: &returned_id,
+                queue_name: &request.queue_name,
+                priority,
+                status: initial_status,
+            },
+            JobSource::Request,
         );
     }
 
@@ -1119,10 +1085,7 @@ pub async fn claim(
         .lease_duration_secs
         .unwrap_or(state.settings.worker.lease_duration_secs as i64);
 
-    let queue = QueueManager::new(
-        state.db.pool_arc(),
-        state.cache.as_ref().map(|c| Arc::new(c.clone())),
-    );
+    let queue = QueueManager::new(state.db.pool_arc());
 
     // Use batch dequeue for efficiency (single DB round-trip)
     let claimed_jobs = queue
@@ -1142,16 +1105,13 @@ pub async fn claim(
         state.metrics.jobs_pending.sub(claimed_count);
     }
 
+    let announce = state.announcer();
     for job in &claimed_jobs {
-        state.outgoing_webhooks.spawn_dispatch(
-            ctx.organization_id.clone(),
-            "job.started".to_string(),
-            job.id.clone(),
-            serde_json::json!({
-                "job_id": job.id,
-                "queue_name": job.queue_name,
-                "worker_id": request.worker_id,
-            }),
+        announce.job_started(
+            &ctx.organization_id,
+            &job.id,
+            &job.queue_name,
+            &request.worker_id,
         );
     }
 
@@ -1169,10 +1129,7 @@ pub async fn complete(
     Path(id): Path<String>,
     ValidatedJson(request): ValidatedJson<CompleteJobRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let queue = QueueManager::new(
-        state.db.pool_arc(),
-        state.cache.as_ref().map(|c| Arc::new(c.clone())),
-    );
+    let queue = QueueManager::new(state.db.pool_arc());
 
     let lease = HeldLease {
         job_id: &id,
@@ -1199,69 +1156,18 @@ pub async fn complete(
     state.metrics.jobs_processing.dec();
     state.metrics.jobs_completed.inc();
 
-    let CompletedJob {
-        queue_name,
-        result,
-        completion_webhook,
-        completion_webhook_secret,
-        duration_ms,
-    } = job;
     // Processing time (claim -> completion). Was hard-coded to 0 before 0.1.114.
     // Feeds spooled_job_duration_seconds (SlowJobProcessing alerts); skipped when
     // the timing columns were unavailable rather than observing a fake 0.
-    if let Some(ms) = duration_ms {
+    if let Some(ms) = job.duration_ms {
         state
             .metrics
             .job_duration
             .observe(ms.max(0) as f64 / 1000.0);
     }
-    let duration_ms = duration_ms.unwrap_or(0).max(0);
-
-    // Best-effort realtime publish
-    if let Some(ref cache) = state.cache {
-        publish_realtime_event(
-            cache,
-            &ctx.organization_id,
-            serde_json::json!({
-                "type": "JobCompleted",
-                "data": {
-                    "job_id": id,
-                    "queue_name": queue_name,
-                    "duration_ms": duration_ms,
-                    "result": result,
-                    "timestamp": Utc::now().to_rfc3339()
-                }
-            }),
-        )
-        .await;
-    }
-
-    state.outgoing_webhooks.spawn_dispatch(
-        ctx.organization_id.clone(),
-        "job.completed".to_string(),
-        id.clone(),
-        serde_json::json!({
-            "job_id": id,
-            "queue_name": queue_name,
-            "status": "completed",
-            "result": result,
-        }),
-    );
-
-    if let Some(url) = completion_webhook.filter(|u| !u.is_empty()) {
-        crate::outgoing_webhooks::service::spawn_completion_webhook(
-            &ctx.organization_id,
-            url,
-            "job.completed".to_string(),
-            serde_json::json!({
-                "job_id": id,
-                "queue_name": queue_name,
-                "status": "completed",
-                "result": result,
-            }),
-            completion_webhook_secret.filter(|s| !s.is_empty()),
-        );
-    }
+    state
+        .announcer()
+        .job_completed(&ctx.organization_id, &id, job);
 
     Ok(settled_response())
 }
@@ -1275,10 +1181,7 @@ pub async fn fail(
     Path(id): Path<String>,
     ValidatedJson(request): ValidatedJson<FailJobRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let queue = QueueManager::new(
-        state.db.pool_arc(),
-        state.cache.as_ref().map(|c| Arc::new(c.clone())),
-    );
+    let queue = QueueManager::new(state.db.pool_arc());
     let error = crate::models::normalize_failure_message(&request.error);
     let lease = HeldLease {
         job_id: &id,
@@ -1291,14 +1194,7 @@ pub async fn fail(
     // not read back after the commit: by then the retry may be claimed again or
     // the dead-lettered job retried, and job.failed would be skipped or carry
     // the wrong status.
-    let FailedJob {
-        queue_name,
-        status: new_status,
-        retry_count,
-        completion_webhook,
-        completion_webhook_secret,
-        ..
-    } = match queue.fail_leased(lease, &error).await? {
+    let job = match queue.fail_leased(lease, &error).await? {
         Settled::Done(job) => job,
         Settled::Repeated(_) => return Ok(settled_response()),
         Settled::Missed(outcome) => {
@@ -1314,74 +1210,47 @@ pub async fn fail(
     // reached spooled_jobs_failed_total / spooled_jobs_deadlettered_total.
     state.metrics.jobs_processing.dec();
     state.metrics.jobs_failed.inc();
-    if new_status == "deadletter" {
+    if job.is_dead_lettered() {
         state.metrics.jobs_deadlettered.inc();
     }
 
-    // Best-effort realtime publish and webhooks.
-    if let Some(ref cache) = state.cache {
-        let now = Utc::now().to_rfc3339();
-        publish_realtime_event(
-            cache,
-            &ctx.organization_id,
-            serde_json::json!({
-                "type": "JobStatusChange",
-                "data": {
-                    "job_id": id,
-                    "queue_name": queue_name,
-                    "old_status": "processing",
-                    "new_status": new_status,
-                    "timestamp": now
-                }
-            }),
-        )
-        .await;
-        // `job.failed` is documented as "job failed (may retry)", so it fires on
-        // every reported failure — `retry_count` and the status event above tell
-        // a scheduled retry apart from a dead-lettered job.
-        publish_realtime_event(
-            cache,
-            &ctx.organization_id,
-            serde_json::json!({
-                "type": "JobFailed",
-                "data": {
-                    "job_id": id,
-                    "queue_name": queue_name,
-                    "error": error,
-                    "retry_count": retry_count,
-                    "timestamp": now
-                }
-            }),
-        )
-        .await;
-    }
-
-    // Fire job.failed for terminal failure / DLQ; a retry is `scheduled`.
-    if new_status == "deadletter" {
-        let event = serde_json::json!({
-            "job_id": id,
-            "queue_name": queue_name,
-            "status": new_status,
-            "error": error,
-        });
-        state.outgoing_webhooks.spawn_dispatch(
-            ctx.organization_id.clone(),
-            "job.failed".to_string(),
-            id.clone(),
-            event.clone(),
-        );
-        if let Some(url) = completion_webhook.filter(|u| !u.is_empty()) {
-            crate::outgoing_webhooks::service::spawn_completion_webhook(
-                &ctx.organization_id,
-                url,
-                "job.failed".to_string(),
-                event,
-                completion_webhook_secret.filter(|s| !s.is_empty()),
-            );
-        }
-    }
+    state
+        .announcer()
+        .job_failed(&ctx.organization_id, &id, "processing", job, &error);
 
     Ok(settled_response())
+}
+
+/// Give a claimed job back, for a worker that stops before it has done it
+///
+/// POST /api/v1/jobs/{id}/release
+pub async fn release(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<ApiKeyContext>,
+    Path(id): Path<String>,
+    ValidatedJson(request): ValidatedJson<ReleaseJobRequest>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let lease = HeldLease {
+        job_id: &id,
+        worker_id: &request.worker_id,
+        org_id: &ctx.organization_id,
+        lease_id: Some(request.lease_id.as_str()),
+        queues: ctx.queue_scope_filter(),
+    };
+    match settle::release_in(state.db.pool(), lease).await? {
+        Settled::Done(job) => {
+            state.metrics.jobs_processing.dec();
+            if job.status == "pending" {
+                state.metrics.jobs_pending.inc();
+            }
+            state.announcer().job_released(&job);
+            Ok(settled_response())
+        }
+        settled => Err(worker_miss_error(
+            settled.outcome(),
+            "Job lease expired before the job was given back",
+        )),
+    }
 }
 
 /// Extend a lease on an in-flight job (heartbeat)
@@ -1393,10 +1262,7 @@ pub async fn heartbeat(
     Path(id): Path<String>,
     ValidatedJson(request): ValidatedJson<HeartbeatJobRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let queue = QueueManager::new(
-        state.db.pool_arc(),
-        state.cache.as_ref().map(|c| Arc::new(c.clone())),
-    );
+    let queue = QueueManager::new(state.db.pool_arc());
 
     // An omitted lease_duration_secs renews for the length the lease was
     // granted with, not the 30 s default (that cut a 600 s claim to 30 s).
@@ -1429,13 +1295,17 @@ pub async fn get(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
 ) -> AppResult<Json<Job>> {
-    let job = sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE id = $1 AND organization_id = $2")
-        .bind(&id)
-        .bind(&ctx.organization_id)
-        .fetch_optional(state.db.pool())
-        .await?
-        // Don't expose job ID in error message
-        .ok_or_else(|| AppError::NotFound("Job not found".to_string()))?;
+    let job = sqlx::query_as::<_, Job>(concat!(
+        "SELECT ",
+        columns!(jobs),
+        " FROM jobs WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    // Don't expose job ID in error message
+    .ok_or_else(|| AppError::NotFound("Job not found".to_string()))?;
 
     // Queue-scope: a key restricted to certain queues must not read jobs in other
     // queues. Return the same not-found so out-of-scope job existence isn't revealed.
@@ -1564,58 +1434,17 @@ pub async fn cancel(
     // The cancelled job was either pending or scheduled, both contribute to "pending" queue depth
     state.metrics.jobs_pending.dec();
 
-    // Notify Redis about job cancellation
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:job:{}", ctx.organization_id, id),
-                "cancelled",
-            )
-            .await;
-
-        let (old_status, queue_name) =
-            before.unwrap_or_else(|| ("pending".to_string(), "unknown".to_string()));
-        publish_realtime_event(
-            cache,
-            &ctx.organization_id,
-            serde_json::json!({
-                "type": "JobStatusChange",
-                "data": {
-                    "job_id": id,
-                    "queue_name": queue_name,
-                    "old_status": old_status,
-                    "new_status": "cancelled",
-                    "timestamp": Utc::now().to_rfc3339()
-                }
-            }),
-        )
-        .await;
-
-        state.outgoing_webhooks.spawn_dispatch(
-            ctx.organization_id.clone(),
-            "job.cancelled".to_string(),
-            id.clone(),
-            serde_json::json!({
-                "job_id": id,
-                "queue_name": queue_name,
-                "status": "cancelled",
-                "old_status": old_status,
-            }),
-        );
-    } else {
-        let (_, queue_name) =
-            before.unwrap_or_else(|| ("pending".to_string(), "unknown".to_string()));
-        state.outgoing_webhooks.spawn_dispatch(
-            ctx.organization_id.clone(),
-            "job.cancelled".to_string(),
-            id.clone(),
-            serde_json::json!({
-                "job_id": id,
-                "queue_name": queue_name,
-                "status": "cancelled",
-            }),
-        );
-    }
+    let (old_status, queue_name) =
+        before.unwrap_or_else(|| ("pending".to_string(), "unknown".to_string()));
+    let job = ChangedJob {
+        id,
+        queue_name,
+        old_status,
+        workflow_id: None,
+    };
+    state
+        .announcer()
+        .job_cancelled(&ctx.organization_id, &job, None);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1625,7 +1454,7 @@ const MAX_REOPEN_DEPTH: usize = 100;
 
 /// After the `retried` jobs went back to pending, re-open the dependents the
 /// sweep cancelled because of them, level by level (a cancelled step's own
-/// dependents were cancelled for the same reason). Returns the re-opened ids.
+/// dependents were cancelled for the same reason). Returns the re-opened jobs.
 ///
 /// Before, a retried step ran alone: its dependents stayed cancelled, and a
 /// workflow with another branch still running then ended 'completed' with a
@@ -1637,14 +1466,14 @@ async fn reopen_cancelled_dependents(
     conn: &mut sqlx::PgConnection,
     org_id: &str,
     retried: &[String],
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Vec<RetriedJob>, sqlx::Error> {
     let mut reopened = Vec::new();
     let mut frontier = retried.to_vec();
     for _ in 0..MAX_REOPEN_DEPTH {
         if frontier.is_empty() {
             break;
         }
-        let level: Vec<String> = sqlx::query_scalar(
+        let level: Vec<RetriedJob> = sqlx::query_as(
             r#"
             UPDATE jobs child
             SET
@@ -1698,7 +1527,8 @@ async fn reopen_cancelled_dependents(
                       )
                   )
               )
-            RETURNING child.id
+            RETURNING child.id, child.queue_name, child.workflow_id,
+                      'cancelled' AS old_status, child.status AS new_status
             "#,
         )
         .bind(org_id)
@@ -1707,8 +1537,8 @@ async fn reopen_cancelled_dependents(
         .bind(DEPENDENCY_CANCEL_REASONS)
         .fetch_all(&mut *conn)
         .await?;
-        reopened.extend(level.iter().cloned());
-        frontier = level;
+        frontier = job_ids(&level);
+        reopened.extend(level);
     }
     if !reopened.is_empty() {
         info!(
@@ -1730,12 +1560,16 @@ async fn reopen_cancelled_dependents(
 /// `POST /jobs/{id}/retry` names one job, so a refusal here refuses it. A DLQ
 /// retry picks only the steps whose workflows fit under the cap (see
 /// [`DlqScope`]); for it this check is a backstop.
+///
+/// `false`: one of the workflows was cancelled after the caller had looked, and
+/// the caller must roll back. The cancel did not see the uncommitted retry, and
+/// the step would run in a cancelled workflow.
 async fn reopen_workflows(
     conn: &mut sqlx::PgConnection,
     org_id: &str,
     retried: &[String],
     reopened: &[String],
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let job_ids: Vec<&String> = retried.iter().chain(reopened).collect();
     let workflows: Vec<(String, String)> = sqlx::query_as(
         r#"
@@ -1753,8 +1587,8 @@ async fn reopen_workflows(
     .bind(&job_ids)
     .fetch_all(&mut *conn)
     .await?;
-    if workflows.is_empty() {
-        return Ok(());
+    if workflows.iter().any(|(_, status)| status == "cancelled") {
+        return Ok(false);
     }
 
     let reviving = workflows.iter().filter(|(_, s)| s == "failed").count() as u64;
@@ -1773,13 +1607,8 @@ async fn reopen_workflows(
         SET
             status = CASE WHEN w.status = 'failed' THEN 'running' ELSE w.status END,
             completed_at = CASE WHEN w.status = 'failed' THEN NULL ELSE w.completed_at END,
-            completed_jobs = (
-                SELECT COUNT(*) FROM jobs j WHERE j.workflow_id = w.id AND j.status = 'completed'
-            ),
-            failed_jobs = (
-                SELECT COUNT(*) FROM jobs j
-                WHERE j.workflow_id = w.id AND j.status IN ('failed', 'deadletter')
-            )
+            completed_jobs = (SELECT completed FROM workflow_step_counts(w.id)),
+            failed_jobs = (SELECT failed FROM workflow_step_counts(w.id))
         WHERE w.organization_id = $1
           AND w.id = ANY($2)
           AND w.status IN ('pending', 'running', 'failed')
@@ -1789,7 +1618,7 @@ async fn reopen_workflows(
     .bind(&ids)
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Retry a failed job
@@ -1825,10 +1654,44 @@ pub async fn retry(
         .as_ref()
         .is_some_and(|(_, _, _, workflow_status)| workflow_status.as_deref() == Some("cancelled"))
     {
-        return Err(AppError::Conflict(
-            "Job belongs to a cancelled workflow and cannot be retried".to_string(),
-        ));
+        return Err(in_cancelled_workflow());
     }
+    let (job, reopened) = repeat_on_conflict("job retry", || {
+        retry_in_transaction(&state, &ctx.organization_id, &id, before.is_some())
+    })
+    .await?;
+
+    let mut retried = vec![RetriedJob {
+        id: job.id.clone(),
+        queue_name: job.queue_name.clone(),
+        workflow_id: job.workflow_id.clone(),
+        old_status: before.map_or_else(|| "failed".to_string(), |(status, ..)| status),
+        new_status: job.status.clone(),
+    }];
+    let named = retried.len();
+    retried.extend(reopened);
+    announce_retried(
+        &state,
+        &ctx.organization_id,
+        retried,
+        named,
+        events::RETRY_SOURCE_JOB,
+    );
+
+    Ok(Json(job))
+}
+
+fn in_cancelled_workflow() -> AppError {
+    AppError::Conflict("Job belongs to a cancelled workflow and cannot be retried".to_string())
+}
+
+/// The transaction of [`retry`]: the job and the dependents that came back with it.
+async fn retry_in_transaction(
+    state: &AppState,
+    org_id: &str,
+    id: &str,
+    exists: bool,
+) -> AppResult<(Job, Vec<RetriedJob>)> {
     // One transaction: the retry, re-opening the dependents its failure
     // cancelled, and putting its workflow back to running apply together.
     let mut tx = state.db.pool().begin().await?;
@@ -1836,9 +1699,9 @@ pub async fn retry(
     // lock before any row lock, in the order workflow create/retry use. A job
     // outside a workflow takes it too, so that the retries of an org follow one
     // another (see lock_active_jobs).
-    lock_resource(&mut tx, &ctx.organization_id, "workflows").await?;
+    lock_resource(&mut tx, org_id, "workflows").await?;
 
-    let job = sqlx::query_as::<_, Job>(
+    let job = sqlx::query_as::<_, Job>(concat!(
         r#"
         UPDATE jobs
         SET
@@ -1859,15 +1722,15 @@ pub async fn retry(
                 AND w.organization_id = jobs.organization_id
                 AND w.status = 'cancelled'
           )
-        RETURNING *
-        "#,
-    )
-    .bind(&id)
-    .bind(&ctx.organization_id)
+        RETURNING "#,
+        columns!(jobs)
+    ))
+    .bind(id)
+    .bind(org_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| {
-        if before.is_none() {
+        if !exists {
             AppError::NotFound("Job not found".to_string())
         } else {
             AppError::Conflict("Job cannot be retried (not in failed/deadletter state)".to_string())
@@ -1877,36 +1740,22 @@ pub async fn retry(
     // The job is live again: drop its dead_letter_queue audit row, as the DLQ
     // retry path does, so GET /jobs/dlq stops listing it.
     sqlx::query("DELETE FROM dead_letter_queue WHERE job_id = $1 AND organization_id = $2")
-        .bind(&id)
-        .bind(&ctx.organization_id)
+        .bind(id)
+        .bind(org_id)
         .execute(&mut *tx)
         .await?;
 
-    let retried = [id.clone()];
-    let reopened = reopen_cancelled_dependents(&mut tx, &ctx.organization_id, &retried).await?;
-    reopen_workflows(&mut tx, &ctx.organization_id, &retried, &reopened).await?;
-    record_retried(&mut tx, &retried, &reopened, events::RETRY_SOURCE_JOB).await?;
+    let retried = [id.to_string()];
+    let reopened = reopen_cancelled_dependents(&mut tx, org_id, &retried).await?;
+    if !reopen_workflows(&mut tx, org_id, &retried, &job_ids(&reopened)).await? {
+        return Err(in_cancelled_workflow());
+    }
+    let reopened_ids = job_ids(&reopened);
+    record_retried(&mut tx, &retried, &reopened_ids, events::RETRY_SOURCE_JOB).await?;
     // At the cap the job stays where it is, with its dead-letter entry.
-    enforce_active_jobs_on(&mut tx, &ctx.organization_id, 1 + reopened.len()).await?;
+    enforce_active_jobs_on(&mut tx, org_id, 1 + reopened.len()).await?;
     tx.commit().await?;
-
-    let old_status = before.map_or_else(|| "failed".to_string(), |(status, ..)| status);
-    let announced = RetriedJob {
-        id: job.id.clone(),
-        queue_name: job.queue_name.clone(),
-        workflow_id: job.workflow_id.clone(),
-    };
-    announce_retried(
-        &state,
-        &ctx.organization_id,
-        &[announced],
-        reopened.len(),
-        &old_status,
-        events::RETRY_SOURCE_JOB,
-    )
-    .await;
-
-    Ok(Json(job))
+    Ok((job, reopened))
 }
 
 /// A job a retry put back into the queue.
@@ -1915,6 +1764,12 @@ struct RetriedJob {
     id: String,
     queue_name: String,
     workflow_id: Option<String>,
+    old_status: String,
+    new_status: String,
+}
+
+fn job_ids(jobs: &[RetriedJob]) -> Vec<String> {
+    jobs.iter().map(|job| job.id.clone()).collect()
 }
 
 /// The history rows of a retry, for the jobs it names and the dependents that
@@ -1931,64 +1786,28 @@ async fn record_retried(
     crate::queue::record_job_events(&mut *conn, reopened, "retried", details).await
 }
 
-/// Everything that follows the commit of a retry, single or in bulk: metrics,
-/// one `job.retried` webhook per job, the wake-up of each queue's workers and
-/// the status change for realtime subscribers. `reopened` dependents wait for
-/// the retried jobs, so they only count.
-async fn announce_retried(
+/// Everything that follows the commit of a retry, single or in bulk. The first
+/// `named` jobs are those the retry was for; the dependents that came back with
+/// them follow. Whoever heard that a dependent was cancelled hears of this too.
+fn announce_retried(
     state: &AppState,
     org_id: &str,
-    jobs: &[RetriedJob],
-    reopened: usize,
-    old_status: &str,
+    jobs: Vec<RetriedJob>,
+    named: usize,
     source: &str,
 ) {
-    state.metrics.jobs_retried.inc_by(jobs.len() as u64);
-    state
-        .metrics
-        .jobs_pending
-        .add((jobs.len() + reopened) as i64);
+    state.metrics.jobs_retried.inc_by(named as u64);
+    state.metrics.jobs_pending.add(jobs.len() as i64);
 
+    let announce = state.announcer();
     for job in jobs {
-        state.outgoing_webhooks.spawn_dispatch(
-            org_id.to_string(),
-            events::JOB_RETRIED.to_string(),
-            job.id.clone(),
-            events::job_retried_payload(
-                &job.id,
-                &job.queue_name,
-                old_status,
-                source,
-                job.workflow_id.as_deref(),
-            ),
-        );
-    }
-
-    let Some(ref cache) = state.cache else {
-        return;
-    };
-    let mut woken = std::collections::HashSet::new();
-    for job in jobs {
-        if woken.insert(job.queue_name.as_str()) {
-            let _ = cache
-                .publish(&format!("org:{}:queue:{}", org_id, job.queue_name), &job.id)
-                .await;
-        }
-        publish_realtime_event(
-            cache,
-            org_id,
-            serde_json::json!({
-                "type": "JobStatusChange",
-                "data": {
-                    "job_id": job.id,
-                    "queue_name": job.queue_name,
-                    "old_status": old_status,
-                    "new_status": "pending",
-                    "timestamp": Utc::now().to_rfc3339()
-                }
-            }),
-        )
-        .await;
+        let changed = ChangedJob {
+            id: job.id,
+            queue_name: job.queue_name,
+            old_status: job.old_status,
+            workflow_id: job.workflow_id,
+        };
+        announce.job_retried(org_id, &changed, &job.new_status, source);
     }
 }
 
@@ -2492,53 +2311,18 @@ pub async fn bulk_enqueue(
             .unwrap_or(default_priority)
     };
 
-    // Publish notification for new jobs with org context
-    if success_count > 0 {
-        if let Some(ref cache) = state.cache {
-            let _ = cache
-                .publish(
-                    &format!("org:{}:queue:{}", org_id, request.queue_name),
-                    "bulk_enqueue",
-                )
-                .await;
-
-            // Also publish realtime job.created events for newly-created jobs (best-effort).
-            // This allows WebSocket consumers to show new jobs immediately.
-            for item in &succeeded {
-                if item.created {
-                    publish_realtime_event(
-                        cache,
-                        &org_id,
-                        serde_json::json!({
-                            "type": "JobCreated",
-                            "data": {
-                                "job_id": item.job_id,
-                                "queue_name": request.queue_name,
-                                "priority": priority_of(item.index),
-                                "timestamp": Utc::now().to_rfc3339()
-                            }
-                        }),
-                    )
-                    .await;
-                }
-            }
-        }
-
-        for item in &succeeded {
-            if item.created {
-                state.outgoing_webhooks.spawn_dispatch(
-                    org_id.clone(),
-                    "job.created".to_string(),
-                    item.job_id.clone(),
-                    serde_json::json!({
-                        "job_id": item.job_id,
-                        "queue_name": request.queue_name,
-                        "priority": priority_of(item.index),
-                        "status": status_of(item.index),
-                    }),
-                );
-            }
-        }
+    let announce = state.announcer();
+    for item in succeeded.iter().filter(|item| item.created) {
+        announce.job_created(
+            &org_id,
+            NewJob {
+                id: &item.job_id,
+                queue_name: &request.queue_name,
+                priority: priority_of(item.index),
+                status: status_of(item.index),
+            },
+            JobSource::Request,
+        );
     }
 
     Ok(Json(crate::models::BulkEnqueueResponse {
@@ -2715,13 +2499,13 @@ async fn dlq_jobs_held_by_the_workflow_cap(
 }
 
 /// Put these dead-lettered jobs back into the queue, with the dependents their
-/// failure cancelled. Returns the jobs that were still dead-lettered and the ids
-/// of the dependents.
+/// failure cancelled. Returns the jobs that were still dead-lettered and the
+/// dependents.
 async fn retry_dead_letters(
     conn: &mut sqlx::PgConnection,
     org_id: &str,
     ids: &[String],
-) -> Result<(Vec<RetriedJob>, Vec<String>), sqlx::Error> {
+) -> Result<(Vec<RetriedJob>, Vec<RetriedJob>), sqlx::Error> {
     // In id order, as the dependency sweep locks them.
     sqlx::query(
         "SELECT 1 FROM jobs WHERE id = ANY($1) AND organization_id = $2 ORDER BY id FOR NO KEY UPDATE",
@@ -2741,14 +2525,14 @@ async fn retry_dead_letters(
             expires_at = CASE WHEN expires_at <= NOW() THEN NULL ELSE expires_at END,
             updated_at = NOW()
         WHERE id = ANY($1) AND organization_id = $2 AND status = 'deadletter'
-        RETURNING id, queue_name, workflow_id
+        RETURNING id, queue_name, workflow_id, 'deadletter' AS old_status, status AS new_status
         "#,
     )
     .bind(ids)
     .bind(org_id)
     .fetch_all(&mut *conn)
     .await?;
-    let retried_job_ids: Vec<String> = retried.iter().map(|job| job.id.clone()).collect();
+    let retried_job_ids = job_ids(&retried);
     if retried_job_ids.is_empty() {
         return Ok((retried, Vec::new()));
     }
@@ -2806,7 +2590,7 @@ async fn retry_what_fits(
     org_id: &str,
     ids: &[String],
     mut room: u64,
-) -> Result<(Vec<RetriedJob>, Vec<String>, Vec<String>), sqlx::Error> {
+) -> Result<(Vec<RetriedJob>, Vec<RetriedJob>, Vec<String>), sqlx::Error> {
     if ids.len() as u64 <= room {
         let mut attempt = sqlx::Connection::begin(&mut **tx).await?;
         let (retried, reopened) = retry_dead_letters(&mut attempt, org_id, ids).await?;
@@ -2837,53 +2621,20 @@ async fn retry_what_fits(
     Ok((retried, reopened, skipped))
 }
 
-/// Retry jobs from dead-letter queue
-///
-/// Now uses safe_limit method
-/// SECURITY: Enforces plan limits before retrying jobs
-pub async fn retry_dlq(
-    State(state): State<AppState>,
-    Extension(ctx): Extension<ApiKeyContext>,
-    ValidatedJson(request): ValidatedJson<crate::models::RetryDlqRequest>,
-) -> AppResult<Json<crate::models::RetryDlqResponse>> {
-    // Use safe_limit method to enforce bounds
-    let limit = request.safe_limit();
-
-    // Queue scope: a restricted key may only retry DLQ jobs in a queue it can access.
-    // The `job_ids` and all-queue branches can span queues, so they are denied for
-    // scoped keys — such a key must name an accessible queue_name.
-    if ctx.queue_scope_filter().is_some() {
-        if request.job_ids.is_some() {
-            return Err(AppError::Authorization(
-                "Queue-scoped API keys must retry DLQ by queue_name, not job_ids".to_string(),
-            ));
-        }
-        match &request.queue_name {
-            Some(q) => require_queue_access(&ctx, q)?,
-            None => {
-                return Err(AppError::Authorization(
-                    "Queue-scoped API keys must specify a queue_name for DLQ retry".to_string(),
-                ))
-            }
-        }
-    }
-
-    // Bound the client-supplied id list to the same safe limit as the queue path.
-    // The job_ids branch uses `id = ANY($1)` with no cap, so without this a caller
-    // could submit an arbitrarily large array (unbounded query + retry).
-    if let Some(ref job_ids) = request.job_ids {
-        if job_ids.len() as i64 > limit {
-            return Err(AppError::Validation(format!(
-                "job_ids exceeds the maximum of {} ids per retry request",
-                limit
-            )));
-        }
-    }
-
+/// The transaction of [`retry_dlq`]: the retried jobs, the dependents that came
+/// back with them, and the jobs that stay for lack of room. `None`: a workflow
+/// was cancelled meanwhile, and nothing was changed. Run it again: it picks its
+/// jobs without that workflow then.
+async fn retry_dlq_in_transaction(
+    state: &AppState,
+    org_id: &str,
+    request: &crate::models::RetryDlqRequest,
+    limit: i64,
+) -> AppResult<Option<(Vec<RetriedJob>, Vec<RetriedJob>, Vec<String>)>> {
     // One transaction for the retry and everything it re-opens (see retry()).
     // The workflows cap lock comes first, before any row lock.
     let mut tx = state.db.pool().begin().await?;
-    lock_resource(&mut tx, &ctx.organization_id, "workflows").await?;
+    lock_resource(&mut tx, org_id, "workflows").await?;
 
     // Explicit ids win over a queue name. Every pick includes organization_id.
     let scope = match (&request.job_ids, &request.queue_name) {
@@ -2891,7 +2642,6 @@ pub async fn retry_dlq(
         (None, Some(queue)) => DlqScope::Queue(queue),
         (None, None) => DlqScope::All,
     };
-    let org_id = ctx.organization_id.as_str();
 
     // A dead-lettered step of a 'failed' workflow revives that workflow, and
     // reviving pays a max_workflows slot (see reopen_workflows). Pick only the
@@ -2944,8 +2694,8 @@ pub async fn retry_dlq(
             .check(active.room() + 1)
             .map_err(|e| AppError::LimitExceeded(Box::new(limit_response(e))))?;
     }
-    let retried_job_ids: Vec<String> = retried_rows.iter().map(|job| job.id.clone()).collect();
-    let retried_count = retried_job_ids.len() as i64;
+    let retried_job_ids = job_ids(&retried_rows);
+    let reopened_ids = job_ids(&reopened);
 
     let held_by_workflow_cap = match &revivable {
         Some(revivable) => {
@@ -2971,29 +2721,87 @@ pub async fn retry_dlq(
     skipped_jobs.extend(held_by_workflow_cap);
     skipped_jobs.truncate(limit as usize);
 
-    reopen_workflows(&mut tx, &ctx.organization_id, &retried_job_ids, &reopened).await?;
+    if !reopen_workflows(&mut tx, org_id, &retried_job_ids, &reopened_ids).await? {
+        return Ok(None);
+    }
     record_retried(
         &mut tx,
         &retried_job_ids,
-        &reopened,
+        &reopened_ids,
         events::RETRY_SOURCE_DLQ,
     )
     .await?;
     tx.commit().await?;
+    Ok(Some((retried_rows, reopened, skipped_jobs)))
+}
 
+/// Retry jobs from dead-letter queue
+///
+/// Now uses safe_limit method
+/// SECURITY: Enforces plan limits before retrying jobs
+pub async fn retry_dlq(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<ApiKeyContext>,
+    ValidatedJson(request): ValidatedJson<crate::models::RetryDlqRequest>,
+) -> AppResult<Json<crate::models::RetryDlqResponse>> {
+    // Use safe_limit method to enforce bounds
+    let limit = request.safe_limit();
+
+    // Queue scope: a restricted key may only retry DLQ jobs in a queue it can access.
+    // The `job_ids` and all-queue branches can span queues, so they are denied for
+    // scoped keys — such a key must name an accessible queue_name.
+    if ctx.queue_scope_filter().is_some() {
+        if request.job_ids.is_some() {
+            return Err(AppError::Authorization(
+                "Queue-scoped API keys must retry DLQ by queue_name, not job_ids".to_string(),
+            ));
+        }
+        match &request.queue_name {
+            Some(q) => require_queue_access(&ctx, q)?,
+            None => {
+                return Err(AppError::Authorization(
+                    "Queue-scoped API keys must specify a queue_name for DLQ retry".to_string(),
+                ))
+            }
+        }
+    }
+
+    // Bound the client-supplied id list to the same safe limit as the queue path.
+    // The job_ids branch uses `id = ANY($1)` with no cap, so without this a caller
+    // could submit an arbitrarily large array (unbounded query + retry).
+    if let Some(ref job_ids) = request.job_ids {
+        if job_ids.len() as i64 > limit {
+            return Err(AppError::Validation(format!(
+                "job_ids exceeds the maximum of {} ids per retry request",
+                limit
+            )));
+        }
+    }
+
+    let (retried_rows, reopened, skipped_jobs) = loop {
+        let retried = repeat_on_conflict("dead-letter retry", || {
+            retry_dlq_in_transaction(&state, &ctx.organization_id, &request, limit)
+        });
+        if let Some(retried) = retried.await? {
+            break retried;
+        }
+    };
+    let retried_jobs = job_ids(&retried_rows);
+
+    let named = retried_rows.len();
+    let mut retried = retried_rows;
+    retried.extend(reopened);
     announce_retried(
         &state,
         &ctx.organization_id,
-        &retried_rows,
-        reopened.len(),
-        "deadletter",
+        retried,
+        named,
         events::RETRY_SOURCE_DLQ,
-    )
-    .await;
+    );
 
     Ok(Json(crate::models::RetryDlqResponse {
-        retried_count,
-        retried_jobs: retried_job_ids,
+        retried_count: retried_jobs.len() as i64,
+        retried_jobs,
         skipped_jobs,
     }))
 }
@@ -3034,70 +2842,11 @@ pub async fn purge_dlq(
         .unwrap_or(MAX_PURGE_LIMIT)
         .clamp(1, MAX_PURGE_LIMIT);
 
-    // ALL queries now include organization_id for tenant isolation.
-    // `older_than` compares the time the job was dead-lettered: `updated_at` of
-    // a dead-lettered row (any later touch only moves it forward, so a purge never
-    // removes a job dead-lettered after `older_than`). It compared `created_at`,
-    // so an old job that had just been dead-lettered was purged at once. The outer
-    // DELETE checks the status again, so a job retried after the pick survives.
-    let result = match (&request.queue_name, &request.older_than) {
-        (Some(queue), Some(older_than)) => {
-            sqlx::query(
-                r#"DELETE FROM jobs WHERE id IN (
-                    SELECT id FROM jobs
-                    WHERE status = 'deadletter' AND organization_id = $1 AND queue_name = $2 AND updated_at < $3
-                    LIMIT $4
-                ) AND organization_id = $1 AND status = 'deadletter'"#
-            )
-            .bind(&ctx.organization_id)
-            .bind(queue)
-            .bind(older_than)
-            .bind(limit)
-            .execute(state.db.pool())
-            .await?
-        }
-        (Some(queue), None) => {
-            sqlx::query(
-                r#"DELETE FROM jobs WHERE id IN (
-                    SELECT id FROM jobs
-                    WHERE status = 'deadletter' AND organization_id = $1 AND queue_name = $2
-                    LIMIT $3
-                ) AND organization_id = $1 AND status = 'deadletter'"#
-            )
-                .bind(&ctx.organization_id)
-                .bind(queue)
-                .bind(limit)
-                .execute(state.db.pool())
-                .await?
-        }
-        (None, Some(older_than)) => {
-            sqlx::query(
-                r#"DELETE FROM jobs WHERE id IN (
-                    SELECT id FROM jobs
-                    WHERE status = 'deadletter' AND organization_id = $1 AND updated_at < $2
-                    LIMIT $3
-                ) AND organization_id = $1 AND status = 'deadletter'"#
-            )
-                .bind(&ctx.organization_id)
-                .bind(older_than)
-                .bind(limit)
-                .execute(state.db.pool())
-                .await?
-        }
-        (None, None) => {
-            sqlx::query(
-                r#"DELETE FROM jobs WHERE id IN (
-                    SELECT id FROM jobs
-                    WHERE status = 'deadletter' AND organization_id = $1
-                    LIMIT $2
-                ) AND organization_id = $1 AND status = 'deadletter'"#
-            )
-                .bind(&ctx.organization_id)
-                .bind(limit)
-                .execute(state.db.pool())
-                .await?
-        }
-    };
+    let (purged, cancelled) = repeat_on_conflict("dead-letter purge", || {
+        purge_dlq_in_transaction(state.db.pool(), &ctx.organization_id, &request, limit)
+    })
+    .await?;
+    announce_cancelled(&state.announcer(), &ctx.organization_id, &cancelled);
 
     // Clean up dead_letter_queue rows whose jobs no longer exist (this purge
     // and any earlier ones — there is no FK, so they accumulate forever).
@@ -3116,8 +2865,51 @@ pub async fn purge_dlq(
     }
 
     Ok(Json(crate::models::PurgeDlqResponse {
-        purged_count: result.rows_affected() as i64,
+        purged_count: purged as i64,
     }))
+}
+
+/// The transaction of [`purge_dlq`]: how many jobs it deleted, oldest first, and
+/// the jobs of any queue that had waited for one of them.
+///
+/// `older_than` compares the time the job was dead-lettered: `updated_at` of a
+/// dead-lettered row (any later touch only moves it forward, so a purge never
+/// removes a job dead-lettered after `older_than`). It compared `created_at`, so
+/// an old job that had just been dead-lettered was purged at once. The outer
+/// DELETE checks the status again, so a job retried after the pick survives.
+async fn purge_dlq_in_transaction(
+    pool: &sqlx::PgPool,
+    org_id: &str,
+    request: &crate::models::PurgeDlqRequest,
+    limit: i64,
+) -> Result<(u64, Vec<ChangedJob>), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let purged = sqlx::query(
+        r#"
+        DELETE FROM jobs
+        WHERE id = ANY(ARRAY(
+            SELECT id FROM jobs
+            WHERE organization_id = $1
+              AND status = 'deadletter'
+              AND ($2::TEXT IS NULL OR queue_name = $2)
+              AND ($3::TIMESTAMPTZ IS NULL OR updated_at < $3)
+            ORDER BY updated_at
+            LIMIT $4
+        ))
+          AND organization_id = $1
+          AND status = 'deadletter'
+        "#,
+    )
+    .bind(org_id)
+    .bind(&request.queue_name)
+    .bind(request.older_than)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let cancelled = cancelled_dependents(&mut tx, org_id).await?;
+    tx.commit().await?;
+    Ok((purged, cancelled))
 }
 
 /// Request for batch status lookup
@@ -3499,7 +3291,7 @@ mod tests {
         job_list_query(&scope, &filters, &types, order, 50, 0)
             .sql()
             .as_str()
-            .to_string()
+            .replace(columns!(jobs), "[columns]")
     }
 
     // W8-R2: `q` never compares its text with a payload. Job types matching

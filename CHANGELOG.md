@@ -9,6 +9,236 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.134] - 2026-12-24
+
+### Added
+
+- **A worker can give a job back:** `POST /jobs/{id}/release` and gRPC `Release` with `worker_id` and `lease_id`. The job is `pending` again at once, in its old place, and no retry is counted. A worker that stopped had to fail the job, which
+  cost a retry and a backoff, or leave it until its lease ended.
+
+### Changed
+
+- **A production server refuses requests while its Redis is down**, unless `RATE_LIMIT_FAIL_CLOSED=false` says otherwise. The default was `false`: every rate limit was off for as long as Redis did not answer, the ones
+  on login codes and on guessing the admin key included. The new default is `true` when `REDIS_URL` is set and `RUST_ENV` is not `development`, and `docker-compose.prod.yml` sets it too. The answer is `429` with
+  `Retry-After: 5` (gRPC `RESOURCE_EXHAUSTED`). That holds for everything that brings in work or reads it, the dashboard and the admin API included, while `/health/ready` stays `200`. Reports of workers on the jobs
+  they hold (`complete`, `fail`, `release`, heartbeats, also over gRPC) and the events Stripe sends are answered as usual, so running jobs finish and do not run twice. An install without `REDIS_URL` works as before. **A private
+  install that should rather go on without limits sets `false`.**
+- **The database refuses values the server never writes:** checks on the status of workflows and schedule runs, the dependency mode of jobs, and the priority and timeout of schedules. A row that does not fit, because
+  somebody changed it by hand, leaves its check out with a warning.
+- **Realtime events are sent without holding up the request.** A bulk enqueue waited for a round trip to Redis per job, and every request for half a second per event while Redis hung. One queue per server now sends them,
+  in order.
+- **More realtime events of the same kinds.** A completed job sends `job.status` before `job.completed`, a claimed one `job.status` with `processing`. `worker.heartbeat` is sent when the status of a worker changes, not for
+  every heartbeat.
+- **Schedules:** `POST /schedules/{id}/trigger` answers `404` for a schedule outside the key's queues, as every other call does (it was a `403`). `tags` and `metadata` of a schedule may have 64 KB each, as the tags of a job.
+- **Behind a proxy `TRUSTED_CLIENT_IP_HEADER` has to be set. Set it before you upgrade:** `CF-Connecting-IP` behind Cloudflare (also through `cloudflared`), `X-Real-IP` behind nginx, Traefik or ingress-nginx. Without
+  it the address of the connection counts, so all clients of a proxy share one rate limit and one limit on sign-in codes. Until now `CF-Connecting-IP` and `X-Real-IP` were read without a setting from a proxy in a
+  private network. nginx and most others pass the first one on as the client sent it, so a client could choose its own limits: the ones on sign-in codes, on failed keys and on guessing the admin key included. A value
+  that is no address is ignored now (it counted as a client of its own), `X-Forwarded-For` is read over all its lines, and the server logs a warning when requests come through a proxy that is not named. The Kubernetes
+  manifests set `X-Real-IP`; the operations guide lists what to set where.
+
+### Fixed
+
+- **A claim no longer reads jobs that nobody can take yet.** Jobs scheduled for later, retries in their backoff and blocked workflow steps stood at the head of the claim's index, and every poll of every worker
+  read all of them: 7,300 pages (38 ms) with 100,000 jobs scheduled for the next day, now 10 pages (under 1 ms). The order of a queue is unchanged, except that a delayed job may let jobs that already wait go
+  first until the server has activated it: normally within a second, later when very many jobs become due at once. REST and gRPC claims now share one statement, and the jobs of one claim come back in the order of the queue.
+- **Many delayed jobs due at the same moment no longer hold up everything else.** The scheduler moved them in one statement: with 100,000 jobs it ran for seconds, no worker got one of them until it ended, and cron
+  schedules and lost leases waited. It now takes 1,000 at a time and looks every second instead of every five. Lost leases are recovered in batches too.
+- **Deleting a large queue or organization finishes.** `DELETE /queues/{name}?delete_jobs=true` and the deletion of an organization removed all rows in one transaction inside the request. From some hundred
+  thousand jobs on (fewer on a slow host) it was cut off after 30 seconds with a `408`, everything was rolled back, and a repeat did the same again; a hard-deleted organization was left with its Stripe
+  subscription cancelled and its data in place. Above 5,000 jobs the queue is now paused, or the organization retired, at once, and the rows go in batches. The answer is a `204` when that takes less than
+  10 seconds, else a `202`, and the rest goes in the background. A deletion whose server stops is taken up by the next one (new table `pending_deletions`). Jobs enqueued after the request are kept.
+- **What is being deleted stays deleted.** While the rows of a large deletion go in batches, a queue could be resumed, and workers then ran jobs that vanished under them; an organization could be restored by the admin API and was
+  deleted a minute later all the same. Resuming such a queue, or enabling it through its configuration, is a `409`, no claim takes a job of it, and restoring such an organization is a `409`. `GET /admin/organizations/{id}` shows
+  `"deleting": true`.
+- **The deletion of a large queue or organization that does not finish is visible:** `spooled_pending_deletion_age_seconds`, with an alert in `docker/prometheus/spooled-rules.yml`.
+- **An enqueue costs the same behind any backlog.** The check of the plan's limits counted all active jobs, queues, workers, keys and workflows of the organization on every enqueue, also on plans without limits:
+  about 0.1 s of CPU with 100,000 waiting jobs. It now counts only what the plan limits, and stops soon after the limit. The `current` of a refused enqueue is therefore at most 1,000 above `limit`;
+  `GET /organizations/usage` has the exact number.
+- **Requests of one organization can no longer use up the database connections while they wait for each other.** Enqueues of an organization with an active-jobs limit take turns for a moment. One that has waited for
+  3 seconds is now answered `429 RATE_LIMIT_EXCEEDED` with `Retry-After: 1` (gRPC `RESOURCE_EXHAUSTED`); nothing was enqueued, and the daily quota is given back.
+- **A retry that meets a deadlock is repeated by the server**, as a completion is: the retry of a job, of the dead-letter queue and of a workflow.
+- **Every queue is listed.** `GET /queues` stopped at 100 before it looked for the queues of the key, so a key for one queue could get an empty list, and it left out queues that only a schedule uses, which count against the plan's
+  limit. It has `limit`, `offset` and `X-Has-More` now, and `GET /queues/{name}` finds such a queue.
+- **A queue is paused the same way, whoever does it.** `PUT /queues/{name}/config` with `enabled` left `paused` and its reason behind and sent no `queue.paused` or `queue.resumed`; a resume of a queue that was not paused sent one. A pause
+  reason longer than 500 characters is a `400`. A queue whose name has more than 100 bytes, but not characters, can be read, configured and paused. `"rate_limit": null` removes the limit. The queue statistics have `scheduled_jobs`: a queue whose jobs all waited out a
+  backoff showed nothing.
+- **A worker id works in every organization.** Ids were unique over all customers: once one of them ran an example with `worker-1`, everybody else got a `409` for that id, for as long as the worker existed and a week longer, and a
+  free account could reserve names. Every organization has its own ids now, over REST and gRPC. Nothing changes for clients. While an upgrade is running, a server of 0.1.133 goes on refusing the ids that another organization uses.
+- **A heartbeat cannot take a worker past the plan's limit,** and one without a `status` no longer ends a drain or hides `degraded` (REST; gRPC kept them).
+- **A workflow that lost a step does not end `completed`.** Its outcome was counted from the steps that were left. After a purge of the dead-letter queue the failed step was gone and the workflow had succeeded; the same when the last
+  steps went with their queue, or expired before they ran, and `workflow.completed` was sent. A workflow with no step left stayed open for ever and kept its place under the plan's limit. Deleted steps are counted now (new
+  table `workflow_lost_steps`): the workflow ends `failed` or `cancelled`, `progress` adds up to `total`, and retention no longer removes completed steps while their workflow exists.
+- **A step of a cancelled workflow is not run again.** Cancelling leaves a running step to its worker, but when that attempt failed, or its worker was lost, the step went back into the queue, up to its last retry. It is `cancelled` now,
+  over REST and gRPC, with a `job.cancelled` webhook (`reason: workflow_cancelled`). A manual or bulk retry in the same moment as the cancel cannot leave a waiting step behind either.
+- **A workflow is `running` from its first claim on,** not up to 10 seconds later, and the counters of a cancelled one follow the steps that were still running.
+- **A workflow may be as large as a bulk enqueue.** `POST /workflows` stopped at 2 MB, although a plan allows more steps of its payload size than fit into that. It takes up to 32 MB now, as `POST /jobs/bulk` does.
+- **`POST /jobs/{id}/dependencies` refuses a job that no longer waits** with a `409`. It answered `200` with `dependencies_met: false` for a job that was running or had ended.
+- **A key for some queues sees only workflows of these queues.** Once the jobs of a workflow were deleted, every key of the organization could list, read and cancel it.
+- **Small corrections in the same places:** `GET /workflows?status=` with an unknown value is a `400` instead of the whole list, and the list has `X-Has-More`. A dead-letter purge with a limit takes the oldest jobs first and is repeated
+  after a deadlock. A workflow retry removes the dead-letter copies of the steps it brings back. Deleting a job no longer makes its finished children young again (`updated_at`, by which failures of the last day, `older_than` and
+  retention count). Every job cancelled because of a deleted one has a `cancelled` entry in its history.
+- **Every due schedule fires, whoever else has many.** One pass took a hundred due schedules of all organizations, in no order, every ten seconds. Beyond that the same ones were left out again and again: with 900 schedules of one
+  organization in the same minute, those of others never ran, without a failed run or a message. A pass now goes on until nothing is due, takes one schedule of every organization in turn, and fires four side by side.
+- **A schedule can run every second.** An expression with seconds was accepted and ran at most every ten seconds; `*/5 * * * * *` made half of its jobs. The server looks every second now, beside its other tasks.
+- **Saving or resuming a schedule no longer drops the run that is due.** An update that sent `cron_expression` or `timezone`, changed or not, and a resume of a schedule that was not paused counted the next run from that moment.
+  A form that was saved a few seconds after nine o'clock cost the job of that day.
+- **A schedule cannot pass the plan's active-jobs limit** beside an enqueue that takes the last place, and a refused run cannot undo a change that was saved in the same moment. The job, its place in the limits, the run and the next
+  time are one transaction, over cron and for `POST /schedules/{id}/trigger`; a failure leaves neither a used-up quota nor a job without a run in the history.
+- **`PUT /schedules/{id}` moves a schedule to another queue.** `queue_name`, which the SDKs send, was ignored with a `200`. The key's queues and the plan's queue limit apply, as for a new schedule.
+- **A schedule at a time that the clock skips runs that day.** When the clock went forward, `30 2 * * *` did not run, and a yearly schedule on that date lost its year. It runs right after the gap now, once, as in cron. A time that
+  comes twice still runs once.
+- **Retention reads only what is due.** Every five minutes it read each finished job and each history row of every organization (10 s with 600,000 jobs and 1.5 million history rows, now 1 ms when nothing is due), and
+  cron schedules, delayed jobs and lost leases waited meanwhile. It now runs beside them, and an error in the sweep of expired retries no longer skips it.
+- **Retention reaches every organization in every pass.** The first one with a full batch of old jobs got each pass for itself; as long as it finished more jobs than a pass removed, nothing of the others was ever deleted. A pass now
+  goes on until nothing is due, for up to 20 seconds per kind of data, and an error in one kind does not stop the others.
+- **`SPOOLED_PLAN_<TIER>_JOB_RETENTION_DAYS` and `..._HISTORY_RETENTION_DAYS` are applied,** also inside the JSON forms. The usage of an organization showed the value, and its data was deleted at the built-in age all the same: with
+  `SPOOLED_PLAN_FREE_JOB_RETENTION_DAYS=30` finished jobs were gone after 3 days. The server logs the days of every plan at its start. **Check these settings before you upgrade:** a value below the built-in one now deletes
+  earlier.
+- **Every change of a job and of a worker reaches the realtime streams.** Only some REST calls sent events. Jobs run over gRPC, made by a workflow, a schedule or an inbound webhook, claims, lost leases and
+  workers sent none, so a dashboard or listener on `/ws` or `/events` saw nothing of them. All of them now go through one place, with the events and names the clients already know: `job.created`, `job.status`,
+  `job.completed`, `job.failed`, `worker.registered`, `worker.heartbeat`, `worker.deregistered`. The table with every event and its fields is in the API usage guide and in `docs/openapi.yaml`.
+- **A restart no longer loses webhooks.** Events waited in memory: every deploy dropped the ones that were queued, on their way or waiting for a retry, without a trace. A delivery is stored before it is sent now, and any server goes on
+  with it. The five attempts are spread over half an hour (10 seconds, 1, 5 and 25 minutes apart) instead of 15 seconds. **Delivery is at least once, so the same one can arrive twice;** the `id` in the body is the same on every attempt. The
+  `completion_webhook` of a job, which had a single attempt, is stored and repeated in the same way. `GET /outgoing-webhooks/{id}/deliveries` shows `next_attempt_at`, and a delivery that nobody has answered yet as `pending`.
+- **A webhook is no longer switched off by a short outage.** Twenty events that failed while a receiver restarted, within 15 seconds on a busy one, disabled it until somebody noticed. It takes at least 20 failed deliveries in a row over at
+  least 24 hours now, and the new field `disabled_reason` says since when and with what error.
+- **A manual retry of a delivery no longer ends the automatic ones,** and a client that hangs up during the retry no longer leaves the delivery blocked for two minutes.
+- **Small corrections of outgoing webhooks:** the test sends the envelope of a real delivery (`id`, `created_at`, `data`) beside the fields it had, and is not signed with an empty secret. `PUT` refuses an empty list of events, counts the length
+  of a secret in characters, and two changes at the same time no longer undo each other. `delivered_at` is set by a success only.
+- **Cancelling a workflow sends `job.cancelled` for each of its steps,** as cancelling a job does, and so does the server when it cancels a job because the one it waited for was deleted. An integration that mirrors jobs
+  from the webhooks kept them open for ever. Dependents that a retry brings back send `job.retried`.
+- **A socket that removes its last subscription gets nothing,** instead of every event of the organization. The same for a socket that asked only for queues outside its key's scope.
+- **An event right after connecting is no longer lost.** `/ws` and `/events` answered before the server listened for events.
+- **Filters that match nothing are refused.** `?events=job.finished`, `?queue=` and the like opened a stream that stayed silent; they answer `400` and say which names there are. `job.status_changed`, the name the SDKs
+  use, now works in `events=`, `queue=*` is every queue, and `queues=a,b`, which the guide had always shown, does what it says. `worker_id` keeps the events of one worker.
+- **`GET /events?job_id=` answers `404` for a job that does not exist,** as `/events/jobs/{id}` does. The stream stayed open for ever. A job of another organization, or in a queue the key may not see, gives the same answer.
+- **One open stream no longer delays every stop of the server by 30 seconds.** WebSockets close with `1001`, SSE streams end, and `StreamJobs` and `ProcessJobs` end with `UNAVAILABLE` as soon as the server stops, so
+  clients connect again at once. Job streams went on claiming jobs until the end.
+- **A client that stops reading is disconnected.** It kept its connection, and one to Redis, past the expiry of its token, a revoked key and the maximum age, and no longer counted as one of the organization's 100.
+- **Nobody can keep the owner of an address from signing in by email.** An address had five codes an hour for everybody together, so five requests by anyone, or by any organization that entered the address as its
+  billing email, closed the sign-in of its owner for the rest of the hour, again and again. Twenty wrong codes from a few networks did the same for ten minutes, and without Redis five were enough. Asking for codes and
+  typing them is now limited per client network; what others do does not count. There is one valid code per address: asking again mails the same code and gives it ten more minutes, so nobody can end the code somebody
+  else has just received. Guessing from many networks is still limited per address (120 wrong codes an hour, compared with one code instead of up to five); a network that has signed in with the address before is not
+  held up by that. The limits are counted in the database (new table `sign_in_counts`), so they hold without Redis and over several servers.
+- **Confirming a billing email has limits of its own:** five codes an hour per organization and ten per client. It used up the sign-in codes of the address, and one organization could send mails to any number of
+  addresses.
+- **Many processes can sign in with one API key.** `POST /auth/login` counted successful logins too, and each one started the minute again: from the sixth process on, or for a job that logs in every 50 seconds, a valid
+  key got a `429`. Only failed logins with the same key are counted now (five a minute), and the `429` carries `Retry-After`.
+- **Creating keys no longer holds up checking them.** Hashing the key of a new organization or a new API key waited in the same queue as the check of every key that is not in the cache. In open registration 80 requests
+  without a credential made every other customer wait for 14 seconds. New keys have places of their own now. When too many wait, `POST /organizations`, `POST /api-keys` and the sign-up answer `503 SERVICE_UNAVAILABLE`
+  with `Retry-After: 5` instead of timing out, and a check that gets no place for 10 seconds does the same. A reached key limit and a slug that is taken are answered before the hash, and signing in by email never waits
+  for new keys.
+- **A change of an API key writes only what was sent.** `PUT /api-keys/{id}` wrote back the whole key as it had read it. A key that was revoked, or restricted to fewer queues, while somebody renamed it was active, or
+  unrestricted, again.
+- **The rate limit and the expiry of an API key can be changed and removed.** `PUT /api-keys/{id}` ignored `rate_limit: null` and had no `expires_at`, both with a `200`.
+- **The key behind email sign-in keeps its rights.** Its queues, limit and expiry could be changed like those of any other key. Every later sign-in by email then got a dashboard that could not manage the organization,
+  and could not undo the change either. Such a change is a `400` now; the key can still be renamed and switched off. An organization that is in that state gets a new key at the next sign-in.
+- **A session token counts for the organization of its key only**, and a renewed session follows its key: `POST /auth/refresh` gives the key's current queues, not those of the first login, and refuses a token whose
+  organization is deleted. `claims.queues` of `POST /auth/validate` are the current ones too. Sessions that are signed in stay signed in.
+- **The inbound webhook token is only made by the server.** `settings.webhook_token` in `PUT /organizations/{id}` and `PATCH /admin/organizations/{id}` replaced it: an empty one opened the ingestion route to everybody,
+  and a client that wrote back settings it had read before a rotation brought the old token back. The value is ignored now, an empty stored token is refused as if there were none, and the next change of the settings
+  replaces it.
+- **The placeholder of the Kubernetes secret template is no longer accepted as a JWT secret.** `CHANGE_ME_GENERATE_WITH_openssl_rand_base64_32` is long enough to pass the checks at start, so an install that kept it
+  signed its sessions with a value everybody can read. With `RUST_ENV` production or staging the server now refuses to start with it, as with other weak values.
+- **A worker's key no longer reads the billing account.** `GET /organizations/{id}` gave a key that is restricted to queues the billing email and the Stripe ids, which `GET /billing/status` refuses it. They are null now.
+- **A checkout that is paid for a deleted organization no longer goes on charging.** Stripe keeps a checkout page open for up to 24 hours. If the organization was deleted meanwhile, the payment was acknowledged and its
+  subscription charged the customer every period for nothing. Deleting an organization now closes its open checkout pages, and a subscription that is bought all the same, also while the deletion is running, is
+  cancelled. The payment itself is not refunded: the error log names the session and the subscription. Only sessions this server created since this version are cancelled (new table `stripe_checkout_sessions`), so
+  another install on the same Stripe account is left alone.
+- **A checkout that arrives late is no longer lost.** When an event of the old subscription was applied first (a renewal, a change in the portal), the paid checkout counted as outdated: the organization stayed on its
+  old plan and paid for both. The subscription that was bought last now stays, and the other one is cancelled. A newer attempt whose first payment failed does not count as bought.
+- **Only one checkout page of an organization can be paid.** Two open pages could both be paid, and one of the two subscriptions was then cancelled without a refund. A new page closes the ones before it, and a paid one
+  closes the rest.
+- **Stripe events that arrive in another order end in the right plan.** Events carry whole seconds, and of two events of one second the one that arrived last won. A cancelled organization could get its paid plan back for good,
+  and a paid one could read as "payment not completed" and be sold the plan again. A subscription that has ended is now never attached again (new table `stripe_ended_subscriptions`), one that was paid never becomes
+  `incomplete`, and two different events of the same second are settled by asking Stripe. An answer from Stripe no longer overwrites an event that was applied while it was on its way.
+- **A plan an operator sets stays.** The next Stripe event (a renewal, a new card) put an organization with a subscription back on the plan it pays for. `plan_tier` in `PATCH /admin/organizations/{id}` now holds until
+  it is the plan the subscription pays for, another subscription is linked, or the organization buys a plan through checkout (new table `operator_plans`). What the subscription pays for is read from Stripe at that
+  moment; when Stripe cannot be asked, the answer is a `503` and nothing changes. **Plans set by hand before this version:** `enterprise` is recognized, because no price stands for it. A `starter` or `pro` plan that
+  you gave an organization by hand has to be sent once more after the upgrade (`PATCH` with the same `plan_tier`). An attempt to pay that never succeeded no longer takes any plan away. `POST /billing/checkout` answers
+  `409` for such a paid plan.
+- **A legacy Payment Link can no longer replace a paid plan set by an operator.** Whoever knew the organization's id and typed its billing address could put it on the plan of the link, or end its plan with a cancellation.
+- **An `unpaid` subscription is still known.** Its id was dropped, so a deletion or a new checkout did not cancel it, and the customer was not sent to the portal to pay the open invoice. `stripe_subscription_id` now stays
+  set with the status `unpaid`; the plan is `free` as before.
+- **A first payment that fails is reported as unpaid, not as overdue.** `invoice.payment_failed` turned `incomplete` into `past_due`, and the dead subscription stayed linked until it expired at Stripe.
+- **A failed payment that is reported late no longer shows a paid subscription as `past_due`.** Stripe is asked for its state.
+- **Stripe events of customers this server does not know are asked for again for an hour, not for a day.** On a Stripe account that serves other products too, every event of theirs was refused for 24 hours.
+- **One verified billing email belongs to one organization.** Two signups or confirmations at the same moment could both succeed. Email login then always opened the older organization, and the other could be reached with its
+  API keys only. A unique index now decides, and the second request gets a `409`. Where two organizations share an address already, the migration leaves it with the one email login opens; the others keep it as an unverified
+  contact address.
+- **A change by an operator no longer writes back what it read before.** `PATCH /admin/organizations/{id}` wrote every column, so a Stripe event or a settings change that landed in between was undone.
+- **A change of an organization no longer undoes another one.** `PUT /organizations/{id}` wrote back the settings it had read, so a rename could bring back the webhook token that was just replaced; the regeneration of the
+  token undid a settings change in the same way.
+- **An API key made by an operator expires.** `POST /admin/organizations/{id}/api-keys` answered `201` and ignored `expires_at` and `rate_limit`, so a one-day support key worked for ever. Both are applied now, with the
+  rules of `POST /api-keys`, and returned. `expires_at` needs a time zone (`Z` or an offset): a date without one is a `422` in the operator's route too.
+- **Admin routes no longer ignore what they do not know.** An unknown field in the body of `POST` and `PATCH /admin/organizations` and of the key route is a `422 VALIDATION_ERROR`, and nothing is changed. That includes
+  `stripe_subscription_status` in `PATCH`, which was documented and never had an effect: Stripe sets it. The fields that released SDKs offer work: `name` when updating, `settings` and `custom_limits` when creating.
+  `is_active: false` is refused with the reason, because an organization cannot be suspended. An unknown `plan_tier` filter in the list is a `400` (it listed every organization), and a `billing_email` has to be an
+  address.
+- **The admin list of organizations answers `500` when it cannot read the usage**, not zeros. A member whose key has no queue list is an `owner`, as such a key may use every queue.
+- **A payload limit above 1 MiB is refused** in `custom_limits`: it was stored and had no effect, because no request gets past that size. A higher value that is stored already keeps working as the maximum.
+- **REST and gRPC calls count in the same rate limits.** Each had a window per API key and a bucket per organization of its own, so whoever used both got twice the limit of the key and of the plan.
+- **gRPC names the time to wait.** `RESOURCE_EXHAUSTED` for a rate limit, or for an enqueue that waited too long, carries `retry-after` in its metadata, as the REST answer has it in the header. The Python SDK waited a
+  minute without it.
+- **A request that is cut off after 30 seconds gets a readable answer.** The `408` had no body, no CORS headers and no `X-Api-Version`, so a browser reported a CORS error. It is a JSON error like any other now. Every answer carries
+  `X-Api-Version`, health checks and unknown routes included, and browsers may send and read the header.
+- **Errors in a request body are named correctly.** A body over the limit of its route is a `413 PAYLOAD_TOO_LARGE` (it was `400 INVALID_JSON`), and valid JSON with a value that does not fit, for example a number out of range or an
+  unknown variant, is a `422 VALIDATION_ERROR` like a missing field (it was `400 INVALID_JSON`, sometimes with "the body ends before the JSON value is complete").
+- **Lists keep one order over all pages.** Workflows, outgoing webhooks and their deliveries, workers, schedule runs, members and the organizations of the admin API could repeat or skip rows that share a time or
+  a name.
+- **The dashboard reads each number once, and says so when it cannot.** `GET /dashboard` counted all jobs of the organization six times. A failed query showed an empty but healthy dashboard; it is a `500` now.
+- **`spooled_job_max_age_seconds` is the age of jobs that could run.** It kept its last value when the queues were empty, and counted jobs scheduled for later, blocked workflow steps and paused queues, so the
+  queue-age alerts fired with nothing wrong. `max_job_age_seconds` in the queue statistics (gRPC: `max_age_ms`) follows the same rule, except that a paused queue shows its age.
+- **Settings are read in any case, and one that means nothing stops the start.** `GRPC_TLS_ENABLED=True` left gRPC in clear text, `ENABLE_HSTS=True` sent no header, `EMAIL_SIGNUP_ENABLED=TRUE` switched the signup off, and a
+  misspelled `EMAIL_PROVIDER` or an unreadable `SMTP_PORT` was ignored without a word. Switches take `true`, `1`, `yes`, `on` and `false`, `0`, `no`, `off`; anything else ends the start with a message that names the setting.
+- **A release that adds a column to a table no longer breaks the servers still running the version before it.** Statements read `SELECT *` and `RETURNING *`, and Postgres refuses a prepared statement whose
+  result columns have changed. During a rolling upgrade every claim, job list and queue or schedule call of the old servers failed with a 500 until their connections were replaced, up to an hour, while
+  `/health/ready` stayed green. Every statement now names its columns. This helps from this version on: see "Upgrading several servers from 0.1.133 or older" in the deployment guide.
+- **Servers that start together no longer make each other fail.** On a release with a concurrent index build all but one could stop with `deadlock detected` and need a second start. They now take turns, also behind a
+  connection pooler in transaction mode, where the migration lock could stay behind.
+- **A server of an older version that starts during the upgrade no longer hangs both.** It waits for the migrations inside one statement, and an index build waits for every older statement: neither came up. The new server
+  now cancels that start, which stops with an error and works when it is repeated.
+- **Databases of releases before 0.1.61 can be upgraded.** Blank lines at the end of some migration files were removed after their release, so a newer server refused to start there with `migration ... was previously applied but
+  has been modified`. The start accepts the files as they were and corrects the stored checksums.
+- **A restart of the database or its pooler fails no request.** Every pooled connection it had closed was handed out once and answered a request with a `500`. A connection that was idle for a second is now tested
+  before it is used.
+
+### Removed
+
+- In the library, functions of `middleware::security` that nothing called (`content_length_middleware`, `is_safe_string`, `is_valid_queue_name`, `is_valid_org_id`, `is_valid_job_id`, `sanitize_string`, `CorsConfig`, `MAX_CONTENT_LENGTH`).
+- **Database objects that nothing used:** `process_due_schedules()`, `maintain_job_partitions()`, `archive_completed_jobs()`, `increment_job_completed()`, `increment_job_failed()`, the view `jobs_view`, and the table
+  `jobs_archive` when it is empty, and `cleanup_expired_jobs()`,
+  `cleanup_old_job_history()` and `cleanup_old_webhook_deliveries()`, which deleted without regard to the plan. In the library, the module `worker` and the parts of `QueueManager` that only it used.
+- **Messages on Redis channels that nothing read:** `org:{id}:queue:{name}`, `...:control`, `org:{id}:workflow:{id}`, `org:{id}:job:{id}` and `org:{id}:workers`. Workers never waited for them.
+  `WORKER_FALLBACK_POLL_INTERVAL_SECS` has no effect.
+
+### Deployment and guides
+
+- **Libraries and images are current:** all Rust crates within their compatible versions, the image is built with Rust 1.100 on Debian 13 (was 1.98 on Debian 12), PgBouncer 1.26.2 in the development compose file and the Kubernetes manifests.
+  Seven crates that nothing used are gone, and the security check runs without exceptions.
+- **The Kubernetes manifests start as shipped.** PgBouncer now listens on the port the Service and the probes use and serves the `spooled` database: the frozen `bitnamilegacy` image, which gets no security updates,
+  is replaced by `edoburu/pgbouncer`, with the same Secret keys. The development overlay waits for `dev-pgbouncer` and uses an image tag that exists. Every entry of the ConfigMap reaches the server
+  (the burst size, token lifetime, pool timeout and queue defaults were silently ignored). The production overlay no longer replaces the ingress host with a domain that is not ours.
+- **The Secret template no longer holds a JWT secret that production mode accepts.** `jwt-secret` is empty, and the server does not start until it is filled in. If you applied the old template value, set a new
+  secret: `openssl rand -hex 32`. Its host names are now those of the production overlay.
+- **Grafana and pgAdmin no longer get the password `admin`.** `docker-compose.prod.yml` has no default for `GRAFANA_PASSWORD` and `PGADMIN_PASSWORD`: a new Grafana or pgAdmin does not start until it is set.
+  An existing Grafana keeps the password it has; if that is `admin`, change it. pgAdmin now asks for a login; if an old `pgadmin_data` volume does not accept yours, remove the volume.
+- **`scripts/verify_backup.sh` fails on a damaged dump** (it reported success with all rows missing) **and removes its test database**, which is a full copy of the data, also when the database is not on the default
+  socket. It needs `psql` and `pg_restore`. `scripts/backup_database.sh` writes dumps that only their owner can read. The README has a section on backups.
+- **The bundled Grafana shows the "Spooled Overview" dashboard** when the compose file runs from a clone. The Docker health check follows `PORT`. `cloudflared` and pgAdmin are pinned to a version.
+- **`scripts/configure-cloudflare.sh` asks before it lowers the protection of a zone** (type its name; nothing changes otherwise) and no longer names our domain.
+- **Images and releases are published only for commits that CI passed**, also for a tag, a published release or a manual run: push the commit first, wait for CI, then push the tag. CI now checks every compose
+  file, every Kubernetes overlay and the shell scripts, builds the image of a pull request, and runs with read-only permissions.
+- **The load tests measure what they say:** `SCENARIO=enqueue_only` only enqueues, the k6 script sends bodies the API accepts and measures claims, a missed target no longer stops the baseline script
+  before its report, and `simple-load-test.sh` counts every request.
+- **The guides match the server and the SDKs.** The SDK samples compile and run (Node, Python, Go, PHP worker and client calls), as does the first worker of the examples guide. The GitHub issue example no longer
+  drops reopened issues and fails when the job is not accepted. Corrected: plan limits, the dead-letter and heartbeat shapes, PgBouncer settings and rate limits, runbook calls and variables that did not exist, gRPC ports.
+  Removed: OpenTelemetry instructions (the server never read those settings) and a table of "community SDKs" whose packages do not exist.
+- **`docs/openapi.yaml` describes what the server sends:** the answers of `POST /organizations`, `GET /workflows/{id}`, billing status and the admin routes, fields that can be `null`, missing fields, the slug
+  pattern, the dead-letter retry limit, the security scheme names, and `401`, `422` and `429`. Generated clients accept normal answers now.
+- **Removed:** `docker/docker-compose.yml`, which could no longer start and published databases with fixed passwords; the files only it used; `scripts/partition_maintenance.sh`, which maintained a table the server
+  does not use; and settings that nothing reads (`GITHUB_WEBHOOK_SECRET`, `STRIPE_WEBHOOK_SECRET`, `JSON_LOGS`, the `OTEL_*` variables).
+
 ---
 
 ## [0.1.133] - 2026-12-24

@@ -60,18 +60,6 @@ patches:
       kind: PodDisruptionBudget
       name: spooled-backend
   
-  # Production ingress with production hostname
-  - patch: |-
-      - op: replace
-        path: /spec/rules/0/host
-        value: api.spooled.io
-      - op: replace
-        path: /spec/tls/0/hosts/0
-        value: api.spooled.io
-    target:
-      kind: Ingress
-      name: spooled-backend
-  
   # Scale up PgBouncer for production
   - patch: |-
       - op: replace
@@ -121,7 +109,6 @@ configMapGenerator:
       # Logging
       - RUST_LOG=info,spooled_backend=info
       - RUST_ENV=production
-      - JSON_LOGS=true
 
       # namePrefix renames the PgBouncer service to prod-pgbouncer
       - PGBOUNCER_HOST=prod-pgbouncer
@@ -129,8 +116,8 @@ configMapGenerator:
       # Login-code email (required: the backend refuses to start with the
       # default "console" provider when RUST_ENV=production). resend, sendgrid
       # and postmark read EMAIL_API_KEY from the spooled-secrets key
-      # email-api-key; for smtp set SMTP_HOST/SMTP_PORT here and add
-      # SMTP_USERNAME/SMTP_PASSWORD to the Deployment.
+      # email-api-key; for smtp set SMTP_HOST/SMTP_PORT here and fill
+      # smtp-username/smtp-password in the Secret.
       - EMAIL_PROVIDER=resend
       - EMAIL_FROM_ADDRESS=noreply@example.com
 
@@ -154,10 +141,7 @@ configMapGenerator:
       
       # Security
       - ENABLE_HSTS=true
-      
-      # Tracing (set to your Jaeger/OTLP collector)
-      # - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger-collector.observability:4317
 
 images:
   - name: ghcr.io/spooled-cloud/spooled-backend
-    newTag: v0.1.133
+    newTag: v0.1.134

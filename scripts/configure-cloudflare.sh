@@ -1,9 +1,12 @@
 #!/bin/bash
-# Configure Cloudflare to allow high API usage without challenges
+# LOWERS the protection of a Cloudflare zone, so that API clients are not
+# challenged: security level "essentially_off", Browser Integrity Check off,
+# challenges remembered for a year. These are zone-wide: every host name of the
+# zone is affected. The script shows the zone and asks before it changes anything.
 #
 # For API Token (recommended):
 #   CLOUDFLARE_API_TOKEN - API token with Zone:Edit permissions
-#   CLOUDFLARE_ZONE_ID   - Zone ID for spooled.cloud
+#   CLOUDFLARE_ZONE_ID   - Zone ID of your domain
 #
 # For Global API Key (legacy):
 #   CLOUDFLARE_API_KEY   - Global API Key
@@ -44,11 +47,11 @@ fi
 
 if [ -z "$ZONE_ID" ]; then
     echo "Error: CLOUDFLARE_ZONE_ID not set"
-    echo "Get Zone ID: Dashboard → spooled.cloud → Overview → right sidebar"
+    echo "Get Zone ID: Dashboard → your domain → Overview → right sidebar"
     exit 1
 fi
 
-echo "=== Configuring Cloudflare for spooled.cloud ==="
+echo "=== Lowering the protection of a Cloudflare zone ==="
 echo "Auth Type: $AUTH_TYPE"
 echo "Zone ID: $ZONE_ID"
 echo ""
@@ -80,6 +83,17 @@ if [ "$(echo "$ZONE_INFO" | jq -r '.success')" != "true" ]; then
 fi
 ZONE_NAME=$(echo "$ZONE_INFO" | jq -r '.result.name')
 echo "✓ Zone: $ZONE_NAME"
+echo ""
+
+echo "This turns protection OFF for every host name of $ZONE_NAME."
+printf 'Type the zone name to continue: '
+ANSWER=""
+read -r ANSWER || true
+if [ "$ANSWER" != "$ZONE_NAME" ]; then
+    echo ""
+    echo "Nothing was changed."
+    exit 1
+fi
 echo ""
 
 # 1. Set Security Level to "essentially_off" (lowest)
@@ -170,9 +184,5 @@ echo "  Security Level: $(echo "$SETTINGS" | jq -r '.result[] | select(.id=="sec
 echo "  Browser Check: $(echo "$SETTINGS" | jq -r '.result[] | select(.id=="browser_check") | .value')"
 echo "  Challenge TTL: $(echo "$SETTINGS" | jq -r '.result[] | select(.id=="challenge_ttl") | .value')s"
 echo ""
-echo "If you're STILL getting blocked, it's likely:"
-echo "  1. Bot Fight Mode - Go to Security → Bots → Configure → Set all to 'Allow'"
-echo "  2. Under Attack Mode - Make sure it's OFF in Security → Settings"
-echo "  3. Custom WAF Rules - Check Security → WAF → Custom rules"
-echo ""
+echo "To restore protection, set Security Level and Browser Integrity Check back in the dashboard."
 echo "Direct link: https://dash.cloudflare.com/?zone=$ZONE_ID"

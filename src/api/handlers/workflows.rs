@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use tracing::{info, warn};
 
 use crate::{
+    announce::{ChangedJob, JobSource, NewJob, REASON_WORKFLOW_CANCELLED},
     api::{
+        handlers::jobs::{paged, split_page},
         middleware::{
             limits::{
                 check_job_limits, check_new_queue_limit_conn, check_payload_size,
@@ -25,16 +27,41 @@ use crate::{
         },
         AppState,
     },
+    db::repeat_on_conflict,
     error::{AppError, AppResult},
     models::{
-        AddDependenciesRequest, AddDependenciesResponse, ApiKeyContext, CreateWorkflowRequest,
-        CreateWorkflowResponse, DependencyInfo, Job, JobErrorResponse, JobWithDependencies,
-        Workflow, WorkflowDependencyResponse, WorkflowDetailResponse, WorkflowJobMapping,
-        WorkflowJobResponse, WorkflowProgress, WorkflowResponse, WorkflowStatus,
-        DEPENDENCY_CANCEL_REASONS,
+        columns, AddDependenciesRequest, AddDependenciesResponse, ApiKeyContext,
+        CreateWorkflowRequest, CreateWorkflowResponse, DependencyInfo, Job, JobErrorResponse,
+        JobWithDependencies, Workflow, WorkflowDependencyResponse, WorkflowDetailResponse,
+        WorkflowJobMapping, WorkflowJobResponse, WorkflowProgress, WorkflowResponse,
+        WorkflowStatus, DEPENDENCY_CANCEL_REASONS,
     },
     outgoing_webhooks::events,
 };
+
+/// Whether a key sees the workflow `w`; `$scope` is the parameter with its
+/// queues, NULL for all. It must be allowed every queue the workflow uses or has
+/// used, and one at least: without the last part every scoped key saw a workflow
+/// whose jobs were gone, and could cancel it.
+macro_rules! workflow_visible {
+    ($scope:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM jobs j WHERE j.workflow_id = w.id \
+                           AND NOT queue_in_key_scope(j.queue_name, ",
+            $scope,
+            "::TEXT[])) \
+             AND NOT EXISTS (SELECT 1 FROM workflow_lost_steps l WHERE l.workflow_id = w.id \
+                               AND NOT queue_in_key_scope(l.queue_name, ",
+            $scope,
+            "::TEXT[])) \
+             AND (",
+            $scope,
+            "::TEXT[] IS NULL \
+                  OR EXISTS (SELECT 1 FROM jobs j WHERE j.workflow_id = w.id) \
+                  OR EXISTS (SELECT 1 FROM workflow_lost_steps l WHERE l.workflow_id = w.id))"
+        )
+    };
+}
 
 async fn require_workflow_access<'e, E>(
     executor: E,
@@ -44,20 +71,11 @@ async fn require_workflow_access<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let visible: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM workflows w
-            WHERE w.id = $1
-              AND w.organization_id = $2
-              AND NOT EXISTS (
-                  SELECT 1 FROM jobs j
-                  WHERE j.workflow_id = w.id
-                    AND NOT queue_in_key_scope(j.queue_name, $3::TEXT[])
-              )
-        )
-        "#,
-    )
+    let visible: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM workflows w WHERE w.id = $1 AND w.organization_id = $2 AND ",
+        workflow_visible!("$3"),
+        ")"
+    ))
     .bind(workflow_id)
     .bind(&ctx.organization_id)
     .bind(ctx.queue_scope_filter())
@@ -71,62 +89,34 @@ where
     }
 }
 
-/// List workflows for organization
-///
+/// List workflows for organization, newest first. The `X-Has-More` header says
+/// whether another page follows.
 pub async fn list(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     Query(query): Query<ListWorkflowsQuery>,
-) -> AppResult<Json<Vec<WorkflowResponse>>> {
-    // Use bounded limit
+) -> AppResult<impl IntoResponse> {
+    let status = query.status_filter()?;
     let limit = query.safe_limit();
     let offset = query.offset.unwrap_or(0).max(0);
 
-    // Use validated status
-    let workflows: Vec<Workflow> = if let Some(status) = query.safe_status() {
-        sqlx::query_as(
-            r#"
-            SELECT * FROM workflows
-            WHERE organization_id = $1 AND status = $2
-              AND NOT EXISTS (
-                  SELECT 1 FROM jobs j
-                  WHERE j.workflow_id = workflows.id
-                    AND NOT queue_in_key_scope(j.queue_name, $5::TEXT[])
-              )
-            ORDER BY created_at DESC
-            LIMIT $3 OFFSET $4
-            "#,
-        )
-        .bind(&ctx.organization_id)
-        .bind(status)
-        .bind(limit)
-        .bind(offset)
-        .bind(ctx.queue_scope_filter())
-        .fetch_all(state.db.pool())
-        .await?
-    } else {
-        sqlx::query_as(
-            r#"
-            SELECT * FROM workflows
-            WHERE organization_id = $1
-              AND NOT EXISTS (
-                  SELECT 1 FROM jobs j
-                  WHERE j.workflow_id = workflows.id
-                    AND NOT queue_in_key_scope(j.queue_name, $4::TEXT[])
-              )
-            ORDER BY created_at DESC
-            LIMIT $2 OFFSET $3
-            "#,
-        )
-        .bind(&ctx.organization_id)
-        .bind(limit)
-        .bind(offset)
-        .bind(ctx.queue_scope_filter())
-        .fetch_all(state.db.pool())
-        .await?
-    };
-
-    Ok(Json(workflows.into_iter().map(|w| w.into()).collect()))
+    let workflows: Vec<Workflow> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows w WHERE w.organization_id = $1 AND ($2::TEXT IS NULL OR w.status = $2) AND ",
+        workflow_visible!("$5"),
+        " ORDER BY w.created_at DESC, w.id DESC LIMIT $3 OFFSET $4"
+    ))
+    .bind(&ctx.organization_id)
+    .bind(status)
+    .bind(limit + 1)
+    .bind(offset)
+    .bind(ctx.queue_scope_filter())
+    .fetch_all(state.db.pool())
+    .await?;
+    let (workflows, has_more) = split_page(workflows, limit);
+    let workflows: Vec<WorkflowResponse> = workflows.into_iter().map(Into::into).collect();
+    Ok(paged(workflows, has_more))
 }
 
 /// Get a single workflow with jobs and dependencies
@@ -139,22 +129,27 @@ pub async fn get(
     require_workflow_access(state.db.pool(), &ctx, &workflow_id).await?;
 
     // Fetch the workflow
-    let workflow: Workflow =
-        sqlx::query_as("SELECT * FROM workflows WHERE id = $1 AND organization_id = $2")
-            .bind(&workflow_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
+    let workflow: Workflow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&workflow_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
 
     // Fetch all jobs belonging to this workflow
-    let jobs: Vec<Job> = sqlx::query_as(
+    let jobs: Vec<Job> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(jobs),
         r#"
-        SELECT * FROM jobs
+        FROM jobs
         WHERE workflow_id = $1 AND organization_id = $2
-        ORDER BY workflow_step ASC, created_at ASC
-        "#,
-    )
+        ORDER BY workflow_step ASC, created_at ASC, id ASC
+        "#
+    ))
     .bind(&workflow_id)
     .bind(&ctx.organization_id)
     .fetch_all(state.db.pool())
@@ -193,6 +188,22 @@ pub async fn get(
             "failed" | "deadletter" => failed += 1,
             "cancelled" => cancelled += 1,
             _ => pending += 1,
+        }
+    }
+
+    // Steps that were deleted are not listed any more, but they still count.
+    let lost: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT outcome, COUNT(*) FROM workflow_lost_steps WHERE workflow_id = $1 GROUP BY outcome",
+    )
+    .bind(&workflow_id)
+    .fetch_all(state.db.pool())
+    .await?;
+    for (outcome, steps) in lost {
+        let steps = steps as i32;
+        match outcome.as_str() {
+            "completed" => completed += steps,
+            "failed" => failed += steps,
+            _ => cancelled += steps,
         }
     }
 
@@ -654,47 +665,18 @@ pub async fn create(
     // (The daily job counter was already charged by the reservation above — a
     // post-commit increment here could only re-add what is already counted.)
 
-    // Notify Redis about new workflow and pending jobs
-    if let Some(ref cache) = state.cache {
-        // Notify workflow channel
-        let _ = cache
-            .publish(
-                &format!("org:{}:workflow:{}", ctx.organization_id, workflow_id),
-                "created",
-            )
-            .await;
-
-        // Notify queue channels for jobs without dependencies (ready to run)
-        let queues_with_ready_jobs: std::collections::HashSet<&str> = request
-            .jobs
-            .iter()
-            .filter(|j| j.depends_on.is_empty())
-            .map(|j| j.queue_name.as_str())
-            .collect();
-
-        for queue_name in queues_with_ready_jobs {
-            let _ = cache
-                .publish(
-                    &format!("org:{}:queue:{}", ctx.organization_id, queue_name),
-                    "workflow_job_ready",
-                )
-                .await;
-        }
-    }
-
+    let announce = state.announcer();
     for job_def in &request.jobs {
         if let Some(job_id) = job_mappings.get(&job_def.key) {
-            state.outgoing_webhooks.spawn_dispatch(
-                ctx.organization_id.clone(),
-                "job.created".to_string(),
-                job_id.clone(),
-                serde_json::json!({
-                    "job_id": job_id,
-                    "queue_name": job_def.queue_name,
-                    "priority": job_def.priority,
-                    "status": "pending",
-                    "workflow_id": workflow_id,
-                }),
+            announce.job_created(
+                &ctx.organization_id,
+                NewJob {
+                    id: job_id,
+                    queue_name: &job_def.queue_name,
+                    priority: job_def.priority,
+                    status: "pending",
+                },
+                JobSource::Workflow(&workflow_id),
             );
         }
     }
@@ -706,20 +688,18 @@ pub async fn create(
     }))
 }
 
-/// Retry failed jobs in a workflow
-///
-/// Resets all failed/deadletter jobs back to pending and resumes the workflow.
-pub async fn retry(
-    State(state): State<AppState>,
-    Extension(ctx): Extension<ApiKeyContext>,
-    Path(workflow_id): Path<String>,
-) -> AppResult<Json<WorkflowResponse>> {
+/// The transaction of [`retry`]: the steps it reset.
+async fn retry_in_transaction(
+    state: &AppState,
+    ctx: &ApiKeyContext,
+    workflow_id: &str,
+) -> AppResult<Vec<ChangedJob>> {
     // Reset the jobs AND flip the workflow back to running in ONE transaction:
     // previously these were separate statements, so when the (buggy) workflow
     // UPDATE failed the jobs were already reset to pending while the workflow
     // stayed 'failed' — a divergent state the reset jobs could never recover from.
     let mut tx = state.db.pool().begin().await?;
-    require_workflow_access(&mut *tx, &ctx, &workflow_id).await?;
+    require_workflow_access(&mut *tx, ctx, workflow_id).await?;
 
     // The max_workflows cap counts pending/running workflows only, so flipping a
     // failed workflow back to running takes a slot just like create does and pays
@@ -732,13 +712,16 @@ pub async fn retry(
     // first commits, then observes status='running' and is rejected — instead of both
     // reading 'failed' outside the tx (TOCTOU) and double-resetting the jobs. An early
     // Err return below drops the tx, rolling back with no changes applied.
-    let workflow: Workflow =
-        sqlx::query_as("SELECT * FROM workflows WHERE id = $1 AND organization_id = $2 FOR UPDATE")
-            .bind(&workflow_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
+    let workflow: Workflow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows WHERE id = $1 AND organization_id = $2 FOR UPDATE"
+    ))
+    .bind(workflow_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
 
     // Only allow retry on failed workflows
     if workflow.status_enum() != crate::models::WorkflowStatus::Failed {
@@ -767,7 +750,7 @@ pub async fn retry(
     // runnable immediately (TRUE).
     // RETURNING carries each job's status before the reset (from the FROM
     // list, read in the same statement) for its job.retried event.
-    let retried: Vec<(String, String, String)> = sqlx::query_as(
+    let retried: Vec<ChangedJob> = sqlx::query_as(
         r#"
         UPDATE jobs
         SET status = 'pending',
@@ -795,16 +778,14 @@ pub async fn retry(
               jobs.status IN ('failed', 'deadletter')
               OR (jobs.status = 'cancelled' AND jobs.last_error = ANY($3))
           )
-        RETURNING jobs.id, jobs.queue_name, prev.status
+        RETURNING jobs.id, jobs.queue_name, jobs.workflow_id, prev.status AS old_status
         "#,
     )
-    .bind(&workflow_id)
+    .bind(workflow_id)
     .bind(&ctx.organization_id)
     .bind(DEPENDENCY_CANCEL_REASONS)
     .fetch_all(&mut *tx)
     .await?;
-
-    let jobs_retried = retried.len() as u64;
 
     // Nothing to run again: the failed steps were deleted (DLQ purge, queue
     // delete, DELETE /jobs/{id}), and the delete trigger gave their
@@ -817,7 +798,13 @@ pub async fn retry(
         ));
     }
 
-    let retried_ids: Vec<String> = retried.iter().map(|(id, _, _)| id.clone()).collect();
+    let retried_ids: Vec<String> = retried.iter().map(|job| job.id.clone()).collect();
+    // The jobs are live again: their copies go, as with every other retry.
+    sqlx::query("DELETE FROM dead_letter_queue WHERE job_id = ANY($1) AND organization_id = $2")
+        .bind(&retried_ids)
+        .bind(&ctx.organization_id)
+        .execute(&mut *tx)
+        .await?;
     crate::queue::record_job_events(
         &mut tx,
         &retried_ids,
@@ -826,42 +813,22 @@ pub async fn retry(
     )
     .await?;
 
-    // Update workflow status back to running. NOTE: the workflows table has no
-    // `updated_at` column — referencing it here raised 42703 (undefined_column)
-    // and 500'd every retry. Only touch columns that exist (cancel() is the model).
+    // Back to running, with the steps as they are now. NOTE: the workflows table
+    // has no `updated_at` column.
     sqlx::query(
         r#"
         UPDATE workflows
         SET status = 'running',
-            completed_at = NULL
+            completed_at = NULL,
+            completed_jobs = (SELECT completed FROM workflow_step_counts(workflows.id)),
+            failed_jobs = (SELECT failed FROM workflow_step_counts(workflows.id))
         WHERE id = $1 AND organization_id = $2
         "#,
     )
-    .bind(&workflow_id)
+    .bind(workflow_id)
     .bind(&ctx.organization_id)
     .execute(&mut *tx)
     .await?;
-
-    // Recalculate completed/failed job counts
-    let (completed_count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE workflow_id = $1 AND status = 'completed'")
-            .bind(&workflow_id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-    let (failed_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE workflow_id = $1 AND status IN ('failed', 'deadletter')",
-    )
-    .bind(&workflow_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    sqlx::query("UPDATE workflows SET completed_jobs = $1, failed_jobs = $2 WHERE id = $3")
-        .bind(completed_count as i32)
-        .bind(failed_count as i32)
-        .bind(&workflow_id)
-        .execute(&mut *tx)
-        .await?;
 
     // All steps come back or none: at the active-jobs cap the workflow stays
     // failed and can be retried later.
@@ -872,6 +839,22 @@ pub async fn retry(
     )
     .await?;
     tx.commit().await?;
+    Ok(retried)
+}
+
+/// Retry failed jobs in a workflow
+///
+/// Resets all failed/deadletter jobs back to pending and resumes the workflow.
+pub async fn retry(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<ApiKeyContext>,
+    Path(workflow_id): Path<String>,
+) -> AppResult<Json<WorkflowResponse>> {
+    let retried = repeat_on_conflict("workflow retry", || {
+        retry_in_transaction(&state, &ctx, &workflow_id)
+    })
+    .await?;
+    let jobs_retried = retried.len() as u64;
 
     info!(
         workflow_id = %workflow_id,
@@ -880,61 +863,29 @@ pub async fn retry(
         "Retried workflow"
     );
 
-    for (job_id, queue_name, old_status) in &retried {
-        state.outgoing_webhooks.spawn_dispatch(
-            ctx.organization_id.clone(),
-            events::JOB_RETRIED.to_string(),
-            job_id.clone(),
-            events::job_retried_payload(
-                job_id,
-                queue_name,
-                old_status,
-                events::RETRY_SOURCE_WORKFLOW,
-                Some(&workflow_id),
-            ),
+    state.metrics.jobs_retried.inc_by(jobs_retried);
+    state.metrics.jobs_pending.add(jobs_retried as i64);
+    let announce = state.announcer();
+    for job in &retried {
+        announce.job_retried(
+            &ctx.organization_id,
+            job,
+            "pending",
+            events::RETRY_SOURCE_WORKFLOW,
         );
     }
 
-    // Notify Redis that workflow was retried
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:workflow:{}", ctx.organization_id, workflow_id),
-                "retried",
-            )
-            .await;
-
-        // Also notify queue channels that jobs are ready
-        let queues: Vec<(String,)> = sqlx::query_as(
-            r#"
-            SELECT DISTINCT queue_name
-            FROM jobs
-            WHERE workflow_id = $1 AND status = 'pending' AND dependencies_met = TRUE
-            "#,
-        )
-        .bind(&workflow_id)
-        .fetch_all(state.db.pool())
-        .await
-        .unwrap_or_default();
-
-        for (queue_name,) in queues {
-            let _ = cache
-                .publish(
-                    &format!("org:{}:queue:{}", ctx.organization_id, queue_name),
-                    "workflow_job_ready",
-                )
-                .await;
-        }
-    }
-
     // Fetch and return the updated workflow
-    let workflow: Workflow =
-        sqlx::query_as("SELECT * FROM workflows WHERE id = $1 AND organization_id = $2")
-            .bind(&workflow_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(state.db.pool())
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
+    let workflow: Workflow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&workflow_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
 
     Ok(Json(workflow.into()))
 }
@@ -951,7 +902,7 @@ pub async fn cancel(
     // one side of such a cycle. The whole cancel is one transaction, so it can
     // run again.
     let mut attempt = 0;
-    let workflow = loop {
+    let (workflow, cancelled) = loop {
         attempt += 1;
         match cancel_workflow_once(&state, &ctx, &workflow_id).await {
             Err(AppError::Database(e)) if attempt < 3 && crate::db::is_conflict(&e) => {
@@ -963,26 +914,21 @@ pub async fn cancel(
 
     info!(workflow_id = %workflow_id, org_id = %ctx.organization_id, "Cancelled workflow");
 
-    // Notify Redis that workflow was cancelled
-    if let Some(ref cache) = state.cache {
-        let _ = cache
-            .publish(
-                &format!("org:{}:workflow:{}", ctx.organization_id, workflow_id),
-                "cancelled",
-            )
-            .await;
+    let announce = state.announcer();
+    for job in &cancelled {
+        announce.job_cancelled(&ctx.organization_id, job, Some(REASON_WORKFLOW_CANCELLED));
     }
 
     Ok(Json(workflow.into()))
 }
 
 /// One attempt of [`cancel`]: lock, check, cancel and read back in a single
-/// transaction.
+/// transaction. Returns the steps it cancelled as well.
 async fn cancel_workflow_once(
     state: &AppState,
     ctx: &ApiKeyContext,
     workflow_id: &str,
-) -> AppResult<Workflow> {
+) -> AppResult<(Workflow, Vec<ChangedJob>)> {
     let workflow_id = workflow_id.to_string();
     let mut tx = state.db.pool().begin().await?;
     require_workflow_access(&mut *tx, ctx, &workflow_id).await?;
@@ -991,9 +937,9 @@ async fn cancel_workflow_once(
     // step that completes takes its dependents and the workflow. The other way
     // round a cancel and a completion waited for each other, and Postgres
     // stopped the completion: the worker got a 500 for finished work.
-    sqlx::query(
+    let waiting: HashMap<String, String> = sqlx::query_as(
         r#"
-        SELECT 1 FROM jobs
+        SELECT id, status FROM jobs
         WHERE workflow_id = $1 AND organization_id = $2 AND status IN ('pending', 'scheduled')
         ORDER BY id
         FOR NO KEY UPDATE
@@ -1001,8 +947,10 @@ async fn cancel_workflow_once(
     )
     .bind(&workflow_id)
     .bind(&ctx.organization_id)
-    .execute(&mut *tx)
-    .await?;
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
 
     // Lock the workflow row so cancellation serializes with retry and other workflow
     // state transitions. All workflow/job changes below commit or roll back together.
@@ -1041,37 +989,55 @@ async fn cancel_workflow_once(
     .await?;
 
     // Cancel only pending/scheduled jobs belonging to this organization's workflow.
-    let cancelled: Vec<String> = sqlx::query_scalar(
+    let cancelled: Vec<(String, String)> = sqlx::query_as(
         r#"
         UPDATE jobs
         SET status = 'cancelled', completed_at = NOW(), updated_at = NOW()
         WHERE workflow_id = $1 AND organization_id = $2 AND status IN ('pending', 'scheduled')
-        RETURNING id
+        RETURNING id, queue_name
         "#,
     )
     .bind(&workflow_id)
     .bind(&ctx.organization_id)
     .fetch_all(&mut *tx)
     .await?;
+    let cancelled_ids: Vec<String> = cancelled.iter().map(|(id, _)| id.clone()).collect();
     crate::queue::record_job_events(
         &mut tx,
-        &cancelled,
+        &cancelled_ids,
         "cancelled",
         serde_json::json!({ "source": "workflow_cancel" }),
     )
     .await?;
 
     // Fetch the response inside the transaction so it reflects the committed state.
-    let workflow: Workflow =
-        sqlx::query_as("SELECT * FROM workflows WHERE id = $1 AND organization_id = $2")
-            .bind(&workflow_id)
-            .bind(&ctx.organization_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
+    let workflow: Workflow = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workflows),
+        " FROM workflows WHERE id = $1 AND organization_id = $2"
+    ))
+    .bind(&workflow_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Workflow {} not found", workflow_id)))?;
 
     tx.commit().await?;
-    Ok(workflow)
+    let cancelled = cancelled
+        .into_iter()
+        .map(|(id, queue_name)| ChangedJob {
+            // A step that came back to `pending` after the lock was taken is not
+            // in the list.
+            old_status: waiting
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "pending".to_string()),
+            id,
+            queue_name,
+            workflow_id: Some(workflow_id.clone()),
+        })
+        .collect();
+    Ok((workflow, cancelled))
 }
 
 /// Get job dependencies
@@ -1161,6 +1127,19 @@ pub async fn add_dependencies(
     Path(job_id): Path<String>,
     ValidatedJson(request): ValidatedJson<AddDependenciesRequest>,
 ) -> AppResult<Json<AddDependenciesResponse>> {
+    let added = repeat_on_conflict("add dependencies", || {
+        add_dependencies_in_transaction(&state, &ctx, &job_id, &request)
+    });
+    Ok(Json(added.await?))
+}
+
+/// The transaction of [`add_dependencies`].
+async fn add_dependencies_in_transaction(
+    state: &AppState,
+    ctx: &ApiKeyContext,
+    job_id: &str,
+    request: &AddDependenciesRequest,
+) -> AppResult<AddDependenciesResponse> {
     // Serialize dependency-graph mutations per org in a transaction guarded by an
     // advisory lock. would_create_cycle + the edge INSERT were separate statements, so
     // two concurrent calls (A->B and B->A) could each pass the cycle check before either
@@ -1178,7 +1157,7 @@ pub async fn add_dependencies(
     let target_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = $1 AND organization_id = $2 AND queue_in_key_scope(queue_name, $3::TEXT[]))",
     )
-    .bind(&job_id)
+    .bind(job_id)
     .bind(&ctx.organization_id)
     .bind(ctx.queue_scope_filter())
     .fetch_one(&mut *tx)
@@ -1210,32 +1189,18 @@ pub async fn add_dependencies(
     // enough: all new edges leave `job_id`, so none of them can be part of a path
     // back into it.
     for dep_job_id in &request.depends_on {
-        if dep_job_id == &job_id {
+        if dep_job_id == job_id {
             return Err(AppError::BadRequest(
                 "A job cannot depend on itself".to_string(),
             ));
         }
-        if would_create_cycle(&mut *tx, &job_id, dep_job_id).await? {
+        if would_create_cycle(&mut *tx, job_id, dep_job_id).await? {
             return Err(AppError::BadRequest(format!(
                 "Depending on job {} would create a circular dependency",
                 dep_job_id
             )));
         }
     }
-
-    // Omitting the mode keeps the job's own, rather than defaulting to `all`.
-    let mode = match &request.dependency_mode {
-        Some(mode) => mode.to_string(),
-        None => {
-            sqlx::query_scalar(
-                "SELECT COALESCE(dependency_mode, 'all') FROM jobs WHERE id = $1 AND organization_id = $2",
-            )
-            .bind(&job_id)
-            .bind(&ctx.organization_id)
-            .fetch_one(&mut *tx)
-            .await?
-        }
-    };
 
     // Hold the dependencies still until commit. A dependency completing
     // concurrently otherwise left the job gated for ever: its completion
@@ -1244,13 +1209,44 @@ pub async fn add_dependencies(
     // status change to commit (the recompute is a later statement, so it sees
     // it) and makes a later one wait for this commit (its trigger then sees
     // the edge). Locked in id order so two calls cannot deadlock each other.
-    sqlx::query(
-        "SELECT 1 FROM jobs WHERE id = ANY($1) AND organization_id = $2 ORDER BY id FOR SHARE",
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE id = ANY($1) AND organization_id = $2 ORDER BY id FOR SHARE",
     )
     .bind(&request.depends_on)
     .bind(&ctx.organization_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    // Deleted since the check above.
+    if let Some(gone) = request.depends_on.iter().find(|id| !held.contains(id)) {
+        return Err(AppError::NotFound(format!(
+            "Dependency job {gone} not found in your organization"
+        )));
+    }
+
+    // Then the job itself, in the order in which a completion locks them. One that
+    // a worker has already, or that has ended, does not wait any more: the answer
+    // was a 200 with `dependencies_met: false` while it ran.
+    let job: Option<(String, String)> = sqlx::query_as(
+        "SELECT status, COALESCE(dependency_mode, 'all') FROM jobs \
+         WHERE id = $1 AND organization_id = $2 FOR NO KEY UPDATE",
+    )
+    .bind(job_id)
+    .bind(&ctx.organization_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((status, stored_mode)) = job else {
+        return Err(AppError::NotFound(format!("Job {} not found", job_id)));
+    };
+    if !matches!(status.as_str(), "pending" | "scheduled") {
+        return Err(AppError::Conflict(format!(
+            "Job is already {status}; only a pending or scheduled job can wait for others"
+        )));
+    }
+    // Omitting the mode keeps the job's own, rather than defaulting to `all`.
+    let mode = match &request.dependency_mode {
+        Some(mode) => mode.to_string(),
+        None => stored_mode,
+    };
 
     // Add dependencies
     let mut added = 0;
@@ -1262,7 +1258,7 @@ pub async fn add_dependencies(
             ON CONFLICT (job_id, depends_on_job_id) DO NOTHING
             "#,
         )
-        .bind(&job_id)
+        .bind(job_id)
         .bind(dep_job_id)
         .bind(&mode)
         .execute(&mut *tx)
@@ -1275,7 +1271,7 @@ pub async fn add_dependencies(
         // SECURITY: Include organization_id for defense-in-depth
         sqlx::query("UPDATE jobs SET dependency_mode = $1 WHERE id = $2 AND organization_id = $3")
             .bind(&mode)
-            .bind(&job_id)
+            .bind(job_id)
             .bind(&ctx.organization_id)
             .execute(&mut *tx)
             .await?;
@@ -1283,13 +1279,13 @@ pub async fn add_dependencies(
         // Check if dependencies are met. Fail closed: a decode/SQL error must not
         // mark the job runnable (unwrap_or(true) would enqueue it with unmet deps).
         let met: bool = sqlx::query_scalar("SELECT check_job_dependencies_met($1)")
-            .bind(&job_id)
+            .bind(job_id)
             .fetch_one(&mut *tx)
             .await?;
 
         sqlx::query("UPDATE jobs SET dependencies_met = $1 WHERE id = $2 AND organization_id = $3")
             .bind(met)
-            .bind(&job_id)
+            .bind(job_id)
             .bind(&ctx.organization_id)
             .execute(&mut *tx)
             .await?;
@@ -1300,7 +1296,7 @@ pub async fn add_dependencies(
         sqlx::query_scalar(
             "SELECT COALESCE(dependencies_met, TRUE) FROM jobs WHERE id = $1 AND organization_id = $2",
         )
-        .bind(&job_id)
+        .bind(job_id)
         .bind(&ctx.organization_id)
         .fetch_one(&mut *tx)
         .await?
@@ -1308,10 +1304,10 @@ pub async fn add_dependencies(
 
     tx.commit().await?;
 
-    Ok(Json(AddDependenciesResponse {
+    Ok(AddDependenciesResponse {
         dependencies_added: added,
         dependencies_met,
-    }))
+    })
 }
 
 /// Valid workflow statuses for filtering
@@ -1331,16 +1327,20 @@ pub struct ListWorkflowsQuery {
 }
 
 impl ListWorkflowsQuery {
-    /// Validate and return safe status
-    pub fn safe_status(&self) -> Option<&str> {
-        self.status.as_ref().and_then(|s| {
-            if VALID_WORKFLOW_STATUSES.contains(&s.as_str()) {
-                Some(s.as_str())
-            } else {
-                tracing::warn!(status = %s, "Invalid workflow status filter ignored");
-                None
-            }
-        })
+    /// The status to filter by; blank is none. An unknown one was ignored, and the
+    /// answer was the whole list.
+    pub fn status_filter(&self) -> AppResult<Option<&str>> {
+        let status = self.status.as_deref().map(str::trim).unwrap_or_default();
+        if status.is_empty() {
+            return Ok(None);
+        }
+        if !VALID_WORKFLOW_STATUSES.contains(&status) {
+            return Err(AppError::Validation(format!(
+                "Unknown workflow status '{status}'; use one of {}",
+                VALID_WORKFLOW_STATUSES.join(", ")
+            )));
+        }
+        Ok(Some(status))
     }
 
     /// Return bounded limit

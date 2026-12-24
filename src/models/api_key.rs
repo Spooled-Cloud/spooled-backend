@@ -381,12 +381,13 @@ pub struct UpdateApiKeyRequest {
     pub queues: Option<Vec<String>>,
 
     /// Per-key cap in requests per minute; can only lower the plan's limit
-    #[validate(range(
-        min = 1,
-        max = 10000,
-        message = "Rate limit must be between 1 and 10000"
-    ))]
-    pub rate_limit: Option<i32>,
+    /// (omit to keep the current one; null removes it)
+    #[serde(default, deserialize_with = "crate::models::double_option")]
+    pub rate_limit: Option<Option<i32>>,
+
+    /// Expiration timestamp (omit to keep the current one; null removes it)
+    #[serde(default, deserialize_with = "crate::models::double_option")]
+    pub expires_at: Option<Option<DateTime<Utc>>>,
 
     /// Whether the key is active
     pub is_active: Option<bool>,
@@ -395,6 +396,30 @@ pub struct UpdateApiKeyRequest {
     #[serde(default)]
     #[validate(custom(function = "reject_permissions"))]
     pub permissions: Option<serde_json::Value>,
+}
+
+impl UpdateApiKeyRequest {
+    /// The rules of [`CreateApiKeyRequest`] for the two fields that `null`
+    /// clears, which the `validator` derive cannot see into.
+    pub fn check_clearable_fields(&self) -> Result<(), validator::ValidationError> {
+        check_key_limits(self.rate_limit.flatten(), self.expires_at.flatten())
+    }
+}
+
+/// The rules of [`CreateApiKeyRequest`] for a rate limit and an expiry that did
+/// not come in that request.
+pub fn check_key_limits(
+    rate_limit: Option<i32>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<(), validator::ValidationError> {
+    if rate_limit.is_some_and(|limit| !(1..=10000).contains(&limit)) {
+        return Err(validator::ValidationError::new("range")
+            .with_message("Rate limit must be between 1 and 10000".into()));
+    }
+    match &expires_at {
+        Some(expires_at) => validate_expires_at(expires_at),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -636,6 +661,7 @@ mod tests {
             name: Some("Updated Name".to_string()),
             queues: None,
             rate_limit: None,
+            expires_at: None,
             is_active: Some(false),
             permissions: None,
         };

@@ -127,8 +127,11 @@ pub struct OutgoingWebhook {
     pub failure_count: i32,
     /// Last time webhook was triggered
     pub last_triggered_at: Option<DateTime<Utc>>,
-    /// Status of last delivery ('success' or 'failed')
+    /// Outcome of the last attempt (`success`, `failed`), or `auto_disabled`
     pub last_status: Option<String>,
+    /// Why the server switched the webhook off; null unless it did
+    #[sqlx(default)]
+    pub disabled_reason: Option<String>,
     /// Creation timestamp
     pub created_at: DateTime<Utc>,
     /// Last update timestamp
@@ -148,6 +151,7 @@ pub struct OutgoingWebhookSummary {
     pub failure_count: i32,
     pub last_triggered_at: Option<DateTime<Utc>>,
     pub last_status: Option<String>,
+    pub disabled_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -165,6 +169,7 @@ impl From<OutgoingWebhook> for OutgoingWebhookSummary {
             failure_count: w.failure_count,
             last_triggered_at: w.last_triggered_at,
             last_status: w.last_status,
+            disabled_reason: w.disabled_reason,
             created_at: w.created_at,
             updated_at: w.updated_at,
         }
@@ -210,6 +215,7 @@ pub struct UpdateOutgoingWebhookRequest {
     #[validate(length(min = 1, max = 2048, message = "URL must be 1-2048 characters"))]
     pub url: Option<String>,
     /// Event types to subscribe to
+    #[validate(length(min = 1, message = "At least one event type is required"))]
     pub events: Option<Vec<String>>,
     /// Optional secret for HMAC signing.
     ///
@@ -238,7 +244,8 @@ impl UpdateOutgoingWebhookRequest {
     /// cannot reach. Call this alongside `validate()`.
     pub fn validate_secret(&self) -> Result<(), String> {
         if let Some(Some(secret)) = &self.secret {
-            if secret.len() > MAX_WEBHOOK_SECRET_LEN {
+            // Characters, as when a webhook is created.
+            if secret.chars().count() > MAX_WEBHOOK_SECRET_LEN {
                 return Err(format!(
                     "Secret must be at most {} characters",
                     MAX_WEBHOOK_SECRET_LEN
@@ -283,6 +290,9 @@ pub struct OutgoingWebhookDelivery {
     pub error: Option<String>,
     /// Number of delivery attempts
     pub attempts: i32,
+    /// When the server sends it (again); null when it will not by itself
+    #[sqlx(default)]
+    pub next_attempt_at: Option<DateTime<Utc>>,
     /// Creation timestamp
     pub created_at: DateTime<Utc>,
     /// Successful delivery timestamp
@@ -615,6 +625,7 @@ mod tests {
             failure_count: 0,
             last_triggered_at: None,
             last_status: None,
+            disabled_reason: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

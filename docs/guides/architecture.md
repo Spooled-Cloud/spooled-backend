@@ -123,7 +123,7 @@ Core job queue logic with guaranteed delivery.
 5. Return job to worker
 ```
 
-### 3. Worker Manager (`src/worker/`)
+### 3. Worker registry (`src/api/handlers/workers.rs`, `src/grpc/services/worker_service.rs`)
 
 Manages worker lifecycle and job distribution.
 
@@ -151,13 +151,14 @@ Background task runner for maintenance operations.
 
 | Task | Interval | Purpose |
 |------|----------|---------|
-| Activate scheduled jobs | 5s | Move scheduled→pending |
-| Process cron schedules | 10s | Create jobs from cron |
+| Activate scheduled jobs | 1s | Move scheduled→pending, in batches. A claim also takes a due job itself when no other job waits in the queue |
+| Process cron schedules | 1s | Create jobs from cron, until nothing is due: one schedule of every organization in turn, four side by side. Beside the other tasks, as is the update of the metrics |
 | Recover expired leases | 10s | Handle worker failures; jobs out of retries are dead-lettered and announced (`job.failed` webhook, realtime events) |
 | Update metrics | 15s | Refresh Prometheus gauges |
 | Update job dependencies | 10s | Unblock child jobs when parents complete |
 | Cleanup stale workers | 5m | Mark offline workers; dead-letter their exhausted jobs (announced like a reported failure) |
-| Data retention | 5m | Delete old jobs (including failed and dead-lettered ones), DLQ entries, workflows, schedule runs, history and workers offline for over 7 days, in bounded batches |
+| Data retention | 5m | Delete old jobs (including failed and dead-lettered ones), DLQ entries, workflows, schedule runs, history and workers offline for over 7 days, in bounded batches, beside the other tasks |
+| Unfinished deletions | 30s | Carry on with the deletion of a large queue or organization whose server stopped |
 
 ### 5. Webhook Handler (`src/webhook/`)
 
@@ -198,6 +199,7 @@ service QueueService {
   rpc Complete(CompleteRequest) returns (CompleteResponse);
   rpc Fail(FailRequest) returns (FailResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
   rpc GetJob(GetJobRequest) returns (GetJobResponse);
   rpc GetQueueStats(GetQueueStatsRequest) returns (GetQueueStatsResponse);
   
@@ -278,6 +280,11 @@ Jobs can have parent-child dependencies. Child jobs are blocked until their pare
 │   Change   │                                    │   Event    │
 └────────────┘                                    └────────────┘
 ```
+
+Every change of a job or a worker goes through one place (`src/announce.rs`), whether REST, gRPC, the
+scheduler or a workflow made it. It hands the realtime event to Redis, on the channel
+`org:{organization}:events`, and the matching event to the outgoing webhooks. Realtime events are not
+stored: a client that is not connected misses them.
 
 ---
 
@@ -424,7 +431,7 @@ in time).
 │   (API Keys, JWT, bcrypt hashing)      │
 ├─────────────────────────────────────────┤
 │        4. Authorization                 │
-│   (Row-Level Security, Queue ACLs)     │
+│   (organization_id filter, Queue ACLs) │
 ├─────────────────────────────────────────┤
 │        5. Input Validation              │
 │   (Schema validation, Sanitization)    │
@@ -538,15 +545,8 @@ for `jobs` would break idempotency (see the warning under "Queue Partitioning" i
 
 ## Performance Characteristics
 
-### Benchmarks (Reference)
-
-| Operation | P50 | P95 | P99 |
-|-----------|-----|-----|-----|
-| Health Check | 1ms | 5ms | 10ms |
-| Job Enqueue | 5ms | 20ms | 50ms |
-| Job Dequeue | 10ms | 30ms | 100ms |
-| Job Complete | 5ms | 15ms | 30ms |
-| List Jobs (100) | 20ms | 50ms | 100ms |
+There are no published benchmark figures. Throughput and latency depend on your database, its disk and the
+network between them: measure with your own workload (`loadtest/` holds scripts for it).
 
 ### Capacity Planning
 
@@ -556,17 +556,6 @@ for `jobs` would break idempotency (see the warning under "Queue Partitioning" i
 | PostgreSQL | 1 primary | 1 primary + 2 read | Cluster |
 | Redis | 1 node | Sentinel | Cluster |
 | PgBouncer | 1 | 2 | 4 |
-
----
-
-## Key Performance Highlights
-
-| Metric | Value |
-|--------|-------|
-| Jobs per second per node | 10,000+ |
-| P99 enqueue latency | <50ms |
-| Uptime SLA (Pro plan) | 99.99% |
-| Language | Rust (memory-safe, zero-cost abstractions) |
 
 ---
 

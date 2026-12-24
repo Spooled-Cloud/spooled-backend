@@ -13,15 +13,19 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::api::handlers::billing::reconcile_org_from_subscription_id;
+use crate::api::handlers::billing::{
+    cancel_subscription_before_org_delete, forget_operator_plan, not_deleted, read_paid_plan,
+    reconcile_org_from_subscription_id, remember_operator_plan, DELETE_ATTEMPTS,
+};
 use crate::api::middleware::limits::{
     get_resource_counts, get_usage_info, ResourceCounts, UsageInfo,
 };
 use crate::api::middleware::plan_rate_limit::invalidate_org_rate_limits;
 use crate::api::AppState;
 use crate::config::PlanLimits;
+use crate::deletions::Deleted;
 use crate::error::{AppError, AppResult};
-use crate::models::Organization;
+use crate::models::{columns, Organization};
 
 // ============================================================================
 // Organizations List
@@ -134,16 +138,22 @@ pub async fn list_organizations(
         }
     };
 
-    // Validate plan_tier against allowlist if provided
+    // An unknown plan is a 400 as well: ignoring it listed every organization.
     let valid_plans = ["free", "starter", "pro", "enterprise", "deleted"];
-    let plan_tier_filter = query.plan_tier.as_ref().and_then(|p| {
-        if valid_plans.contains(&p.to_lowercase().as_str()) {
-            Some(p.to_lowercase())
-        } else {
-            tracing::warn!(plan_tier = %p, "Invalid plan_tier filter ignored");
-            None
-        }
-    });
+    let plan_tier_filter = query
+        .plan_tier
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(str::to_lowercase);
+    if let Some(plan) = plan_tier_filter
+        .as_deref()
+        .filter(|p| !valid_plans.contains(p))
+    {
+        return Err(AppError::Validation(format!(
+            "Invalid plan_tier '{plan}'. Must be one of: {}",
+            valid_plans.join(", ")
+        )));
+    }
 
     // Sanitize search query - remove SQL wildcards and limit length
     let search_filter = query
@@ -163,7 +173,8 @@ pub async fn list_organizations(
     // interpolating them is injection-safe. One ORDER BY fragment fixes every
     // filter combination (previously only name/created_at were honored outside
     // the plan+search case, so slug/plan_tier/updated_at were silently ignored).
-    let order_clause = format!("ORDER BY {} {}", sort_by, sort_order);
+    // `id` orders rows that tie, or a page could repeat some and skip others.
+    let order_clause = format!("ORDER BY {sort_by} {sort_order}, id {sort_order}");
 
     let (orgs, total): (Vec<Organization>, i64) = match (&plan_tier_filter, &search_filter) {
         (Some(plan), Some(search)) => {
@@ -176,7 +187,7 @@ pub async fn list_organizations(
             .fetch_one(state.db.pool())
             .await?;
             let orgs = sqlx::query_as::<_, Organization>(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM organizations WHERE plan_tier = $1 AND (name ILIKE $2 OR slug ILIKE $2) {} LIMIT $3 OFFSET $4",
+                concat!("SELECT ", columns!(organizations), " FROM organizations WHERE plan_tier = $1 AND (name ILIKE $2 OR slug ILIKE $2) {} LIMIT $3 OFFSET $4"),
                 order_clause
             )))
             .bind(plan)
@@ -194,7 +205,11 @@ pub async fn list_organizations(
                     .fetch_one(state.db.pool())
                     .await?;
             let orgs = sqlx::query_as::<_, Organization>(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM organizations WHERE plan_tier = $1 {} LIMIT $2 OFFSET $3",
+                concat!(
+                    "SELECT ",
+                    columns!(organizations),
+                    " FROM organizations WHERE plan_tier = $1 {} LIMIT $2 OFFSET $3"
+                ),
                 order_clause
             )))
             .bind(plan)
@@ -213,7 +228,7 @@ pub async fn list_organizations(
             .fetch_one(state.db.pool())
             .await?;
             let orgs = sqlx::query_as::<_, Organization>(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM organizations WHERE name ILIKE $1 OR slug ILIKE $1 {} LIMIT $2 OFFSET $3",
+                concat!("SELECT ", columns!(organizations), " FROM organizations WHERE name ILIKE $1 OR slug ILIKE $1 {} LIMIT $2 OFFSET $3"),
                 order_clause
             )))
             .bind(&search_pattern)
@@ -228,7 +243,11 @@ pub async fn list_organizations(
                 .fetch_one(state.db.pool())
                 .await?;
             let orgs = sqlx::query_as::<_, Organization>(sqlx::AssertSqlSafe(format!(
-                "SELECT * FROM organizations {} LIMIT $1 OFFSET $2",
+                concat!(
+                    "SELECT ",
+                    columns!(organizations),
+                    " FROM organizations {} LIMIT $1 OFFSET $2"
+                ),
                 order_clause
             )))
             .bind(limit)
@@ -242,9 +261,8 @@ pub async fn list_organizations(
     // Fetch usage for each org
     let mut admin_orgs = Vec::with_capacity(orgs.len());
     for org in orgs {
-        let usage = get_resource_counts(state.db.pool(), &org.id)
-            .await
-            .unwrap_or_default();
+        // An error, not zeros: they would read as an idle organization.
+        let usage = get_resource_counts(state.db.pool(), &org.id).await?;
 
         admin_orgs.push(AdminOrganization {
             id: org.id,
@@ -277,6 +295,9 @@ pub struct AdminOrganizationDetail {
     pub name: String,
     pub slug: String,
     pub plan_tier: String,
+    /// An operator set `plan_tier` by hand and it is not the plan the Stripe
+    /// subscription pays for, so Stripe events do not change it.
+    pub plan_set_by_operator: bool,
     pub billing_email: Option<String>,
     pub settings: serde_json::Value,
     pub custom_limits: Option<serde_json::Value>,
@@ -290,6 +311,9 @@ pub struct AdminOrganizationDetail {
     pub usage_info: UsageInfo,
     pub api_keys_count: i64,
     pub total_jobs: i64,
+    /// Its rows are being deleted; it cannot be restored. Only sent when `true`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deleting: bool,
 }
 
 /// Get organization details with full usage info
@@ -299,13 +323,21 @@ pub async fn get_organization(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> AppResult<Json<AdminOrganizationDetail>> {
-    let org: Organization = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    let org: Organization = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(state.db.pool())
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
 
     let usage_info = get_usage_info(state.db.pool(), &id).await?;
+    let deleting = org.plan_tier == "deleted" && {
+        let mut conn = state.db.pool().acquire().await?;
+        crate::deletions::is_being_deleted(&mut conn, &id, None).await?
+    };
 
     let api_keys_count: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE organization_id = $1")
@@ -321,11 +353,19 @@ pub async fn get_organization(
     .await?
     .unwrap_or((0,));
 
+    let plan_set_by_operator: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM operator_plans WHERE organization_id = $1)",
+    )
+    .bind(&id)
+    .fetch_one(state.db.pool())
+    .await?;
+
     Ok(Json(AdminOrganizationDetail {
         id: org.id,
         name: org.name,
         slug: org.slug,
         plan_tier: org.plan_tier,
+        plan_set_by_operator,
         billing_email: org.billing_email,
         settings: org.settings,
         custom_limits: org.custom_limits,
@@ -339,6 +379,7 @@ pub async fn get_organization(
         usage_info,
         api_keys_count: api_keys_count.0,
         total_jobs: total_jobs.0,
+        deleting,
     }))
 }
 
@@ -347,8 +388,17 @@ pub async fn get_organization(
 // ============================================================================
 
 /// Request to update organization (admin)
+///
+/// An unknown field is refused (422): an operator who sends one must not read a
+/// success and believe it was applied.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateOrgRequest {
+    /// New display name (3-100 characters)
+    pub name: Option<String>,
+    /// Sent by some clients. `true` is accepted for an organization that is not
+    /// deleted; there is no suspended state, so `false` is refused.
+    pub is_active: Option<bool>,
     /// New plan tier
     pub plan_tier: Option<String>,
     /// New billing email
@@ -374,12 +424,23 @@ pub async fn update_organization(
     Path(id): Path<String>,
     Json(request): Json<UpdateOrgRequest>,
 ) -> AppResult<Json<Organization>> {
-    // Verify org exists
-    let existing: Organization = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+    if let Some(ref name) = request.name {
+        if !(3..=100).contains(&name.chars().count()) {
+            return Err(AppError::Validation(
+                "Name must be 3-100 characters".to_string(),
+            ));
+        }
+    }
+    if let Some(ref email) = request.billing_email {
+        check_billing_email(email)?;
+    }
+    if request.is_active == Some(false) {
+        return Err(AppError::Validation(
+            "is_active: an organization cannot be suspended. DELETE it without hard_delete to stop \
+             it and keep its data; setting plan_tier restores it"
+                .to_string(),
+        ));
+    }
 
     // Validate plan tier if provided
     if let Some(ref tier) = request.plan_tier {
@@ -403,13 +464,36 @@ pub async fn update_organization(
         }
     }
 
+    let paid_plan = match request.plan_tier {
+        Some(_) => read_paid_plan(&state, &id).await?,
+        None => None,
+    };
+
+    // Read under a lock and written in the same transaction: a Stripe event or a
+    // change by the organization in between was overwritten with the old values.
+    let mut tx = state.db.pool().begin().await?;
+    let existing: Organization = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1 FOR NO KEY UPDATE"
+    ))
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Organization {} not found", id)))?;
+
+    if request.is_active == Some(true)
+        && existing.plan_tier == "deleted"
+        && request.plan_tier.is_none()
+    {
+        return Err(AppError::Validation(
+            "is_active: the organization is deleted. Set plan_tier to restore it".to_string(),
+        ));
+    }
+
     if let Some(ref email) = request.billing_email {
-        if crate::api::handlers::organizations::billing_email_taken(
-            state.db.pool(),
-            email,
-            Some(&id),
-        )
-        .await?
+        if crate::api::handlers::organizations::billing_email_taken(&mut *tx, email, Some(&id))
+            .await?
         {
             return Err(AppError::Conflict(
                 "Another organization already uses this billing email; email login resolves \
@@ -417,6 +501,20 @@ pub async fn update_organization(
                     .to_string(),
             ));
         }
+    }
+
+    // An operator who names a plan decides it, also over what Stripe says next.
+    // Linking another subscription without naming one leaves the plan to Stripe.
+    let links_another_subscription = matches!(
+        &request.stripe_subscription_id,
+        Some(Some(new)) if existing.stripe_subscription_id.as_ref() != Some(new)
+    );
+    match request.plan_tier.as_deref() {
+        Some(tier) => {
+            remember_operator_plan(&mut tx, &existing, &tier.to_lowercase(), paid_plan).await?
+        }
+        None if links_another_subscription => forget_operator_plan(&mut tx, &id).await?,
+        None => {}
     }
 
     let old_plan = existing.plan_tier.clone();
@@ -475,15 +573,13 @@ pub async fn update_organization(
     // Restoring a soft-deleted org keeps its verified billing email. If a live
     // org took that address in the meantime, two live verified rows would share
     // it and email login would pick one of them. Drop it on the restored org.
-    // Checked on the pool before the transaction so the lookup cannot deadlock
-    // against this connection.
     let restoring = old_plan == "deleted" && plan_tier != "deleted";
     let mut drop_verified_email = false;
     if restoring && !billing_email_vouched {
         if let Some(email) = billing_email.as_deref() {
             if old_billing_email_verified
                 && crate::api::handlers::organizations::billing_email_taken(
-                    state.db.pool(),
+                    &mut *tx,
                     email,
                     Some(&id),
                 )
@@ -494,8 +590,7 @@ pub async fn update_organization(
             }
         }
     }
-    let mut tx = state.db.pool().begin().await?;
-    let mut updated: Organization = sqlx::query_as(
+    let mut updated: Organization = sqlx::query_as(concat!(
         r#"
         UPDATE organizations
         SET
@@ -514,11 +609,18 @@ pub async fn update_organization(
             custom_limits = $4,
             stripe_customer_id = $5,
             stripe_subscription_id = $6,
+            -- The status of the subscription before says nothing about this one: a
+            -- leftover `canceled` kept a later delete from cancelling it.
+            stripe_subscription_status = CASE
+                WHEN $11 THEN NULL
+                ELSE stripe_subscription_status
+            END,
+            name = COALESCE($10, name),
             updated_at = NOW()
         WHERE id = $7
-        RETURNING *
-        "#,
-    )
+        RETURNING "#,
+        columns!(organizations)
+    ))
     .bind(&plan_tier)
     .bind(&billing_email)
     .bind(&settings)
@@ -528,8 +630,17 @@ pub async fn update_organization(
     .bind(&id)
     .bind(billing_email_vouched)
     .bind(drop_verified_email)
+    .bind(&request.name)
+    .bind(links_another_subscription)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    .map_err(login_email_conflict)?;
+    // Asked under the row's lock, which a deletion takes too.
+    if restoring && crate::deletions::is_being_deleted(&mut tx, &id, None).await? {
+        return Err(AppError::Conflict(
+            "The organization is being deleted and cannot be restored".to_string(),
+        ));
+    }
     let mut revoked_hashes = Vec::new();
     if email_changed {
         if let Some(ref old_email) = old_billing_email {
@@ -562,10 +673,14 @@ pub async fn update_organization(
                 }
                 // Reconcile may have overwritten plan_tier/status from Stripe. Re-read so the
                 // response reflects the actual persisted state, not the pre-reconcile snapshot.
-                updated = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-                    .bind(&id)
-                    .fetch_one(state.db.pool())
-                    .await?;
+                updated = sqlx::query_as(concat!(
+                    "SELECT ",
+                    columns!(organizations),
+                    " FROM organizations WHERE id = $1"
+                ))
+                .bind(&id)
+                .fetch_one(state.db.pool())
+                .await?;
             }
         }
     }
@@ -597,188 +712,61 @@ pub async fn delete_organization(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<DeleteOrgQuery>,
-) -> AppResult<StatusCode> {
-    // Check org exists
-    let existing: Option<Organization> =
-        sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-            .bind(&id)
-            .fetch_optional(state.db.pool())
-            .await?;
+) -> AppResult<Deleted> {
+    let mut deleted = None;
+    for _ in 0..DELETE_ATTEMPTS {
+        // Both soft and hard delete end the customer relationship: stop billing
+        // first, and keep the org if the subscription cannot be canceled. Again
+        // when a checkout linked another one meanwhile.
+        let Some(stopped) = cancel_subscription_before_org_delete(&state, &id).await? else {
+            break;
+        };
 
-    let Some(existing) = existing else {
-        return Err(AppError::NotFound(format!("Organization {} not found", id)));
-    };
-
-    // Both soft and hard delete end the customer relationship: stop billing
-    // first, and keep the org if the subscription cannot be canceled.
-    crate::api::handlers::billing::cancel_subscription_before_org_delete(&state, &existing).await?;
-
-    if query.hard_delete.unwrap_or(false) {
-        // Hard delete - manually delete related data first (some tables lack ON DELETE CASCADE).
-        // Order matters due to foreign key constraints.
-        // Note: job_dependencies / schedule_runs cascade from jobs/schedules, so no explicit delete.
-        //
-        // The whole thing runs in ONE transaction: previously each DELETE ran on the pool
-        // independently, so a failure partway (e.g. the `queue_configs` typo below) left the
-        // organization row present but with its jobs/workflows/etc already destroyed. All-or-nothing.
-
-        // CRITICAL: Get API key hashes BEFORE deleting, for cache invalidation after commit.
-        let api_key_hashes: Vec<(String,)> =
-            sqlx::query_as("SELECT key_hash FROM api_keys WHERE organization_id = $1")
-                .bind(&id)
-                .fetch_all(state.db.pool())
-                .await?;
-
-        let mut tx = state.db.pool().begin().await?;
-
-        // 1. Delete jobs (job_dependencies will cascade automatically)
-        sqlx::query("DELETE FROM jobs WHERE organization_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        // 2. Delete workflows (references organizations)
-        sqlx::query("DELETE FROM workflows WHERE organization_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        // 3. Delete other related tables
-        sqlx::query("DELETE FROM workers WHERE organization_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query("DELETE FROM schedules WHERE organization_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query("DELETE FROM api_keys WHERE organization_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query("DELETE FROM outgoing_webhooks WHERE organization_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        // Table is `queue_config` (singular) — the previous `queue_configs` did not exist and
-        // made every hard delete fail with a database error after the deletes above had run.
-        sqlx::query("DELETE FROM queue_config WHERE organization_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        // 4. Finally delete the organization (dead_letter_queue etc. cascade via organization_id).
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-
-        // CRITICAL: Invalidate all cached API keys for this org only after the delete committed —
-        // otherwise a rolled-back delete would have wrongly evicted a live org's keys. Without this,
-        // a deleted org's API keys would remain valid in cache for up to 1 hour.
-        if let Some(ref cache) = state.cache {
-            for (key_hash,) in api_key_hashes {
-                let hash_prefix = if key_hash.len() >= 16 {
-                    &key_hash[..16]
-                } else {
-                    &key_hash
-                };
-                let reverse_key = format!("api_key_reverse:{}", hash_prefix);
-                if let Ok(Some(lookup_hash)) = cache.get(&reverse_key).await {
-                    let cache_key = format!("api_key:{}", lookup_hash);
-                    let _ = cache.delete(&cache_key).await;
-                    let _ = cache.delete(&reverse_key).await;
-                }
+        if query.hard_delete.unwrap_or(false) {
+            let (pool, cache) = (state.db.pool_arc(), state.cache.as_ref());
+            let announce = state.announcer();
+            match crate::deletions::delete_organization(&pool, cache, &announce, &id, &stopped)
+                .await?
+            {
+                Ok(done) => deleted = done,
+                Err(crate::deletions::StillCharged) => continue,
             }
-        }
-
-        tracing::warn!(org_id = %id, "Organization hard deleted by admin (all related data removed)");
-    } else {
-        // Soft delete - mark the plan "deleted" AND revoke the org's API keys, so a
-        // soft-deleted org can no longer authenticate. Marking plan_tier alone left
-        // every existing key fully usable (auth only checks api_keys.is_active).
-        //
-        // Everything that acts for the org without a key stops too: its cron
-        // schedules (they kept enqueueing jobs nothing could claim), its outgoing
-        // webhooks (they kept delivering to the customer's endpoint), and its
-        // incoming-webhook token (an upstream holding it kept creating jobs).
-        // All of it, or none of it, in one transaction.
-        let soft_key_hashes: Vec<(String,)> =
-            sqlx::query_as("SELECT key_hash FROM api_keys WHERE organization_id = $1")
-                .bind(&id)
-                .fetch_all(state.db.pool())
-                .await
-                .unwrap_or_default();
-
-        let mut tx = state.db.pool().begin().await?;
-
-        sqlx::query("UPDATE api_keys SET is_active = false WHERE organization_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query(
-            "UPDATE schedules SET is_active = FALSE, updated_at = NOW() \
-             WHERE organization_id = $1 AND is_active = TRUE",
-        )
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "UPDATE outgoing_webhooks SET enabled = FALSE, updated_at = NOW() \
-             WHERE organization_id = $1 AND enabled = TRUE",
-        )
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "UPDATE organizations \
-             SET plan_tier = 'deleted', settings = settings - 'webhook_token', updated_at = NOW() \
-             WHERE id = $1",
-        )
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-
-        // Evict the now-revoked keys from the auth cache so they stop working
-        // immediately instead of surviving up to the cache TTL.
-        if let Some(ref cache) = state.cache {
-            for (key_hash,) in soft_key_hashes {
-                let hash_prefix = if key_hash.len() >= 16 {
-                    &key_hash[..16]
-                } else {
-                    &key_hash
-                };
-                let reverse_key = format!("api_key_reverse:{}", hash_prefix);
-                if let Ok(Some(lookup_hash)) = cache.get(&reverse_key).await {
-                    let cache_key = format!("api_key:{}", lookup_hash);
-                    let _ = cache.delete(&cache_key).await;
-                    let _ = cache.delete(&reverse_key).await;
-                }
+            tracing::warn!(org_id = %id, ?deleted, "Organization hard deleted by admin");
+        } else {
+            // Soft delete - mark the plan "deleted" AND revoke the org's API keys, so a
+            // soft-deleted org can no longer authenticate. Marking plan_tier alone left
+            // every existing key fully usable (auth only checks api_keys.is_active).
+            //
+            // Everything that acts for the org without a key stops too: its cron
+            // schedules (they kept enqueueing jobs nothing could claim), its outgoing
+            // webhooks (they kept delivering to the customer's endpoint), and its
+            // incoming-webhook token (an upstream holding it kept creating jobs).
+            // All of it, or none of it, in one transaction.
+            let mut tx = state.db.pool().begin().await?;
+            if crate::deletions::still_charged(&mut tx, &id, &stopped).await? {
+                continue;
             }
-        }
+            let key_hashes = crate::deletions::retire_organization(&mut tx, &id).await?;
+            tx.commit().await?;
+            crate::deletions::evict_api_keys(state.cache.as_ref(), &key_hashes).await;
+            deleted = Some(Deleted::Done);
 
-        tracing::info!(
-            org_id = %id,
-            "Organization soft deleted by admin (API keys revoked, schedules and webhooks stopped)"
-        );
+            tracing::info!(
+                org_id = %id,
+                "Organization soft deleted by admin (API keys revoked, schedules and webhooks stopped)"
+            );
+        }
+        break;
     }
+    let Some(deleted) = deleted else {
+        return Err(not_deleted(&state, &id).await?);
+    };
 
     // Both branches: drop the cached plan limits so a deleted org cannot keep
     // spending its old bucket for the remainder of the 60s TTL.
     invalidate_org_rate_limits(state.cache.as_ref(), &id).await;
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(deleted)
 }
 
 #[derive(Debug, Deserialize)]
@@ -935,8 +923,9 @@ pub async fn list_plans() -> Json<Vec<PlanLimits>> {
 // Admin Organization Creation
 // ============================================================================
 
-/// Request to create an organization as admin
+/// Request to create an organization as admin (an unknown field is a 422)
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminCreateOrgRequest {
     /// Organization name
     pub name: String,
@@ -944,8 +933,12 @@ pub struct AdminCreateOrgRequest {
     pub slug: String,
     /// Optional billing email
     pub billing_email: Option<String>,
-    /// Optional plan tier (defaults to "free")
+    /// Optional plan tier (defaults to DEFAULT_PLAN_TIER)
     pub plan_tier: Option<String>,
+    /// Optional settings; the webhook token is always generated
+    pub settings: Option<serde_json::Value>,
+    /// Optional limit overrides (null or an empty object: plan defaults)
+    pub custom_limits: Option<serde_json::Value>,
 }
 
 /// Response for admin organization creation
@@ -965,6 +958,33 @@ pub struct AdminApiKeyResponse {
     pub key: String,
     pub name: String,
     pub created_at: chrono::DateTime<Utc>,
+    /// When the key stops working (null: never)
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The key's own cap in requests per minute (null: the plan's limit only)
+    pub rate_limit: Option<i32>,
+}
+
+/// An operator vouches for the address, and email login resolves the account by
+/// it, so it has to be an address.
+fn check_billing_email(email: &str) -> AppResult<()> {
+    use validator::ValidateEmail;
+    if email.trim().validate_email() {
+        Ok(())
+    } else {
+        Err(AppError::Validation("Invalid email format".to_string()))
+    }
+}
+
+fn login_email_conflict(error: sqlx::Error) -> AppError {
+    if crate::api::handlers::organizations::is_login_email_conflict(&error) {
+        AppError::Conflict(
+            "Another organization already uses this billing email; email login resolves \
+             an account by it, so it must be unique"
+                .to_string(),
+        )
+    } else {
+        AppError::Database(error)
+    }
 }
 
 /// Create a new organization (admin-only)
@@ -1008,8 +1028,23 @@ pub async fn create_organization(
         ));
     }
 
-    // Validate plan tier if provided
+    if let Some(ref settings) = request.settings {
+        if !settings.is_object() {
+            return Err(AppError::Validation(
+                "settings must be a JSON object".to_string(),
+            ));
+        }
+        crate::api::handlers::organizations::check_settings_size(settings)?;
+    }
+    let custom_limits = request
+        .custom_limits
+        .filter(|limits| !limits.is_null() && *limits != serde_json::json!({}));
+    if let Some(ref limits) = custom_limits {
+        crate::config::plans::validate_custom_limits(limits).map_err(AppError::Validation)?;
+    }
+
     if let Some(ref email) = request.billing_email {
+        check_billing_email(email)?;
         if crate::api::handlers::organizations::billing_email_taken(state.db.pool(), email, None)
             .await?
         {
@@ -1041,9 +1076,27 @@ pub async fn create_organization(
 
     // Generate a secure webhook token for incoming webhooks
     let webhook_token = generate_webhook_token();
-    let initial_settings = serde_json::json!({
-        "webhook_token": webhook_token
-    });
+    let initial_settings = crate::api::handlers::organizations::settings_with_webhook_token(
+        request.settings.unwrap_or_default(),
+        &webhook_token,
+    );
+
+    // The initial API key, hashed before the transaction: that can take seconds,
+    // and must not hold a database connection meanwhile.
+    // Uses sp_ prefix (new standard); sk_ is legacy and only accepted for backward compatibility
+    let api_key_id = Uuid::new_v4().to_string();
+    let raw_key = format!(
+        "sp_{}_{}",
+        if state.settings.server.environment == crate::config::Environment::Production {
+            "live"
+        } else {
+            "test"
+        },
+        generate_secure_key()
+    );
+    let key_prefix: String = raw_key.chars().take(8).collect();
+    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key).await?;
+    let lookup_hash = crate::models::api_key_lookup_hash(&raw_key);
 
     // Create the organization and its initial API key in ONE transaction: a failure
     // inserting the API key previously left an orphan organization holding the (now
@@ -1052,12 +1105,11 @@ pub async fn create_organization(
 
     // Create organization with specified plan tier
     let org = sqlx::query_as::<_, Organization>(
-        r#"
-        INSERT INTO organizations (id, name, slug, plan_tier, billing_email, billing_email_verified_at, settings, created_at, updated_at)
+        concat!(r#"
+        INSERT INTO organizations (id, name, slug, plan_tier, billing_email, billing_email_verified_at, settings, custom_limits, created_at, updated_at)
         -- An operator creating the org vouches for the address (see update_organization).
-        VALUES ($1, $2, $3, $4, $5, CASE WHEN $5::TEXT IS NULL THEN NULL ELSE $7 END, $6, $7, $7)
-        RETURNING *
-        "#,
+        VALUES ($1, $2, $3, $4, $5, CASE WHEN $5::TEXT IS NULL THEN NULL ELSE $7 END, $6, $8, $7, $7)
+        RETURNING "#, columns!(organizations)),
     )
     .bind(&org_id)
     .bind(&request.name)
@@ -1071,33 +1123,15 @@ pub async fn create_organization(
     )
     .bind(&initial_settings)
     .bind(now)
+    .bind(&custom_limits)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|e| {
-        if e.to_string().contains("duplicate key") {
+    .map_err(|e| match login_email_conflict(e) {
+        AppError::Database(e) if e.to_string().contains("duplicate key") => {
             AppError::Conflict("Organization with this slug already exists".to_string())
-        } else {
-            AppError::Database(e)
         }
+        other => other,
     })?;
-
-    // Create initial API key
-    // Uses sp_ prefix (new standard); sk_ is legacy and only accepted for backward compatibility
-    let api_key_id = Uuid::new_v4().to_string();
-    let raw_key = format!(
-        "sp_{}_{}",
-        if state.settings.server.environment == crate::config::Environment::Production {
-            "live"
-        } else {
-            "test"
-        },
-        generate_secure_key()
-    );
-    let key_prefix: String = raw_key.chars().take(8).collect();
-    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key, bcrypt::DEFAULT_COST)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to hash API key: {}", e)))?;
-    let lookup_hash = crate::models::api_key_lookup_hash(&raw_key);
 
     let key_name = "Initial Admin Key".to_string();
     let queues: Vec<String> = vec!["*".to_string()];
@@ -1122,6 +1156,9 @@ pub async fn create_organization(
     .execute(&mut *tx)
     .await?;
 
+    if request.plan_tier.is_some() {
+        remember_operator_plan(&mut tx, &org, &plan_tier, None).await?;
+    }
     tx.commit().await?;
 
     tracing::info!(
@@ -1140,6 +1177,8 @@ pub async fn create_organization(
                 key: raw_key,
                 name: key_name,
                 created_at: now,
+                expires_at: None,
+                rate_limit: None,
             },
         }),
     ))
@@ -1149,13 +1188,18 @@ pub async fn create_organization(
 // Admin API Key Management
 // ============================================================================
 
-/// Request to create an API key for an organization
+/// Request to create an API key for an organization (an unknown field is a 422)
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminCreateApiKeyRequest {
     /// Key name
     pub name: String,
     /// Queue access patterns (["*"] for all)
     pub queues: Option<Vec<String>>,
+    /// Per-key cap in requests per minute (1-10000); can only lower the plan's limit
+    pub rate_limit: Option<i32>,
+    /// When the key stops working (must be in the future)
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Create an API key for an organization (admin-only)
@@ -1169,10 +1213,14 @@ pub async fn create_api_key(
     use uuid::Uuid;
 
     // Verify organization exists
-    let org: Option<Organization> = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&org_id)
-        .fetch_optional(state.db.pool())
-        .await?;
+    let org: Option<Organization> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&org_id)
+    .fetch_optional(state.db.pool())
+    .await?;
 
     let org = org.ok_or_else(|| AppError::NotFound("Organization not found".to_string()))?;
 
@@ -1201,6 +1249,14 @@ pub async fn create_api_key(
         })?;
     }
 
+    crate::models::check_key_limits(request.rate_limit, request.expires_at).map_err(|e| {
+        AppError::Validation(
+            e.message
+                .map(|m| m.into_owned())
+                .unwrap_or_else(|| "Invalid key limits".to_string()),
+        )
+    })?;
+
     let now = Utc::now();
     // Uses sp_ prefix (new standard); sk_ is legacy and only accepted for backward compatibility
     let api_key_id = Uuid::new_v4().to_string();
@@ -1214,9 +1270,7 @@ pub async fn create_api_key(
         generate_secure_key()
     );
     let key_prefix: String = raw_key.chars().take(8).collect();
-    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key, bcrypt::DEFAULT_COST)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to hash API key: {}", e)))?;
+    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key).await?;
     let lookup_hash = crate::models::api_key_lookup_hash(&raw_key);
 
     let queues = request.queues.unwrap_or_else(|| vec!["*".to_string()]);
@@ -1227,7 +1281,7 @@ pub async fn create_api_key(
             id, organization_id, key_hash, key_prefix, name, queues, rate_limit,
             is_active, created_at, expires_at, lookup_hash
         )
-        VALUES ($1, $2, $3, $4, $5, $6, NULL, TRUE, $7, NULL, $8)
+        VALUES ($1, $2, $3, $4, $5, $6, $9, TRUE, $7, $10, $8)
         "#,
     )
     .bind(&api_key_id)
@@ -1238,6 +1292,8 @@ pub async fn create_api_key(
     .bind(&queues)
     .bind(now)
     .bind(&lookup_hash)
+    .bind(request.rate_limit)
+    .bind(request.expires_at)
     .execute(state.db.pool())
     .await?;
 
@@ -1256,6 +1312,8 @@ pub async fn create_api_key(
             key: raw_key,
             name: request.name,
             created_at: now,
+            expires_at: request.expires_at,
+            rate_limit: request.rate_limit,
         }),
     ))
 }
@@ -1274,10 +1332,14 @@ pub async fn reset_usage(
     Path(org_id): Path<String>,
 ) -> AppResult<StatusCode> {
     // Verify organization exists
-    let org: Option<Organization> = sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
-        .bind(&org_id)
-        .fetch_optional(state.db.pool())
-        .await?;
+    let org: Option<Organization> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(organizations),
+        " FROM organizations WHERE id = $1"
+    ))
+    .bind(&org_id)
+    .fetch_optional(state.db.pool())
+    .await?;
 
     let org = org.ok_or_else(|| AppError::NotFound("Organization not found".to_string()))?;
 
@@ -1556,6 +1618,8 @@ mod tests {
             name: "My API Key".to_string(),
             key: "sp_test_abc123xyz".to_string(),
             created_at: Utc::now(),
+            expires_at: None,
+            rate_limit: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();

@@ -103,8 +103,27 @@ impl IntoResponse for ValidationRejection {
 /// returned `Invalid JSON / Missing required field` for ALL of these, which was
 /// both inaccurate (the JSON parsed fine; a *field* was missing) and unhelpful
 /// (it never told the caller *which* field).
-fn parse_json_error(body_text: &str) -> (StatusCode, ValidationErrorResponse) {
+///
+/// `status` is axum's: 413 for a body over the limit, 422 for valid JSON that does
+/// not fit the request, 400 for anything that is not JSON. The text alone cannot
+/// tell them apart (an unknown variant `geofence` contains "eof").
+fn parse_json_error(status: StatusCode, body_text: &str) -> (StatusCode, ValidationErrorResponse) {
     let lower = body_text.to_ascii_lowercase();
+
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return (
+            status,
+            ValidationErrorResponse::new(
+                "Payload too large",
+                "PAYLOAD_TOO_LARGE",
+                vec![ValidationFieldError {
+                    field: "body".to_string(),
+                    message: "The request body is larger than this route accepts".to_string(),
+                    code: Some("body_too_large".to_string()),
+                }],
+            ),
+        );
+    }
 
     // No JSON content type (`text/plain`, none at all). The text already is the
     // message; the generic branch below would cut it after the first ": " and
@@ -167,6 +186,30 @@ fn parse_json_error(body_text: &str) -> (StatusCode, ValidationErrorResponse) {
                     field,
                     message: format!("Invalid type: {}", msg),
                     code: Some("invalid_type".to_string()),
+                }],
+            ),
+        );
+    }
+
+    // Any other value that does not fit: out of range, an unknown variant, a
+    // malformed date.
+    if status == StatusCode::UNPROCESSABLE_ENTITY {
+        let message = body_text
+            .split_once(": ")
+            .map_or(body_text, |(_, rest)| rest)
+            .split(" at line")
+            .next()
+            .unwrap_or(body_text)
+            .trim();
+        return (
+            status,
+            ValidationErrorResponse::new(
+                "Validation failed",
+                "VALIDATION_ERROR",
+                vec![ValidationFieldError {
+                    field: "body".to_string(),
+                    message: message.to_string(),
+                    code: Some("invalid_value".to_string()),
                 }],
             ),
         );
@@ -248,7 +291,7 @@ where
         let Json(value) = Json::<T>::from_request(req, state).await.map_err(|e| {
             let body_text = e.body_text();
             tracing::debug!(error = %body_text, "JSON parse error");
-            let (status, response) = parse_json_error(&body_text);
+            let (status, response) = parse_json_error(e.status(), &body_text);
             (status, Json(response)).into_response()
         })?;
 
@@ -282,9 +325,27 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_value_that_does_not_fit_is_not_called_malformed_json() {
+        let body = "Failed to deserialize the JSON body into the target type: kind: unknown variant `geofence`, expected `a` or `b` at line 1 column 18";
+        let (status, resp) = parse_json_error(StatusCode::UNPROCESSABLE_ENTITY, body);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(resp.code, "VALIDATION_ERROR");
+        assert!(resp.message.contains("unknown variant `geofence`"));
+        assert!(!resp.message.contains("line 1"));
+    }
+
+    #[test]
+    fn test_parse_body_over_the_limit() {
+        let body = "Failed to buffer the request body: length limit exceeded";
+        let (status, resp) = parse_json_error(StatusCode::PAYLOAD_TOO_LARGE, body);
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(resp.code, "PAYLOAD_TOO_LARGE");
+    }
+
+    #[test]
     fn test_parse_missing_field() {
         let body = "Failed to deserialize the JSON body into the target type: missing field `queue_name` at line 1 column 2";
-        let (status, resp) = parse_json_error(body);
+        let (status, resp) = parse_json_error(StatusCode::UNPROCESSABLE_ENTITY, body);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(resp.code, "VALIDATION_ERROR");
         assert_eq!(resp.details[0].field, "queue_name");
@@ -295,7 +356,7 @@ mod tests {
     #[test]
     fn test_parse_invalid_type() {
         let body = "Failed to deserialize the JSON body into the target type: invalid type: integer `123`, expected a string at line 1 column 18";
-        let (status, resp) = parse_json_error(body);
+        let (status, resp) = parse_json_error(StatusCode::UNPROCESSABLE_ENTITY, body);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(resp.details[0].message.contains("expected a string"));
         assert_eq!(resp.details[0].code.as_deref(), Some("invalid_type"));
@@ -304,7 +365,7 @@ mod tests {
     #[test]
     fn test_parse_truncated_body_is_not_called_empty() {
         let body = "Failed to parse the request body as JSON: EOF while parsing an object at line 1 column 17";
-        let (status, resp) = parse_json_error(body);
+        let (status, resp) = parse_json_error(StatusCode::BAD_REQUEST, body);
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(resp.code, "INVALID_JSON");
         assert!(!resp.details[0].message.to_lowercase().contains("empty"));
@@ -314,7 +375,7 @@ mod tests {
     #[test]
     fn test_parse_empty_body() {
         let body = "Failed to parse the request body as JSON: EOF while parsing a value at line 1 column 0";
-        let (status, resp) = parse_json_error(body);
+        let (status, resp) = parse_json_error(StatusCode::BAD_REQUEST, body);
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(resp.code, "INVALID_JSON");
         assert!(resp.details[0].message.to_lowercase().contains("empty"));
@@ -324,7 +385,7 @@ mod tests {
     fn test_parse_missing_content_type_keeps_the_whole_message() {
         // axum's MissingJsonContentType text, which has a ": " inside the code span.
         let body = "Expected request with `Content-Type: application/json`";
-        let (status, resp) = parse_json_error(body);
+        let (status, resp) = parse_json_error(StatusCode::BAD_REQUEST, body);
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(resp.code, "INVALID_JSON");
         assert_eq!(

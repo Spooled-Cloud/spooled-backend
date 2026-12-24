@@ -156,25 +156,25 @@ curl "https://api.spooled.cloud/api/v1/jobs/dlq?limit=50" \
   -H "Authorization: Bearer sp_live_YOUR_API_KEY"
 ```
 
-Response:
+The response is an array of job summaries. The header `X-Has-More: true` says that there is another page. `GET /api/v1/jobs/{id}` returns the payload.
 
 ```json
-{
-  "jobs": [
-    {
-      "id": "job_xxx",
-      "queue_name": "emails",
-      "status": "deadletter",
-      "payload": {"to": "user@example.com"},
-      "error_message": "SMTP server unavailable after 5 retries",
-      "retry_count": 5,
-      "max_retries": 5,
-      "last_failed_at": "2024-01-15T10:30:00Z",
-      "created_at": "2024-01-15T10:00:00Z"
-    }
-  ],
-  "total": 1
-}
+[
+  {
+    "id": "097e8623-4d2b-421b-879d-7f1c103d71a5",
+    "queue_name": "emails",
+    "status": "deadletter",
+    "priority": 0,
+    "attempt": 0,
+    "max_retries": 0,
+    "job_type": "",
+    "last_error": "SMTP server unavailable",
+    "created_at": "2026-01-15T10:00:00Z",
+    "scheduled_at": null,
+    "started_at": "2026-01-15T10:00:01Z",
+    "completed_at": null
+  }
+]
 ```
 
 ### Filter DLQ by Queue
@@ -279,16 +279,13 @@ curl "https://api.spooled.cloud/api/v1/jobs/dlq?limit=100&offset=0" \
 ### 2. Distinguish Temporary vs Permanent Failures
 
 ```python
-# In your worker
-try:
-    result = process_job(job)
-    job.complete(result)
-except ConnectionError as e:
-    # Temporary - will retry
-    job.fail(error=str(e))
-except ValidationError as e:
-    # Permanent - use gRPC retry=False or create this class of jobs with max_retries=0
-    job.fail(error=str(e), retry=False)
+# Python SDK: return to complete the job, raise to fail it.
+@worker.process
+def handle(ctx):
+    # A temporary failure (ConnectionError, ...) is retried by the job's policy.
+    # For a permanent one, create that class of jobs with max_retries=0, or
+    # fail it over gRPC with retry=False.
+    return process_job(ctx.payload)
 ```
 
 ### 3. Monitor DLQ Growth
@@ -336,12 +333,11 @@ from circuitbreaker import circuit
 def call_external_api(data):
     return requests.post("https://api.external.com", json=data)
 
-try:
-    call_external_api(job.payload)
-    job.complete()
-except CircuitBreakerError:
-    # Circuit open - fail according to queue policy, then try again later
-    job.fail(error="Circuit breaker open")
+@worker.process
+def handle(ctx):
+    # While the circuit is open this raises CircuitBreakerError: the job fails
+    # and is retried later by its policy.
+    call_external_api(ctx.payload)
 ```
 
 ---

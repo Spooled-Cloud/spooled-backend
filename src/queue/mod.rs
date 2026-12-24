@@ -5,15 +5,15 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
+pub mod claim;
 pub mod settle;
 
+pub use self::claim::CLAIM_BATCH_SQL;
 use self::settle::{HeldLease, Settled};
-use crate::cache::RedisCache;
 use crate::models::Job;
 
 /// Outcome of a worker-scoped job operation (complete / fail / heartbeat).
@@ -52,47 +52,6 @@ pub struct FailByWorkerOutcome {
     /// `outcome == Ok`.
     pub new_status: Option<String>,
 }
-
-/// The batch claim behind `POST /jobs/claim`.
-///
-/// The selection's predicate and order are exactly those of the partial index
-/// `idx_jobs_claim` (migration 20261013100000): a partial index is only used
-/// when the query implies its predicate, so change the two together.
-///
-/// Times come from the database clock, which every later check of the lease
-/// uses. The application's was read before the wait for a connection, and on a
-/// host whose clock is behind a short lease was over when it was granted.
-///
-/// Binds: `$1` worker id, `$2` lease id prefix, `$3` org id, `$4` queue,
-/// `$5` batch size, `$6` lease length in seconds.
-pub const CLAIM_BATCH_SQL: &str = r#"
-    WITH eligible_jobs AS (
-        SELECT id
-        FROM jobs
-        WHERE
-            organization_id = $3
-            AND queue_name = $4
-            AND status IN ('pending', 'scheduled')
-            AND (scheduled_at IS NULL OR scheduled_at <= NOW())
-            AND (expires_at IS NULL OR expires_at > NOW())
-            AND (dependencies_met IS NULL OR dependencies_met = TRUE)
-        ORDER BY priority DESC, created_at ASC
-        LIMIT $5
-        FOR UPDATE SKIP LOCKED
-    )
-    UPDATE jobs
-    SET
-        status = 'processing',
-        assigned_worker_id = $1,
-        lease_id = $2 || '-' || jobs.id,
-        lease_expires_at = NOW() + make_interval(secs => $6::INT),
-        lease_duration_secs = $6::INT,
-        started_at = NOW(),
-        updated_at = NOW()
-    FROM eligible_jobs
-    WHERE jobs.id = eligible_jobs.id
-    RETURNING jobs.*
-"#;
 
 /// The job that already holds an idempotency key, found after an
 /// `INSERT ... ON CONFLICT DO NOTHING` that inserted nothing.
@@ -207,8 +166,9 @@ pub async fn record_job_events(
     Ok(())
 }
 
-/// The history row of a reported failure: `retry_scheduled` for a retry, else
-/// `deadlettered`. `source` names the protocol when it is not REST.
+/// The history row of a reported failure: `retry_scheduled` for a retry,
+/// `cancelled` for a step of a cancelled workflow, else `deadlettered`. `source`
+/// names the protocol when it is not REST.
 pub async fn record_failure(
     pool: &PgPool,
     job_id: &str,
@@ -225,6 +185,15 @@ pub async fn record_failure(
                 "next_run": failed.scheduled_at.map(|at| at.to_rfc3339()),
             }),
         )
+    } else if failed.status == "cancelled" {
+        (
+            "cancelled",
+            serde_json::json!({
+                "error": error,
+                "retry_count": failed.retry_count,
+                "reason": WORKFLOW_CANCELLED,
+            }),
+        )
     } else {
         (
             "deadlettered",
@@ -237,7 +206,105 @@ pub async fn record_failure(
     record_job_history(pool, job_id, event, details).await;
 }
 
-/// Release jobs whose worker is deregistering, and return how many moved.
+/// A job that lost its worker and waits again, or, as a step of a cancelled
+/// workflow, was cancelled.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RequeuedJob {
+    pub id: String,
+    pub organization_id: String,
+    pub queue_name: String,
+    pub workflow_id: Option<String>,
+    pub status: String,
+}
+
+/// Cancel those of these waiting jobs whose workflow was cancelled, and return
+/// their ids. Call it in the transaction that put them back into the queue.
+///
+/// Cancelling a workflow leaves a step that is running alone. When that attempt
+/// failed or lost its worker the step was run again, up to its last retry, in a
+/// workflow somebody had stopped.
+///
+/// The workflows are locked before they are looked at: a cancel that is under
+/// way comes first and is seen here, or it waits and finds the step in the queue.
+/// Jobs before workflows, as for a step that ends.
+pub async fn cancel_steps_of_cancelled_workflows(
+    conn: &mut sqlx::PgConnection,
+    job_ids: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query(
+        "SELECT 1 FROM workflows \
+         WHERE id IN (SELECT workflow_id FROM jobs WHERE id = ANY($1)) ORDER BY id FOR UPDATE",
+    )
+    .bind(job_ids)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query_scalar(
+        r#"
+        UPDATE jobs
+        SET status = 'cancelled', completed_at = NOW(), updated_at = NOW()
+        WHERE id = ANY($1)
+          AND status IN ('pending', 'scheduled')
+          AND EXISTS (
+              SELECT 1 FROM workflows w WHERE w.id = jobs.workflow_id AND w.status = 'cancelled'
+          )
+        RETURNING id
+        "#,
+    )
+    .bind(job_ids)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// The second half of every sweep that takes jobs from a worker that is gone, in
+/// its transaction: cancel the steps of cancelled workflows among them, and
+/// write the history of all.
+pub async fn finish_requeue(
+    conn: &mut sqlx::PgConnection,
+    jobs: &mut [RequeuedJob],
+    error: &str,
+) -> Result<(), sqlx::Error> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let steps: Vec<String> = jobs
+        .iter()
+        .filter(|job| job.workflow_id.is_some())
+        .map(|job| job.id.clone())
+        .collect();
+    if !steps.is_empty() {
+        let cancelled = cancel_steps_of_cancelled_workflows(&mut *conn, &steps).await?;
+        for job in jobs.iter_mut().filter(|job| cancelled.contains(&job.id)) {
+            job.status = "cancelled".to_string();
+        }
+    }
+    let ids: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+    sqlx::query(
+        r#"
+        INSERT INTO job_history (id, job_id, event_type, details, created_at)
+        SELECT
+            gen_random_uuid()::TEXT,
+            id,
+            CASE WHEN status = 'cancelled' THEN 'cancelled' ELSE 'retry_scheduled' END,
+            jsonb_build_object(
+                'error', $2::TEXT, 'retry_count', retry_count, 'organization_id', organization_id
+            ) || CASE WHEN status = 'cancelled' THEN jsonb_build_object('reason', $3::TEXT)
+                      ELSE '{}'::JSONB END,
+            NOW()
+        FROM jobs WHERE id = ANY($1)
+        "#,
+    )
+    .bind(ids)
+    .bind(error)
+    .bind(WORKFLOW_CANCELLED)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Why a step is cancelled that nobody asked to cancel by itself, in its history.
+const WORKFLOW_CANCELLED: &str = "Its workflow was cancelled";
+
+/// Release jobs whose worker is deregistering, and return them.
 ///
 /// A live lease means the process may still be inside the handler. The worker
 /// SDKs call deregister only after their own drain, but an operator can
@@ -252,172 +319,47 @@ pub async fn release_jobs_for_deregistered_worker(
     pool: &PgPool,
     worker_id: &str,
     organization_id: &str,
-) -> Result<u64, sqlx::Error> {
-    let released: Vec<(String,)> = sqlx::query_as(
+) -> Result<Vec<RequeuedJob>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let mut released: Vec<RequeuedJob> = sqlx::query_as(
         r#"
-        WITH released AS (
-            UPDATE jobs
-            SET
-                status = 'pending',
-                assigned_worker_id = NULL,
-                lease_id = NULL,
-                lease_expires_at = NULL,
-                retry_count = retry_count + 1,
-                last_error = 'Worker deregistered',
-                updated_at = NOW()
-            WHERE assigned_worker_id = $1
-              AND organization_id = $2
-              AND status = 'processing'
-              AND retry_count < max_retries
-              -- Same live-lease guard as the offline-worker sweep.
-              AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
-            RETURNING id, organization_id, retry_count
-        )
-        INSERT INTO job_history (id, job_id, event_type, details, created_at)
-        SELECT
-            gen_random_uuid()::TEXT,
-            id,
-            'retry_scheduled',
-            jsonb_build_object(
-                'error', 'Worker deregistered',
-                'retry_count', retry_count,
-                'organization_id', organization_id
-            ),
-            NOW()
-        FROM released
-        RETURNING job_id
+        UPDATE jobs
+        SET
+            status = 'pending',
+            assigned_worker_id = NULL,
+            lease_id = NULL,
+            lease_expires_at = NULL,
+            retry_count = retry_count + 1,
+            last_error = 'Worker deregistered',
+            updated_at = NOW()
+        WHERE assigned_worker_id = $1
+          AND organization_id = $2
+          AND status = 'processing'
+          AND retry_count < max_retries
+          -- Same live-lease guard as the offline-worker sweep.
+          AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+        RETURNING id, organization_id, queue_name, workflow_id, status
         "#,
     )
     .bind(worker_id)
     .bind(organization_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(released.len() as u64)
+    finish_requeue(&mut tx, &mut released, "Worker deregistered").await?;
+    tx.commit().await?;
+    Ok(released)
 }
 
-/// Queue manager for enqueueing and dequeuing jobs
+/// Claims jobs and settles them for the worker that holds their lease.
 #[derive(Clone)]
 pub struct QueueManager {
     db: Arc<PgPool>,
-    cache: Option<Arc<RedisCache>>,
 }
 
 impl QueueManager {
     /// Create a new queue manager
-    pub fn new(db: Arc<PgPool>, cache: Option<Arc<RedisCache>>) -> Self {
-        Self { db, cache }
-    }
-
-    /// Enqueue a new job
-    ///
-    /// Uses the FIXED idempotency pattern: DO UPDATE SET RETURNING
-    /// This always returns a job ID whether the job is new or existing
-    ///
-    #[allow(clippy::too_many_arguments)]
-    #[instrument(
-        name = "queue.enqueue",
-        skip(self, payload),
-        fields(
-            org_id = %org_id,
-            queue_name = %queue_name,
-            priority = %priority,
-            has_idempotency_key = idempotency_key.is_some()
-        )
-    )]
-    pub async fn enqueue(
-        &self,
-        org_id: &str,
-        queue_name: &str,
-        payload: serde_json::Value,
-        priority: i32,
-        max_retries: i32,
-        timeout_seconds: i32,
-        scheduled_at: Option<DateTime<Utc>>,
-        idempotency_key: Option<&str>,
-    ) -> Result<String> {
-        // Validate payload size before inserting
-        let payload_str = serde_json::to_string(&payload)?;
-        const MAX_PAYLOAD_SIZE: usize = 1024 * 1024; // 1MB default
-        if payload_str.len() > MAX_PAYLOAD_SIZE {
-            anyhow::bail!(
-                "Payload size ({} bytes) exceeds maximum allowed ({} bytes)",
-                payload_str.len(),
-                MAX_PAYLOAD_SIZE
-            );
-        }
-
-        let job_id = Uuid::new_v4().to_string();
-        let now = Utc::now();
-
-        let initial_status = if scheduled_at.is_some() && scheduled_at > Some(now) {
-            "scheduled"
-        } else {
-            "pending"
-        };
-
-        // A replay inserts nothing and leaves the existing row untouched;
-        // its id comes from find_idempotent_replay (CORE-7).
-        let inserted: Option<(String,)> = sqlx::query_as(
-            r#"
-            INSERT INTO jobs (
-                id, organization_id, queue_name, status, payload, priority,
-                max_retries, timeout_seconds, created_at, scheduled_at,
-                idempotency_key, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5::JSONB, $6, $7, $8, $9, $10, $11, $9)
-            ON CONFLICT (organization_id, idempotency_key)
-            WHERE idempotency_key IS NOT NULL
-            DO NOTHING
-            RETURNING id
-            "#,
-        )
-        .bind(&job_id)
-        .bind(org_id)
-        .bind(queue_name)
-        .bind(initial_status)
-        .bind(&payload_str) // Use already-validated payload string
-        .bind(priority)
-        .bind(max_retries)
-        .bind(timeout_seconds)
-        .bind(now)
-        .bind(scheduled_at)
-        .bind(idempotency_key)
-        .fetch_optional(&*self.db)
-        .await?;
-        let returned_id = match inserted {
-            Some((id,)) => id,
-            None => {
-                find_idempotent_replay(&*self.db, org_id, idempotency_key.unwrap_or_default(), None)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("idempotent job vanished during replay"))?
-                    .id
-            }
-        };
-
-        // Check if this was a new job or an idempotent duplicate
-        let is_new = returned_id == job_id;
-
-        // Publish to Redis Pub/Sub with org context (only for new jobs)
-        // Previously used "queue:{name}" which could leak across orgs
-        if is_new {
-            if let Some(ref cache) = self.cache {
-                let _ = cache
-                    .publish(
-                        &format!("org:{}:queue:{}", org_id, queue_name),
-                        &returned_id,
-                    )
-                    .await;
-            }
-
-            // Only record "created" history for NEW jobs, not idempotent duplicates
-            self.record_history(&returned_id, "created", serde_json::json!({}))
-                .await?;
-            info!(job_id = %returned_id, queue = %queue_name, "Job enqueued");
-        } else {
-            debug!(job_id = %returned_id, queue = %queue_name, "Idempotent job already exists");
-        }
-
-        Ok(returned_id)
+    pub fn new(db: Arc<PgPool>) -> Self {
+        Self { db }
     }
 
     /// Minimum lease duration (5 seconds)
@@ -431,8 +373,7 @@ impl QueueManager {
 
     /// Dequeue multiple jobs in a single query using FOR UPDATE SKIP LOCKED
     ///
-    /// This is more efficient than calling dequeue() in a loop as it uses
-    /// a single database round-trip to claim multiple jobs.
+    /// One database round-trip claims all of them.
     #[instrument(
         name = "queue.dequeue_batch",
         skip(self),
@@ -489,17 +430,17 @@ impl QueueManager {
         // Record history for each claimed job (batch operation, don't fail on history errors)
         for job in &jobs {
             debug!(job_id = %job.id, worker_id = %worker_id, "Job dequeued in batch");
-            let _ = self
-                .record_history(
-                    &job.id,
-                    "processing",
-                    serde_json::json!({
-                        "worker_id": worker_id,
-                        "lease_id": format!("{}-{}", lease_id_prefix, job.id),
-                        "batch_claim": true
-                    }),
-                )
-                .await;
+            record_job_history(
+                &self.db,
+                &job.id,
+                "processing",
+                serde_json::json!({
+                    "worker_id": worker_id,
+                    "lease_id": format!("{}-{}", lease_id_prefix, job.id),
+                    "batch_claim": true
+                }),
+            )
+            .await;
         }
 
         if !jobs.is_empty() {
@@ -512,330 +453,6 @@ impl QueueManager {
         }
 
         Ok(jobs)
-    }
-
-    /// Dequeue a job using FOR UPDATE SKIP LOCKED (atomic, non-blocking)
-    ///
-    /// This is the critical path for job processing. Uses PostgreSQL's
-    /// transactional integrity to ensure exactly-once delivery.
-    #[instrument(
-        name = "queue.dequeue",
-        skip(self),
-        fields(
-            org_id = %org_id,
-            queue_name = %queue_name,
-            worker_id = %worker_id
-        )
-    )]
-    pub async fn dequeue(
-        &self,
-        org_id: &str,
-        queue_name: &str,
-        worker_id: &str,
-        lease_duration_secs: i64,
-    ) -> Result<Option<Job>> {
-        // Bound lease duration to prevent workers locking jobs indefinitely
-        let safe_lease_duration =
-            lease_duration_secs.clamp(Self::MIN_LEASE_DURATION_SECS, Self::MAX_LEASE_DURATION_SECS);
-        if safe_lease_duration != lease_duration_secs {
-            warn!(
-                requested = lease_duration_secs,
-                adjusted = safe_lease_duration,
-                "Lease duration adjusted to safe range"
-            );
-        }
-
-        // Check if queue is paused before dequeuing
-        let queue_enabled: Option<(bool,)> = sqlx::query_as(
-            "SELECT enabled FROM queue_config WHERE organization_id = $1 AND queue_name = $2",
-        )
-        .bind(org_id)
-        .bind(queue_name)
-        .fetch_optional(&*self.db)
-        .await?;
-
-        // If queue config exists and is disabled, don't dequeue
-        if let Some((enabled,)) = queue_enabled {
-            if !enabled {
-                debug!(queue = %queue_name, "Queue is paused, skipping dequeue");
-                return Ok(None);
-            }
-        }
-
-        let lease_id = Uuid::new_v4().to_string();
-
-        // Also added expires_at check to skip expired jobs
-        let job = sqlx::query_as::<_, Job>(
-            r#"
-            UPDATE jobs
-            SET
-                status = 'processing',
-                assigned_worker_id = $1,
-                lease_id = $2,
-                lease_expires_at = NOW() + make_interval(secs => $5::INT),
-                lease_duration_secs = $5::INT,
-                started_at = NOW(),
-                updated_at = NOW()
-            WHERE id = (
-                SELECT id FROM jobs
-                WHERE
-                    organization_id = $3
-                    AND queue_name = $4
-                    AND status IN ('pending', 'scheduled')
-                    AND (scheduled_at IS NULL OR scheduled_at <= NOW())
-                    AND (expires_at IS NULL OR expires_at > NOW())
-                    AND (dependencies_met IS NULL OR dependencies_met = TRUE)
-                ORDER BY priority DESC, created_at ASC
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING *
-            "#,
-        )
-        .bind(worker_id)
-        .bind(&lease_id)
-        .bind(org_id)
-        .bind(queue_name)
-        .bind(safe_lease_duration as i32)
-        .fetch_optional(&*self.db)
-        .await?;
-
-        if let Some(ref job) = job {
-            debug!(job_id = %job.id, worker_id = %worker_id, "Job dequeued");
-            self.record_history(
-                &job.id,
-                "processing",
-                serde_json::json!({
-                    "worker_id": worker_id,
-                    "lease_id": lease_id
-                }),
-            )
-            .await?;
-        }
-
-        Ok(job)
-    }
-
-    /// Mark a job as completed
-    ///
-    /// This prevents any worker from completing jobs they don't own.
-    pub async fn complete(&self, job_id: &str, result: Option<serde_json::Value>) -> Result<()> {
-        self.complete_with_worker(job_id, None, result).await
-    }
-
-    /// Mark a job as completed with worker verification
-    ///
-    /// Now updates dependencies_met for child jobs when parent completes
-    pub async fn complete_with_worker(
-        &self,
-        job_id: &str,
-        worker_id: Option<&str>,
-        result: Option<serde_json::Value>,
-    ) -> Result<()> {
-        self.complete_with_worker_and_org(job_id, worker_id, None, result)
-            .await
-    }
-
-    /// Mark a job as completed with worker and organization verification
-    ///
-    /// This version includes organization validation to prevent
-    /// workers from completing jobs belonging to different organizations.
-    /// Uses a transaction to ensure job completion and dependency updates are atomic.
-    ///
-    /// # Lease enforcement
-    ///
-    /// When both `worker_id` and `org_id` are provided (public REST/gRPC
-    /// path) the SQL requires `lease_expires_at IS NOT NULL AND
-    /// lease_expires_at > NOW()`. Callers that need to distinguish
-    /// "lease expired" from "not owned" should use
-    /// [`Self::complete_by_worker`] instead.
-    #[instrument(
-        name = "queue.complete",
-        skip(self, result),
-        fields(job_id = %job_id)
-    )]
-    pub async fn complete_with_worker_and_org(
-        &self,
-        job_id: &str,
-        worker_id: Option<&str>,
-        org_id: Option<&str>,
-        result: Option<serde_json::Value>,
-    ) -> Result<()> {
-        // Use transaction to ensure atomicity of job completion and dependency updates
-        let mut tx = self.db.begin().await?;
-
-        let result_json = result.clone().and_then(|r| serde_json::to_string(&r).ok());
-
-        let query_result = match (worker_id, org_id) {
-            // Verify both worker and organization ownership + lease still valid
-            (Some(wid), Some(oid)) => {
-                sqlx::query(
-                    r#"
-                    UPDATE jobs
-                    SET
-                        status = 'completed',
-                        result = $1::JSONB,
-                        completed_at = NOW(),
-                        updated_at = NOW()
-                    WHERE id = $2
-                      AND assigned_worker_id = $3
-                      AND organization_id = $4
-                      AND status = 'processing'
-                      AND lease_expires_at IS NOT NULL
-                      AND lease_expires_at > NOW()
-                    "#,
-                )
-                .bind(&result_json)
-                .bind(job_id)
-                .bind(wid)
-                .bind(oid)
-                .execute(&mut *tx)
-                .await?
-            }
-            // Worker verification only (for backward compatibility) + lease still valid
-            (Some(wid), None) => {
-                sqlx::query(
-                    r#"
-                    UPDATE jobs
-                    SET
-                        status = 'completed',
-                        result = $1::JSONB,
-                        completed_at = NOW(),
-                        updated_at = NOW()
-                    WHERE id = $2
-                      AND assigned_worker_id = $3
-                      AND status = 'processing'
-                      AND lease_expires_at IS NOT NULL
-                      AND lease_expires_at > NOW()
-                    "#,
-                )
-                .bind(&result_json)
-                .bind(job_id)
-                .bind(wid)
-                .execute(&mut *tx)
-                .await?
-            }
-            // No worker verification (for internal use only)
-            (None, _) => {
-                sqlx::query(
-                    r#"
-                    UPDATE jobs
-                    SET
-                        status = 'completed',
-                        result = $1::JSONB,
-                        completed_at = NOW(),
-                        updated_at = NOW()
-                    WHERE id = $2
-                    "#,
-                )
-                .bind(&result_json)
-                .bind(job_id)
-                .execute(&mut *tx)
-                .await?
-            }
-        };
-
-        if query_result.rows_affected() == 0 && worker_id.is_some() {
-            tx.rollback().await?;
-            warn!(job_id = %job_id, "Job completion failed - not owned by worker, not processing, or lease expired");
-            return Err(anyhow::anyhow!(
-                "Job not found, not owned by worker, or lease expired"
-            ));
-        }
-
-        // Unblock children gated on this job. `parent_job_id` is the legacy
-        // single-parent edge; the same child can also wait on `job_dependencies`
-        // rows (added at create, or later via POST /jobs/{id}/dependencies).
-        // The completion trigger already stored `check_job_dependencies_met`.
-        // Forcing TRUE from `parent_job_id` alone overwrote that FALSE when
-        // another dependency was still pending, and claim treats TRUE as ready.
-        // Recompute the flag. A child whose only edge is the completed parent
-        // (no `job_dependencies` rows, or only that parent) still becomes TRUE.
-        // SECURITY: Include organization_id when available for defense-in-depth
-        let update_result = if let Some(oid) = org_id {
-            sqlx::query(
-                r#"
-                UPDATE jobs
-                SET
-                    dependencies_met = recomputed.met,
-                    updated_at = NOW()
-                FROM (
-                    -- One call per child: the function used to run in SET and
-                    -- again in WHERE. It is VOLATILE, so this subquery is not
-                    -- pulled up into the outer query.
-                    SELECT id, check_job_dependencies_met(id) AS met
-                    FROM jobs
-                    WHERE parent_job_id = $1
-                      AND organization_id = $2
-                      AND status IN ('pending', 'scheduled')
-                ) recomputed
-                WHERE jobs.id = recomputed.id
-                  AND jobs.parent_job_id = $1
-                  AND jobs.organization_id = $2
-                  AND jobs.status IN ('pending', 'scheduled')
-                  AND jobs.dependencies_met IS DISTINCT FROM recomputed.met
-                  AND NOT EXISTS (
-                      -- Single-parent (`parent_job_id`) edges only; multi-parent
-                      -- workflow dependencies live in `job_dependencies`.
-                      -- SECURITY: Include organization_id in subquery for cross-tenant isolation
-                      SELECT 1 FROM jobs parent
-                      WHERE parent.id = jobs.parent_job_id
-                        AND parent.organization_id = $2
-                        AND parent.status NOT IN ('completed')
-                  )
-                "#,
-            )
-            .bind(job_id)
-            .bind(oid)
-            .execute(&mut *tx)
-            .await?
-        } else {
-            // Fallback for internal calls without org context (backward compat)
-            // Uses self-join on organization_id for cross-tenant isolation
-            sqlx::query(
-                r#"
-                UPDATE jobs
-                SET
-                    dependencies_met = recomputed.met,
-                    updated_at = NOW()
-                FROM (
-                    SELECT id, check_job_dependencies_met(id) AS met
-                    FROM jobs
-                    WHERE parent_job_id = $1
-                      AND status IN ('pending', 'scheduled')
-                ) recomputed
-                WHERE jobs.id = recomputed.id
-                  AND jobs.parent_job_id = $1
-                  AND jobs.status IN ('pending', 'scheduled')
-                  AND jobs.dependencies_met IS DISTINCT FROM recomputed.met
-                  AND NOT EXISTS (
-                      SELECT 1 FROM jobs parent
-                      WHERE parent.id = jobs.parent_job_id
-                        AND parent.organization_id = jobs.organization_id
-                        AND parent.status NOT IN ('completed')
-                  )
-                "#,
-            )
-            .bind(job_id)
-            .execute(&mut *tx)
-            .await?
-        };
-
-        // Commit the transaction
-        tx.commit().await?;
-
-        if update_result.rows_affected() > 0 {
-            info!(
-                parent_job_id = %job_id,
-                unblocked_children = update_result.rows_affected(),
-                "Unblocked child jobs after parent completion"
-            );
-        }
-
-        self.record_history(job_id, "completed", serde_json::json!({}))
-            .await?;
-        info!(job_id = %job_id, "Job completed");
-        Ok(())
     }
 
     /// Complete a job for the worker that holds `lease`, in one transaction with
@@ -938,155 +555,6 @@ impl QueueManager {
         })
     }
 
-    /// Mark a job as failed with retry logic
-    ///
-    /// Now requires organization_id to prevent cross-tenant attacks.
-    /// Previously could fail ANY job if attacker knew the job ID.
-    #[instrument(
-        name = "queue.fail",
-        skip(self),
-        fields(
-            job_id = %job_id,
-            org_id = %organization_id
-        )
-    )]
-    pub async fn fail(&self, job_id: &str, organization_id: &str, error: &str) -> Result<()> {
-        // Get job to check retry count - NOW INCLUDES organization_id check
-        let job =
-            sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE id = $1 AND organization_id = $2")
-                .bind(job_id)
-                .bind(organization_id)
-                .fetch_optional(&*self.db)
-                .await?;
-
-        let Some(job) = job else {
-            warn!(job_id = %job_id, organization_id = %organization_id, "Job not found for failure or belongs to different organization");
-            return Ok(());
-        };
-
-        if job.retry_count < job.max_retries {
-            // Exponential backoff (seconds) with small jitter:
-            // 1s, 2s, 4s, 8s, 16s, 32s, 60s (cap) ...
-            //
-            // NOTE: This is intentionally seconds (not minutes) to keep retries responsive and
-            // to match our documentation/examples.
-            // Cap the exponent before pow: max_retries can be up to 100, and
-            // 2^retry_count overflows i64 (panics in debug) well before then. The
-            // backoff is capped at 60s and 2^6 = 64 > 60, so exponent 6 already
-            // saturates the cap — clamp there to avoid the overflow entirely.
-            let backoff_exp = job.retry_count.clamp(0, 6) as u32;
-            let base_backoff_seconds = 2_i64.pow(backoff_exp).min(60);
-            let jitter_ms: i64 = (rand::random::<u16>() % 500) as i64;
-            let next_run = Utc::now()
-                + Duration::seconds(base_backoff_seconds)
-                + Duration::milliseconds(jitter_ms);
-
-            sqlx::query(
-                r#"
-                UPDATE jobs
-                SET
-                    -- Same as fail_by_worker: a backoff is a scheduled job.
-                    status = 'scheduled',
-                    retry_count = $1,
-                    scheduled_at = $2,
-                    last_error = $3,
-                    assigned_worker_id = NULL,
-                    lease_id = NULL,
-                    lease_expires_at = NULL,
-                    updated_at = NOW()
-                WHERE id = $4 AND organization_id = $5
-                "#,
-            )
-            .bind(job.retry_count + 1)
-            .bind(next_run)
-            .bind(error)
-            .bind(job_id)
-            .bind(organization_id)
-            .execute(&*self.db)
-            .await?;
-
-            self.record_history(
-                job_id,
-                "retry_scheduled",
-                serde_json::json!({
-                    "error": error,
-                    "retry_count": job.retry_count + 1,
-                    "next_run": next_run.to_rfc3339(),
-                    "organization_id": organization_id
-                }),
-            )
-            .await?;
-
-            warn!(
-                job_id = %job_id,
-                organization_id = %organization_id,
-                attempt = job.retry_count + 1,
-                next_run = %next_run,
-                "Job will retry"
-            );
-        } else {
-            // Max retries exceeded: move to dead-letter queue.
-            // Status change + audit row in ONE statement — see the equivalent
-            // comment in `fail_by_worker`. Two statements could half-apply.
-            sqlx::query(
-                r#"
-                WITH deadlettered AS (
-                    UPDATE jobs
-                    SET
-                        status = 'deadletter',
-                        last_error = $1,
-                        assigned_worker_id = NULL,
-                        lease_id = NULL,
-                        lease_expires_at = NULL,
-                        updated_at = NOW()
-                    WHERE id = $2 AND organization_id = $3
-                    RETURNING id, organization_id, queue_name, payload
-                )
-                INSERT INTO dead_letter_queue (
-                    id, job_id, organization_id, queue_name, reason,
-                    original_payload, error_details, created_at
-                )
-                SELECT
-                    gen_random_uuid()::TEXT,
-                    d.id,
-                    d.organization_id,
-                    d.queue_name,
-                    $1,
-                    d.payload,
-                    $4::JSONB,
-                    NOW()
-                FROM deadlettered d
-                "#,
-            )
-            .bind(error)
-            .bind(job_id)
-            .bind(organization_id)
-            .bind(serde_json::json!({"final_error": error, "total_retries": job.retry_count}))
-            .execute(&*self.db)
-            .await?;
-
-            self.record_history(
-                job_id,
-                "deadlettered",
-                serde_json::json!({
-                    "error": error,
-                    "total_retries": job.retry_count,
-                    "organization_id": organization_id
-                }),
-            )
-            .await?;
-
-            warn!(
-                job_id = %job_id,
-                organization_id = %organization_id,
-                total_retries = job.retry_count,
-                "Job moved to dead-letter queue"
-            );
-        }
-
-        Ok(())
-    }
-
     /// Renew a job's lease.
     ///
     /// Strict policy: expired leases are **not** extended. If the current
@@ -1149,85 +617,6 @@ impl QueueManager {
         Ok(settle::renew_in(&self.db, lease, requested, default_secs)
             .await?
             .outcome())
-    }
-
-    /// Recover expired leases (run periodically)
-    pub async fn recover_expired_leases(&self) -> Result<i64> {
-        let result = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET
-                status = 'pending',
-                assigned_worker_id = NULL,
-                lease_id = NULL,
-                lease_expires_at = NULL,
-                updated_at = NOW()
-            WHERE
-                status = 'processing'
-                -- `<=` matches scheduler reclaim/deadletter: expiry instant is
-                -- owned by recovery, not left in a neither-usable-nor-reclaimable gap.
-                AND lease_expires_at <= NOW()
-            "#,
-        )
-        .execute(&*self.db)
-        .await?;
-
-        let count = result.rows_affected() as i64;
-        if count > 0 {
-            info!(count = count, "Recovered expired leases");
-        }
-
-        Ok(count)
-    }
-
-    /// Record job history event (see [`record_job_history`]). Never fails
-    /// the main operation (dequeue, complete, fail).
-    async fn record_history(
-        &self,
-        job_id: &str,
-        event_type: &str,
-        details: serde_json::Value,
-    ) -> Result<()> {
-        record_job_history(&self.db, job_id, event_type, details).await;
-        Ok(())
-    }
-
-    /// Get queue depth (pending job count)
-    pub async fn get_queue_depth(&self, org_id: &str, queue_name: &str) -> Result<i64> {
-        let (count,): (i64,) = sqlx::query_as(
-            r#"
-            SELECT COUNT(*)
-            FROM jobs
-            WHERE organization_id = $1
-              AND queue_name = $2
-              AND status IN ('pending', 'scheduled')
-            "#,
-        )
-        .bind(org_id)
-        .bind(queue_name)
-        .fetch_one(&*self.db)
-        .await?;
-
-        Ok(count)
-    }
-
-    /// Get max job age in queue (for monitoring)
-    pub async fn get_max_job_age(&self, org_id: &str, queue_name: &str) -> Result<Option<i64>> {
-        let result: Option<(Option<i64>,)> = sqlx::query_as(
-            r#"
-            SELECT EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::BIGINT
-            FROM jobs
-            WHERE organization_id = $1
-              AND queue_name = $2
-              AND status IN ('pending', 'scheduled')
-            "#,
-        )
-        .bind(org_id)
-        .bind(queue_name)
-        .fetch_optional(&*self.db)
-        .await?;
-
-        Ok(result.and_then(|(age,)| age))
     }
 }
 

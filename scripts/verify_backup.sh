@@ -25,12 +25,19 @@ error() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: $1" >&2
 }
 
-cleanup() {
-    log "Cleaning up test database..."
-    dropdb --if-exists "$TEST_DB" 2>/dev/null || true
-}
+TEST_DB_CREATED=0
+WORK_LOG=$(mktemp)
 
-trap cleanup EXIT
+cleanup() {
+    rm -f "$WORK_LOG"
+    [ "$TEST_DB_CREATED" = 1 ] || return 0
+    log "Cleaning up test database..."
+    # The test database is a full copy of the data: a failed drop must be seen.
+    if ! psql "$DB_URL" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE IF EXISTS $TEST_DB"; then
+        error "Could not drop $TEST_DB: it holds a copy of your data, drop it by hand"
+        exit 1
+    fi
+}
 
 # Get backup file
 BACKUP_FILE="${1:-$BACKUP_DIR/latest.dump}"
@@ -51,10 +58,15 @@ else
     DB_URL="$DATABASE_DIRECT_URL"
 fi
 
-# Extract connection details for createdb/dropdb
-DB_HOST=$(echo "$DB_URL" | sed -n 's/.*@\([^:\/]*\).*/\1/p')
-DB_PORT=$(echo "$DB_URL" | sed -n 's/.*:\([0-9]*\)\/.*/\1/p')
-DB_USER=$(echo "$DB_URL" | sed -n 's/.*\/\/\([^:]*\):.*/\1/p')
+# The test database is reached like the given one: same host, port, user,
+# password and parameters, only the database name differs.
+URL_PATTERN='^(postgres(ql)?://[^/?]*)(/[^?]*)?(\?.*)?$'
+if [[ ! "$DB_URL" =~ $URL_PATTERN ]]; then
+    error "The database URL must have the form postgres://user[:password]@host[:port]/database"
+    exit 1
+fi
+TEST_URL="${BASH_REMATCH[1]}/$TEST_DB${BASH_REMATCH[4]}"
+trap cleanup EXIT
 
 log "Starting backup verification..."
 log "Backup file: $BACKUP_FILE"
@@ -63,18 +75,24 @@ log "File date: $(stat -c %y "$BACKUP_FILE" 2>/dev/null || stat -f %Sm "$BACKUP_
 
 # Create test database
 log "Creating test database: $TEST_DB"
-createdb -h "$DB_HOST" -p "${DB_PORT:-5432}" -U "$DB_USER" "$TEST_DB"
+psql "$DB_URL" -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE $TEST_DB"
+TEST_DB_CREATED=1
 
 # Restore backup
 log "Restoring backup to test database..."
 START_TIME=$(date +%s)
 
-pg_restore \
-    --dbname="postgres://$DB_USER@$DB_HOST:${DB_PORT:-5432}/$TEST_DB" \
-    --verbose \
+# A cut or damaged dump restores its tables and then fails on the data: stop there.
+if ! pg_restore \
+    --dbname="$TEST_URL" \
+    --exit-on-error \
     --no-owner \
     --no-privileges \
-    "$BACKUP_FILE" 2>&1 | while read -r line; do log "pg_restore: $line"; done || true
+    "$BACKUP_FILE" > "$WORK_LOG" 2>&1; then
+    error "Restore failed:"
+    tail -20 "$WORK_LOG" >&2
+    exit 1
+fi
 
 END_TIME=$(date +%s)
 DURATION=$((END_TIME - START_TIME))
@@ -83,12 +101,10 @@ log "Restore completed in ${DURATION}s"
 # Verify data integrity
 log "Verifying data integrity..."
 
-TEST_URL="postgres://$DB_USER@$DB_HOST:${DB_PORT:-5432}/$TEST_DB"
-
-JOBS_COUNT=$(psql "$TEST_URL" -t -c "SELECT COUNT(*) FROM jobs;" 2>/dev/null | tr -d ' ')
-ORGS_COUNT=$(psql "$TEST_URL" -t -c "SELECT COUNT(*) FROM organizations;" 2>/dev/null | tr -d ' ')
-WORKERS_COUNT=$(psql "$TEST_URL" -t -c "SELECT COUNT(*) FROM workers;" 2>/dev/null | tr -d ' ')
-SCHEDULES_COUNT=$(psql "$TEST_URL" -t -c "SELECT COUNT(*) FROM schedules;" 2>/dev/null | tr -d ' ')
+JOBS_COUNT=$(psql "$TEST_URL" -t -c "SELECT COUNT(*) FROM jobs;" | tr -d ' ')
+ORGS_COUNT=$(psql "$TEST_URL" -t -c "SELECT COUNT(*) FROM organizations;" | tr -d ' ')
+WORKERS_COUNT=$(psql "$TEST_URL" -t -c "SELECT COUNT(*) FROM workers;" | tr -d ' ')
+SCHEDULES_COUNT=$(psql "$TEST_URL" -t -c "SELECT COUNT(*) FROM schedules;" | tr -d ' ')
 
 log "Data counts:"
 log "  - Jobs: $JOBS_COUNT"

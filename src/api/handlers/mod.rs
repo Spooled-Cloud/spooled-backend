@@ -52,6 +52,7 @@ pub mod outgoing_webhooks;
 pub mod queues;
 pub mod realtime;
 pub mod schedules;
+mod sign_in_counts;
 pub mod webhooks;
 pub mod workers;
 pub mod workflows;

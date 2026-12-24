@@ -10,13 +10,14 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
+use crate::api::handlers::queues::job_queues_cte;
 use crate::api::AppState;
+use crate::error::AppResult;
 use crate::models::ApiKeyContext;
 
 /// A scheduler that has not finished a loop pass for this long is reported
-/// as down. The loop wakes at least every 5 s; the slowest passes (metrics
-/// aggregate, retention, DB waits of up to the 30 s acquire timeout) stay well
-/// below this.
+/// as down. The loop wakes every second; the slowest passes (DB waits of
+/// up to the 30 s acquire timeout) stay well below this.
 pub const SCHEDULER_STALL_AFTER_SECS: i64 = 120;
 
 /// Liveness of the long-running tasks that share the process with the HTTP
@@ -208,13 +209,83 @@ pub struct RecentActivity {
     pub jobs_failed_1h: i64,
 }
 
+/// The job numbers of the dashboard, read by [`JOB_NUMBERS_SQL`].
+#[derive(sqlx::FromRow)]
+struct JobNumbers {
+    total: i64,
+    created_1h: i64,
+    pending: i64,
+    scheduled: i64,
+    processing: i64,
+    completed_24h: i64,
+    completed_1h: i64,
+    /// Wait (created to started) and work (started to completed) of the jobs
+    /// completed in the last 24 hours.
+    avg_wait_ms: Option<f64>,
+    avg_processing_ms: Option<f64>,
+    deadletter: i64,
+    failed_24h: i64,
+    failed_1h: i64,
+}
+
+/// Each part reads one range of one index: the active jobs (`idx_jobs_active`),
+/// the last day of the completed ones (`idx_jobs_finished`), the failed ones
+/// (`idx_jobs_dead`) and the last hour of the new ones. Only `total` counts all
+/// jobs of the organization; the six statements before this one all did.
+const JOB_NUMBERS_SQL: &str = r#"
+    SELECT
+        (
+            SELECT COUNT(*) FROM jobs
+            WHERE organization_id = $1 AND queue_in_key_scope(queue_name, $2::TEXT[])
+        ) AS total,
+        (
+            SELECT COUNT(*) FROM jobs
+            WHERE organization_id = $1 AND queue_in_key_scope(queue_name, $2::TEXT[])
+              AND created_at > NOW() - INTERVAL '1 hour'
+        ) AS created_1h,
+        active.pending, active.scheduled, active.processing,
+        done.completed_24h, done.completed_1h, done.avg_wait_ms, done.avg_processing_ms,
+        dead.deadletter, dead.failed_24h, dead.failed_1h
+    FROM (
+        SELECT
+            COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+            COUNT(*) FILTER (WHERE status = 'scheduled') AS scheduled,
+            COUNT(*) FILTER (WHERE status = 'processing') AS processing
+        FROM jobs
+        WHERE organization_id = $1 AND queue_in_key_scope(queue_name, $2::TEXT[])
+          AND status IN ('pending', 'processing', 'scheduled')
+    ) active
+    CROSS JOIN (
+        SELECT
+            COUNT(*) AS completed_24h,
+            COUNT(*) FILTER (WHERE completed_at > NOW() - INTERVAL '1 hour') AS completed_1h,
+            (AVG(EXTRACT(EPOCH FROM (started_at - created_at)) * 1000)
+                FILTER (WHERE started_at IS NOT NULL))::FLOAT8 AS avg_wait_ms,
+            (AVG(EXTRACT(EPOCH FROM (completed_at - started_at)) * 1000)
+                FILTER (WHERE started_at IS NOT NULL))::FLOAT8 AS avg_processing_ms
+        FROM jobs
+        WHERE organization_id = $1 AND queue_in_key_scope(queue_name, $2::TEXT[])
+          AND status = 'completed'
+          AND completed_at > NOW() - INTERVAL '24 hours'
+    ) done
+    CROSS JOIN (
+        SELECT
+            COUNT(*) FILTER (WHERE status = 'deadletter') AS deadletter,
+            COUNT(*) FILTER (WHERE updated_at > NOW() - INTERVAL '24 hours') AS failed_24h,
+            COUNT(*) FILTER (WHERE updated_at > NOW() - INTERVAL '1 hour') AS failed_1h
+        FROM jobs
+        WHERE organization_id = $1 AND queue_in_key_scope(queue_name, $2::TEXT[])
+          AND status IN ('failed', 'deadletter')
+    ) dead
+"#;
+
 /// Dashboard data endpoint for UI
 ///
 /// Previously leaked data from ALL organizations - critical privacy violation
 pub async fn dashboard_data(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
-) -> Json<DashboardData> {
+) -> AppResult<Json<DashboardData>> {
     let org_id = &ctx.organization_id;
     let queue_scope = ctx.queue_scope_filter();
 
@@ -242,76 +313,28 @@ pub async fn dashboard_data(
         environment: state.settings.server.environment.to_string(),
     };
 
-    // Get job stats filtered by organization (+ queue scope for restricted keys)
-    let job_stats: (i64, i64, i64, i64, i64) = sqlx::query_as(
-        r#"
-        SELECT 
-            COUNT(*) FILTER (WHERE status = 'pending') as pending,
-            COUNT(*) FILTER (WHERE status = 'scheduled') as scheduled,
-            COUNT(*) FILTER (WHERE status = 'processing') as processing,
-            COUNT(*) FILTER (WHERE status = 'completed' AND completed_at > NOW() - INTERVAL '24 hours') as completed_24h,
-            COUNT(*) FILTER (WHERE status IN ('failed', 'deadletter') AND updated_at > NOW() - INTERVAL '24 hours') as failed_24h
-        FROM jobs
-        WHERE organization_id = $1
-          AND queue_in_key_scope(queue_name, $2::TEXT[])
-        "#
-    )
-    .bind(org_id)
-    .bind(queue_scope)
-    .fetch_one(state.db.pool())
-    .await
-    .unwrap_or((0, 0, 0, 0, 0));
-
-    let (total_jobs,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE organization_id = $1 AND queue_in_key_scope(queue_name, $2::TEXT[])",
-    )
-    .bind(org_id)
-    .bind(queue_scope)
-    .fetch_one(state.db.pool())
-    .await
-    .unwrap_or((0,));
-
-    let (deadletter_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE status = 'deadletter' AND organization_id = $1 AND queue_in_key_scope(queue_name, $2::TEXT[])",
-    )
-    .bind(org_id)
-    .bind(queue_scope)
-    .fetch_one(state.db.pool())
-    .await
-    .unwrap_or((0,));
-
-    // Calculate average wait time (time from created to started) and processing time (started to completed)
-    // Only consider jobs completed in the last 24 hours for relevant metrics
-    let timing_stats: (Option<f64>, Option<f64>) = sqlx::query_as(
-        r#"
-        SELECT 
-            AVG(EXTRACT(EPOCH FROM (started_at - created_at)) * 1000)::FLOAT8 as avg_wait_ms,
-            AVG(EXTRACT(EPOCH FROM (completed_at - started_at)) * 1000)::FLOAT8 as avg_processing_ms
-        FROM jobs
-        WHERE organization_id = $1
-          AND queue_in_key_scope(queue_name, $2::TEXT[])
-          AND status = 'completed'
-          AND completed_at > NOW() - INTERVAL '24 hours'
-          AND started_at IS NOT NULL
-          AND completed_at IS NOT NULL
-        "#,
-    )
-    .bind(org_id)
-    .bind(queue_scope)
-    .fetch_one(state.db.pool())
-    .await
-    .unwrap_or((None, None));
-
+    // Job numbers filtered by organization (+ queue scope for restricted keys).
+    // A database error is an error: it used to read as a dashboard full of zeros.
+    let numbers: JobNumbers = sqlx::query_as(JOB_NUMBERS_SQL)
+        .bind(org_id)
+        .bind(queue_scope)
+        .fetch_one(state.db.pool())
+        .await?;
     let jobs = JobSummaryStats {
-        total: total_jobs,
-        pending: job_stats.0,
-        scheduled: job_stats.1,
-        processing: job_stats.2,
-        completed_24h: job_stats.3,
-        failed_24h: job_stats.4,
-        deadletter: deadletter_count,
-        avg_wait_time_ms: timing_stats.0,
-        avg_processing_time_ms: timing_stats.1,
+        total: numbers.total,
+        pending: numbers.pending,
+        scheduled: numbers.scheduled,
+        processing: numbers.processing,
+        completed_24h: numbers.completed_24h,
+        failed_24h: numbers.failed_24h,
+        deadletter: numbers.deadletter,
+        avg_wait_time_ms: numbers.avg_wait_ms,
+        avg_processing_time_ms: numbers.avg_processing_ms,
+    };
+    let recent_activity = RecentActivity {
+        jobs_created_1h: numbers.created_1h,
+        jobs_completed_1h: numbers.completed_1h,
+        jobs_failed_1h: numbers.failed_1h,
     };
 
     // Get queue summary filtered by organization
@@ -321,48 +344,47 @@ pub async fn dashboard_data(
     // Implicit queues (jobs and no config row) stay, as GET /queues does.
     // Paused rows sort first so the 20-name cap does not hide them behind
     // queues that still have jobs.
-    let queues: Vec<QueueSummary> = sqlx::query_as(
+    let queues: Vec<QueueSummary> = sqlx::query_as(concat!(
+        job_queues_cte!(),
         r#"
-        SELECT name, pending, processing, enabled
-        FROM (
+        , listed AS (
+            SELECT name, enabled
+            FROM (
+                SELECT queue_name AS name, enabled
+                FROM queue_config
+                WHERE organization_id = $1
+                UNION ALL
+                SELECT queue_name, TRUE
+                FROM job_queues
+                WHERE queue_name IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM queue_config qc
+                      WHERE qc.organization_id = $1
+                        AND qc.queue_name = job_queues.queue_name
+                  )
+            ) queues
+            WHERE queue_in_key_scope(name, $2::TEXT[])
+            ORDER BY enabled ASC, name ASC
+            LIMIT 20
+        )
+        SELECT listed.name, active.pending, active.processing, listed.enabled
+        FROM listed
+        CROSS JOIN LATERAL (
             SELECT
-                qc.queue_name AS name,
-                COUNT(j.id) FILTER (WHERE j.status = 'pending') AS pending,
-                COUNT(j.id) FILTER (WHERE j.status = 'processing') AS processing,
-                qc.enabled AS enabled
-            FROM queue_config qc
-            LEFT JOIN jobs j
-              ON j.organization_id = qc.organization_id
-             AND j.queue_name = qc.queue_name
-             AND queue_in_key_scope(j.queue_name, $2::TEXT[])
-            WHERE qc.organization_id = $1
-              AND queue_in_key_scope(qc.queue_name, $2::TEXT[])
-            GROUP BY qc.queue_name, qc.enabled
-            UNION ALL
-            SELECT
-                j.queue_name AS name,
-                COUNT(*) FILTER (WHERE j.status = 'pending') AS pending,
-                COUNT(*) FILTER (WHERE j.status = 'processing') AS processing,
-                TRUE AS enabled
-            FROM jobs j
-            WHERE j.organization_id = $1
-              AND queue_in_key_scope(j.queue_name, $2::TEXT[])
-              AND NOT EXISTS (
-                  SELECT 1 FROM queue_config qc
-                  WHERE qc.organization_id = j.organization_id
-                    AND qc.queue_name = j.queue_name
-              )
-            GROUP BY j.queue_name
-        ) queues
-        ORDER BY enabled ASC, name ASC
-        LIMIT 20
-        "#,
-    )
+                COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                COUNT(*) FILTER (WHERE status = 'processing') AS processing
+            FROM jobs
+            WHERE organization_id = $1
+              AND queue_name = listed.name
+              AND status IN ('pending', 'processing', 'scheduled')
+        ) active
+        ORDER BY listed.enabled ASC, listed.name ASC
+        "#
+    ))
     .bind(org_id)
     .bind(queue_scope)
     .fetch_all(state.db.pool())
-    .await
-    .unwrap_or_default()
+    .await?
     .into_iter()
     .map(
         |(name, pending, processing, enabled): (String, i64, i64, bool)| QueueSummary {
@@ -400,8 +422,7 @@ pub async fn dashboard_data(
         .bind(org_id)
         .bind(allowed)
         .fetch_one(state.db.pool())
-        .await
-        .unwrap_or((0, 0))
+        .await?
     } else {
         sqlx::query_as(
             r#"
@@ -417,8 +438,7 @@ pub async fn dashboard_data(
         )
         .bind(org_id)
         .fetch_one(state.db.pool())
-        .await
-        .unwrap_or((0, 0))
+        .await?
     };
 
     let workers = WorkerSummary {
@@ -427,37 +447,13 @@ pub async fn dashboard_data(
         unhealthy: worker_stats.0 - worker_stats.1,
     };
 
-    // Get recent activity filtered by organization
-    let recent: (i64, i64, i64) = sqlx::query_as(
-        r#"
-        SELECT 
-            COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour') as created,
-            COUNT(*) FILTER (WHERE completed_at > NOW() - INTERVAL '1 hour' AND status = 'completed') as completed,
-            COUNT(*) FILTER (WHERE updated_at > NOW() - INTERVAL '1 hour' AND status IN ('failed', 'deadletter')) as failed
-        FROM jobs
-        WHERE organization_id = $1
-          AND queue_in_key_scope(queue_name, $2::TEXT[])
-        "#
-    )
-    .bind(org_id)
-    .bind(queue_scope)
-    .fetch_one(state.db.pool())
-    .await
-    .unwrap_or((0, 0, 0));
-
-    let recent_activity = RecentActivity {
-        jobs_created_1h: recent.0,
-        jobs_completed_1h: recent.1,
-        jobs_failed_1h: recent.2,
-    };
-
-    Json(DashboardData {
+    Ok(Json(DashboardData {
         system,
         jobs,
         queues,
         workers,
         recent_activity,
-    })
+    }))
 }
 
 #[cfg(test)]

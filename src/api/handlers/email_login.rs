@@ -18,44 +18,74 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 use validator::Validate;
 
+use super::sign_in_counts::{Bucket, SignInCounts, Spend};
 use crate::api::middleware::client_ip::{resolve_client_addr, PeerAddr};
 use crate::api::middleware::validation::ValidatedJson;
 use crate::api::AppState;
 use crate::config::{EmailProvider, RegistrationMode};
 use crate::error::{AppError, AppResult, ErrorResponse};
 
-/// Login-code guesses per (address, client IP) per code-validity window, and
-/// the per-code attempt cap of billing-email codes (and of login codes while
-/// Redis is unavailable).
+/// How long a code is valid after it was mailed, in minutes. Asking again mails
+/// the same code and starts this time afresh.
+const CODE_VALIDITY_MINUTES: i32 = 10;
+/// A code is mailed again until this many minutes after it was made; then a new
+/// one takes its place.
+const CODE_REUSE_MINUTES: i32 = 50;
+
+// Limits on signing in by email. Anybody can ask for a code and type one, for any
+// address, so what strangers do must not keep the owner out:
+//
+// - Limits that refuse are counted per client network, or per address and client
+//   network. There is one valid code per address, and nobody but its user ends it.
+// - Limits per address over all networks are there against floods of mail and
+//   against guessing from many networks. The first only leaves out mails that
+//   would repeat a code. The second is the one that can refuse the owner, so a
+//   network that has signed in with the address before is outside of it, and a new
+//   one gets its first tries up to a higher limit.
+
+/// Codes one client network may ask for per minute, for any address.
+const MAX_STARTS_PER_CLIENT_PER_MINUTE: i32 = 3;
+/// Codes one client network may ask for per hour, for any address.
+const MAX_STARTS_PER_CLIENT_PER_HOUR: i32 = 10;
+/// Codes one client network may ask for per hour, for the same address.
+const MAX_STARTS_PER_ADDRESS_AND_CLIENT: i32 = 5;
+/// Mails to one address per hour. Beyond them, asking keeps the code valid that
+/// is in the mailbox and sends nothing.
+const MAX_CODE_MAILS_PER_ADDRESS: i32 = 20;
+
+/// Wrong codes one client network may type for an address. Asking for a code gives
+/// new tries.
+const MAX_TRIES_PER_CLIENT: i32 = 5;
+/// The same per hour, however often a code is asked for.
+const MAX_TRIES_PER_CLIENT_PER_HOUR: i32 = 10;
+/// Wrong codes per address and hour from all networks that never signed in with it.
+const MAX_TRIES_PER_ADDRESS: i32 = 40;
+/// The same limit for the first [`FIRST_TRIES`] of a network in an hour. Together
+/// they bound guessing: 120 tries an hour at one code out of 10^6.
+const MAX_FIRST_TRIES_PER_ADDRESS: i32 = 120;
+const FIRST_TRIES: i32 = 2;
+/// Wrong tries of one login code. It ends then for networks that never signed in
+/// with the address, and whoever asks next gets a new one. Reached only together
+/// with the limit above, or by a code that is used across two of its hours.
+const MAX_TRIES_PER_CODE: i32 = MAX_FIRST_TRIES_PER_ADDRESS;
+
+/// Wrong tries of one billing-email code. Only keys of the organization that asked
+/// for it can type it, so the code itself ends.
 const MAX_CODE_ATTEMPTS: i32 = 5;
-/// Login-code guesses per address from all clients per code-validity window.
-///
-/// Only a caller spread over more than four client addresses (IPv6: /64s) can
-/// exhaust it, and it costs the owner a wait of at most one window, never
-/// their codes.
-/// With at most [`MAX_CODES_PER_HOUR`] codes per address, a code alive for one
-/// window, and each guess compared with every live code, it bounds a
-/// distributed brute force to roughly 200 code comparisons per address per
-/// hour out of 10^6 possible codes.
-const MAX_VERIFY_ATTEMPTS_PER_EMAIL: i32 = 20;
-/// Per-code attempt cap of a login code while the Redis budgets are enforced.
-///
-/// Above the per-address ceiling (a code's life can straddle two windows), so
-/// guessing within the budgets never invalidates a code: a stranger can make
-/// the owner wait, but cannot make them start over.
-const MAX_ATTEMPTS_PER_LOGIN_CODE: i32 = 2 * MAX_VERIFY_ATTEMPTS_PER_EMAIL;
-/// Login code validity in minutes
-const CODE_VALIDITY_MINUTES: i64 = 10;
-/// Rate limit: max codes per email per hour
-const MAX_CODES_PER_HOUR: i64 = 5;
+/// Billing-email codes per organization and hour, for whatever addresses.
+const MAX_CONFIRMATIONS_PER_ORG: i32 = 5;
+/// Billing-email codes per client network and hour, for whatever organizations.
+const MAX_CONFIRMATIONS_PER_CLIENT: i32 = 10;
+/// Wrong billing-email codes per address and hour from all organizations.
+const MAX_CONFIRMATION_TRIES_PER_ADDRESS: i32 = 50;
+
+const MINUTE: i64 = 60;
+const HOUR: i64 = 3600;
+
 /// Rate limit: max email checks per IP per minute
 const MAX_EMAIL_CHECKS_PER_MINUTE: i64 = 10;
 /// Rate limit: max email checks per IP per hour
 const MAX_EMAIL_CHECKS_PER_HOUR: i64 = 60;
-/// Rate limit: login-code requests per client IP per minute (burst)
-const MAX_STARTS_PER_IP_PER_MINUTE: u32 = 3;
-/// Rate limit: login-code requests per client IP per hour
-const MAX_STARTS_PER_IP_PER_HOUR: u32 = 10;
 /// Upper bound for one Turnstile siteverify call.
 const TURNSTILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -126,28 +156,20 @@ fn wait_text(secs: u64) -> String {
     }
 }
 
-/// Outcome of spending one unit of a fixed-window budget kept in Redis.
-enum Budget {
-    Spent,
-    /// Exhausted; the window resets in this many seconds.
-    Exhausted(u64),
-    /// No Redis configured, or it failed: the caller picks its fallback.
-    Unavailable,
-}
-
-async fn spend_budget(state: &AppState, key: &str, limit: u32, window_secs: u64) -> Budget {
-    let Some(ref cache) = state.cache else {
-        return Budget::Unavailable;
-    };
-    match cache.check_rate_limit(key, limit.max(1), window_secs).await {
-        Ok(result) if !result.allowed => {
-            Budget::Exhausted((result.reset_at - Utc::now()).num_seconds().max(1) as u64)
-        }
-        Ok(_) => Budget::Spent,
-        Err(e) => {
-            warn!(error = %e, "Redis error while spending an email-login budget");
-            Budget::Unavailable
-        }
+/// Spend one unit of a limit, or refuse with `reason` and the wait.
+async fn spend_or_refuse(
+    counts: &SignInCounts<'_>,
+    bucket: &Bucket,
+    limit: i32,
+    window_secs: i64,
+    reason: &str,
+) -> Result<i32, EmailCodeError> {
+    match counts.spend(bucket, limit, window_secs).await? {
+        Spend::Counted(count) => Ok(count),
+        Spend::Refused(wait) => Err(too_many_requests(
+            format!("{reason} try again in {}.", wait_text(wait)),
+            wait,
+        )),
     }
 }
 
@@ -158,7 +180,7 @@ const VERIFIED_ORG_BY_EMAIL: &str = "SELECT id FROM organizations \
      WHERE lower(billing_email) = $1 \
        AND billing_email_verified_at IS NOT NULL \
        AND plan_tier <> 'deleted' \
-     ORDER BY billing_email_verified_at ASC \
+     ORDER BY billing_email_verified_at ASC, id ASC \
      LIMIT 1";
 
 /// Prefix for billing-email verification codes stored in `email_login_codes`.
@@ -333,44 +355,6 @@ fn extract_client_ip(
     )
 }
 
-/// Per-client throttle on `POST /auth/email/start`.
-///
-/// The per-address cap does nothing against one client mailing many different
-/// addresses (mail bombing third parties, burning the sender's reputation and
-/// provider quota). Fails open without Redis like the other throttles here,
-/// and denies when `RATE_LIMIT_FAIL_CLOSED` is set.
-async fn check_start_rate_limit(state: &AppState, client_ip: &str) -> Result<(), EmailCodeError> {
-    for (window, limit, window_secs) in [
-        ("minute", MAX_STARTS_PER_IP_PER_MINUTE, 60),
-        ("hour", MAX_STARTS_PER_IP_PER_HOUR, 3600),
-    ] {
-        let key = format!("email_start:{window}:{client_ip}");
-        match spend_budget(state, &key, limit, window_secs).await {
-            Budget::Spent => {}
-            Budget::Exhausted(retry_after) => {
-                warn!(ip = %client_ip, window, "Email login start rate limit exceeded");
-                return Err(too_many_requests(
-                    format!(
-                        "Too many login codes requested from this network. Please try again in {}.",
-                        wait_text(retry_after)
-                    ),
-                    retry_after,
-                ));
-            }
-            Budget::Unavailable if state.settings.rate_limit.fail_closed_on_redis_error => {
-                warn!("Email login start throttle unavailable; denying (RATE_LIMIT_FAIL_CLOSED)");
-                return Err(too_many_requests(
-                    "Login codes are temporarily unavailable. Please try again shortly."
-                        .to_string(),
-                    5,
-                ));
-            }
-            Budget::Unavailable => return Ok(()),
-        }
-    }
-    Ok(())
-}
-
 /// Cloudflare Turnstile siteverify answer.
 #[derive(Debug, Deserialize)]
 struct TurnstileVerdict {
@@ -471,9 +455,28 @@ pub async fn start(
     ValidatedJson(request): ValidatedJson<StartEmailLoginRequest>,
 ) -> Result<Json<StartEmailLoginResponse>, EmailCodeError> {
     // Per client first: it is cheap, and it also bounds how often one client
-    // can make us call Turnstile.
+    // can make us call Turnstile, or mail many different addresses.
     let client_ip = extract_client_ip(&state, &headers, peer);
-    check_start_rate_limit(&state, &client_ip).await?;
+    let counts = SignInCounts::new(&state);
+    let client_hour = counts.bucket("ask-hour", &[&client_ip]);
+    for (bucket, limit, window) in [
+        (
+            &counts.bucket("ask-minute", &[&client_ip]),
+            MAX_STARTS_PER_CLIENT_PER_MINUTE,
+            MINUTE,
+        ),
+        (&client_hour, MAX_STARTS_PER_CLIENT_PER_HOUR, HOUR),
+    ] {
+        spend_or_refuse(
+            &counts,
+            bucket,
+            limit,
+            window,
+            "Too many login codes requested from this network. Please",
+        )
+        .await
+        .inspect_err(|_| warn!(ip = %client_ip, "Too many login codes requested"))?;
+    }
 
     if let Some(secret) = state.settings.turnstile.secret_key.as_deref() {
         let remote_ip = resolve_client_addr(&headers, peer, &state.settings.trusted_proxy);
@@ -481,32 +484,25 @@ pub async fn start(
             &state.settings.turnstile.verify_url,
             secret,
             request.turnstile_token.as_deref(),
-            remote_ip.as_deref(),
+            remote_ip.map(|ip| ip.to_string()).as_deref(),
         )
         .await?;
     }
 
     let email = request.email.to_lowercase().trim().to_string();
 
-    // Rate limit: check how many codes sent in the last hour
-    let recent_codes: (i64,) = sqlx::query_as(
-        r#"
-        SELECT COUNT(*) 
-        FROM email_login_codes 
-        WHERE email = $1 AND created_at > NOW() - INTERVAL '1 hour'
-        "#,
+    let client_address = counts.bucket("ask-address", &[&email, &client_ip]);
+    spend_or_refuse(
+        &counts,
+        &client_address,
+        MAX_STARTS_PER_ADDRESS_AND_CLIENT,
+        HOUR,
+        "A code was sent to this address several times. Use the one in the newest mail, or",
     )
-    .bind(&email)
-    .fetch_one(state.db.pool())
-    .await?;
-
-    if recent_codes.0 >= MAX_CODES_PER_HOUR {
-        warn!(email = %mask_email(&email), "Email login rate limit exceeded");
-        return Err(AppError::RateLimit(
-            "Too many login attempts. Please try again later.".to_string(),
-        )
-        .into());
-    }
+    .await
+    .inspect_err(|_| {
+        warn!(ip = %client_ip, email = %mask_email(&email), "Too many login codes requested");
+    })?;
 
     // Check if email is associated with an organization
     let org: Option<(String,)> = sqlx::query_as(VERIFIED_ORG_BY_EMAIL)
@@ -516,30 +512,36 @@ pub async fn start(
 
     let org_id = org.map(|(id,)| id);
 
-    // Generate a 6-digit code
-    let code: String = {
-        let mut rng = rand::rng();
-        format!("{:06}", rng.random_range(0..1000000))
-    };
+    let code = current_code(&state, &email, CodePurpose::Login, org_id.as_deref()).await?;
+    counts
+        .clear(&[&counts.bucket("try", &[&email, &client_ip])])
+        .await?;
 
-    // Send first, store second: the row is what counts against the address's
-    // hourly allowance, so a code the provider failed to deliver must not use
-    // one up (an outage used to lock users out for the hour).
-    send_login_code_email(&state, &email, &code).await?;
-
-    let expires_at = Utc::now() + Duration::minutes(CODE_VALIDITY_MINUTES);
-    sqlx::query(
-        r#"
-        INSERT INTO email_login_codes (email, code, organization_id, expires_at)
-        VALUES ($1, $2, $3, $4)
-        "#,
-    )
-    .bind(&email)
-    .bind(&code)
-    .bind(&org_id)
-    .bind(expires_at)
-    .execute(state.db.pool())
-    .await?;
+    // Beyond the limit a mail is left out only if it would repeat a code that has
+    // arrived, and never for a network the owner has signed in from.
+    let mails = counts.bucket("mail", &[&email]);
+    let mailed = counts.bucket("mailed", &[&code.id.to_string()]);
+    let known = counts.bucket("signed-in", &[&email, &client_ip]);
+    let within_limit = matches!(
+        counts
+            .spend(&mails, MAX_CODE_MAILS_PER_ADDRESS, HOUR)
+            .await?,
+        Spend::Counted(_)
+    );
+    if within_limit || counts.is_known(&known).await? || !counts.is_known(&mailed).await? {
+        if let Err(e) = send_code_email(&state, &email, &code.code, CodePurpose::Login).await {
+            // A mail that did not go out uses up nothing for the hour.
+            for bucket in [&client_hour, &client_address] {
+                counts.give_back(bucket).await?;
+            }
+            if within_limit {
+                counts.give_back(&mails).await?;
+            }
+            return Err(e.into());
+        }
+        counts.spend(&mailed, i32::MAX, HOUR).await?;
+    }
+    counts.prune().await;
 
     // Mask email for response
     let masked_email = mask_email(&email);
@@ -633,21 +635,9 @@ pub async fn verify(
     let email = request.email.to_lowercase().trim().to_string();
     let code = request.code.trim().to_string();
 
-    // Consider EVERY live code for this address, not just the newest.
-    //
-    // Selecting only the newest coupled two unrelated things: issuing a code and
-    // invalidating the previous one. Because `start()` is unauthenticated and
-    // keyed solely on someone else's address, anyone who knew a victim's email
-    // could call it to supersede the code the victim had just received — the
-    // victim's code would then never be the newest and could never verify. After
-    // MAX_CODES_PER_HOUR issuances the victim also could not obtain a fresh one,
-    // producing an hour-long login lockout repeatable indefinitely.
-    //
-    // Guesses are bounded per address by the budgets below and per code by the
-    // attempt cap, so this grants the attacker no extra guesses.
-    let candidates: Vec<(Uuid, String, Option<String>, i32)> = sqlx::query_as(
+    let valid: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT id, code, organization_id, attempts
+        SELECT id, code, organization_id
         FROM email_login_codes
         WHERE email = $1
           AND expires_at > NOW()
@@ -658,82 +648,50 @@ pub async fn verify(
           -- Billing-email verification codes prove an address for one org;
           -- accepting them here would log their recipient into that org.
           AND code NOT LIKE 'verify:%'
-        ORDER BY created_at DESC
-        LIMIT $2
+        ORDER BY created_at DESC, id
+        LIMIT 1
         "#,
     )
     .bind(&email)
-    .bind(MAX_CODES_PER_HOUR)
-    .fetch_all(state.db.pool())
+    .fetch_optional(state.db.pool())
     .await?;
 
-    if candidates.is_empty() {
+    let Some((code_id, stored_code, org_id)) = valid else {
         warn!(email = %mask_email(&email), "No valid login code found");
         return Err(AppError::Authentication(
             "Invalid or expired code. Please request a new one.".to_string(),
         )
         .into());
-    }
+    };
 
-    // Attempt budgets. Comparing a guess against every live code (which is
-    // what stops a third party from invalidating the victim's code) would
-    // otherwise multiply the attacker's reach: with five codes outstanding, one
-    // request tests five values while burning one per-code attempt.
+    // Counted before the comparison, so that parallel requests cannot share a try.
     let client_ip = extract_client_ip(&state, &headers, peer);
-    let budgets_enforced = spend_verify_attempt(&state, &email, &client_ip).await?;
-    // Without Redis the per-code cap is the only bound left, so it falls back
-    // to the strict budget (a stranger can then spend the owner's code, as
-    // before the budgets were keyed per client).
-    let per_code_cap = if budgets_enforced {
-        MAX_ATTEMPTS_PER_LOGIN_CODE
-    } else {
-        MAX_CODE_ATTEMPTS
-    };
+    let tries = LoginTries::spend(&state, &email, &client_ip)
+        .await
+        .inspect_err(|_| {
+            warn!(ip = %client_ip, email = %mask_email(&email), "Too many login codes tried");
+        })?;
 
-    // Constant-time compare against each candidate. On a match we charge the
-    // attempt to THAT row; with no match we charge the newest, so a wrong guess
-    // still burns exactly one attempt and the cap cannot be sidestepped by
-    // spreading guesses across rows.
-    let matched = candidates
-        .iter()
-        .find(|(_, stored, _, _)| constant_time_compare(&code, stored));
-
-    let (code_id, stored_code, org_id, _attempts) = match matched {
-        Some(hit) => hit.clone(),
-        None => candidates[0].clone(),
-    };
-
-    // Atomically consume one attempt. Combining the cap check and the increment into a
-    // single conditional UPDATE (guarded by `attempts < MAX`) is what makes the cap safe
-    // under concurrency: the previous read-then-check-then-increment let many parallel
-    // verifications all read a low `attempts`, all pass the guard, and all get a guess —
-    // bypassing the per-code lockout and amplifying brute force against the code space.
-    let new_attempts: Option<(i32,)> = sqlx::query_as(
+    let charged = sqlx::query(
         "UPDATE email_login_codes SET attempts = attempts + 1 \
-         WHERE id = $1 AND attempts < $2 RETURNING attempts",
+         WHERE id = $1 AND (attempts < $2 OR $3)",
     )
     .bind(code_id)
-    .bind(per_code_cap)
-    .fetch_optional(state.db.pool())
+    .bind(MAX_TRIES_PER_CODE)
+    .bind(tries.shared.is_none())
+    .execute(state.db.pool())
     .await?;
-
-    let Some((attempts_now,)) = new_attempts else {
-        // Cap already reached (this row's attempts are >= MAX): invalidate and reject.
-        sqlx::query("UPDATE email_login_codes SET used_at = NOW() WHERE id = $1")
-            .bind(code_id)
-            .execute(state.db.pool())
-            .await?;
-
+    if charged.rows_affected() == 0 {
         return Err(AppError::Authentication(
             "Too many attempts. Please request a new code.".to_string(),
         )
         .into());
-    };
+    }
 
     // SECURITY: Use constant-time comparison to prevent timing attacks
     // An attacker could otherwise determine the correct code digit-by-digit
     if !constant_time_compare(&code, &stored_code) {
-        warn!(email = %mask_email(&email), attempts = attempts_now, "Invalid login code");
+        warn!(email = %mask_email(&email), "Invalid login code");
         return Err(AppError::Authentication("Invalid code".to_string()).into());
     }
 
@@ -753,6 +711,7 @@ pub async fn verify(
         )
         .into());
     }
+    tries.succeeded().await?;
 
     // Check if organization exists
     match org_id {
@@ -874,54 +833,176 @@ pub async fn verify(
     }
 }
 
-/// Spend one login-code guess against `email` from `client_ip`.
+/// The tries a login code is typed with, counted per address and client network.
+struct LoginTries<'a> {
+    counts: SignInCounts<'a>,
+    own: Bucket,
+    own_hour: Bucket,
+    /// The tries of all networks at this address; `None` for a network that has
+    /// signed in with it.
+    shared: Option<Bucket>,
+    signed_in: Bucket,
+}
+
+impl<'a> LoginTries<'a> {
+    /// Count one try, or refuse it. A network over its own limits is not counted
+    /// for the address, so one network cannot use up what is there for all.
+    async fn spend(
+        state: &'a AppState,
+        email: &str,
+        client_ip: &str,
+    ) -> Result<Self, EmailCodeError> {
+        let counts = SignInCounts::new(state);
+        let own = counts.bucket("try", &[email, client_ip]);
+        let own_hour = counts.bucket("try-hour", &[email, client_ip]);
+        let signed_in = counts.bucket("signed-in", &[email, client_ip]);
+        spend_or_refuse(
+            &counts,
+            &own,
+            MAX_TRIES_PER_CLIENT,
+            i64::from(CODE_VALIDITY_MINUTES) * MINUTE,
+            "Too many attempts. Request a new code, or",
+        )
+        .await?;
+        let this_hour = spend_or_refuse(
+            &counts,
+            &own_hour,
+            MAX_TRIES_PER_CLIENT_PER_HOUR,
+            HOUR,
+            "Too many attempts. Please",
+        )
+        .await?;
+        let shared = if counts.is_known(&signed_in).await? {
+            None
+        } else {
+            let shared = counts.bucket("try-address", &[email]);
+            let limit = if this_hour <= FIRST_TRIES {
+                MAX_FIRST_TRIES_PER_ADDRESS
+            } else {
+                MAX_TRIES_PER_ADDRESS
+            };
+            spend_or_refuse(
+                &counts,
+                &shared,
+                limit,
+                HOUR,
+                "Too many attempts for this address. Please",
+            )
+            .await?;
+            Some(shared)
+        };
+        Ok(Self {
+            counts,
+            own,
+            own_hour,
+            shared,
+            signed_in,
+        })
+    }
+
+    /// The code was right: only wrong tries count, and this network belongs to
+    /// the reader of the mailbox.
+    async fn succeeded(self) -> Result<(), EmailCodeError> {
+        self.counts.clear(&[&self.own, &self.own_hour]).await?;
+        if let Some(shared) = &self.shared {
+            self.counts.give_back(shared).await?;
+        }
+        self.counts.remember(&self.signed_in).await?;
+        Ok(())
+    }
+}
+
+/// The valid code of an address, as it was mailed.
+struct CurrentCode {
+    id: Uuid,
+    code: String,
+}
+
+/// The code to mail to `email`: the valid one, with its time started afresh, or a
+/// new one that replaces it.
 ///
-/// Two budgets per code-validity window:
-/// - [`MAX_CODE_ATTEMPTS`] per (address, client): the strict one. Keyed on the
-///   address alone it let anyone who knew an address lock its owner out with
-///   five wrong guesses, and requesting a new code did not help.
-/// - [`MAX_VERIFY_ATTEMPTS_PER_EMAIL`] per address: the ceiling for a guesser
-///   spread over many clients. It only makes everyone wait for the window to
-///   end; codes stay valid.
-///
-/// A client over its own budget is not charged to the ceiling, so one client
-/// cannot spend it for everyone. Returns whether the budgets were enforced
-/// (false without a working Redis).
-async fn spend_verify_attempt(
+/// One code is valid at a time, and asking for one again does not end it. A
+/// stranger who asks for the address of somebody else therefore cannot take the
+/// code away that its owner has just received. A billing-email code belongs to one
+/// organization and is looked up for that one.
+async fn current_code(
     state: &AppState,
     email: &str,
-    client_ip: &str,
-) -> Result<bool, EmailCodeError> {
-    let window_secs = (CODE_VALIDITY_MINUTES.max(1) as u64) * 60;
-    let budgets = [
-        (
-            format!("email_verify_attempts:{email}:{client_ip}"),
-            MAX_CODE_ATTEMPTS,
-            "Too many attempts.",
-        ),
-        (
-            format!("email_verify_ceiling:{email}"),
-            MAX_VERIFY_ATTEMPTS_PER_EMAIL,
-            "Too many attempts for this address.",
-        ),
-    ];
-    for (key, limit, reason) in budgets {
-        match spend_budget(state, &key, limit.max(1) as u32, window_secs).await {
-            Budget::Spent => {}
-            Budget::Exhausted(retry_after) => {
-                warn!(email = %mask_email(email), ip = %client_ip, reason, "Login verify attempt budget exhausted");
-                return Err(too_many_requests(
-                    format!("{reason} Please try again in {}.", wait_text(retry_after)),
-                    retry_after,
-                ));
-            }
-            Budget::Unavailable => {
-                warn!("Login verify attempt budget unavailable; relying on per-code cap");
-                return Ok(false);
-            }
+    purpose: CodePurpose,
+    org_id: Option<&str>,
+) -> AppResult<CurrentCode> {
+    let is_confirmation = matches!(purpose, CodePurpose::BillingEmailVerification);
+    let mut tx = state.db.pool().begin().await?;
+    // Requests for one address take turns, on all servers.
+    crate::api::middleware::limits::lock_resource(&mut tx, email, "email_code").await?;
+
+    let valid: Option<(Uuid, String)> = sqlx::query_as(
+        "UPDATE email_login_codes SET expires_at = NOW() + make_interval(mins => $5) \
+         WHERE id = (SELECT id FROM email_login_codes \
+                     WHERE email = $1 AND organization_id IS NOT DISTINCT FROM $2 \
+                       AND code LIKE 'verify:%' = $3 AND code NOT LIKE 'signup:%' \
+                       AND used_at IS NULL AND expires_at > NOW() \
+                       AND created_at > NOW() - make_interval(mins => $6) \
+                       AND attempts < $4 \
+                     ORDER BY created_at DESC, id LIMIT 1) \
+         RETURNING id, code",
+    )
+    .bind(email)
+    .bind(org_id)
+    .bind(is_confirmation)
+    .bind(if is_confirmation {
+        MAX_CODE_ATTEMPTS
+    } else {
+        MAX_TRIES_PER_CODE
+    })
+    .bind(CODE_VALIDITY_MINUTES)
+    .bind(CODE_REUSE_MINUTES)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let (id, stored) = match valid {
+        Some(valid) => valid,
+        None => {
+            let code: String = {
+                let mut rng = rand::rng();
+                format!("{:06}", rng.random_range(0..1000000))
+            };
+            let prefix = if is_confirmation {
+                VERIFY_CODE_PREFIX
+            } else {
+                ""
+            };
+            sqlx::query_as(
+                "INSERT INTO email_login_codes (email, code, organization_id, expires_at) \
+                 VALUES ($1, $2, $3, NOW() + make_interval(mins => $4)) \
+                 RETURNING id, code",
+            )
+            .bind(email)
+            .bind(format!("{prefix}{code}"))
+            .bind(org_id)
+            .bind(CODE_VALIDITY_MINUTES)
+            .fetch_one(&mut *tx)
+            .await?
         }
-    }
-    Ok(true)
+    };
+    sqlx::query(
+        "UPDATE email_login_codes SET used_at = NOW() \
+         WHERE email = $1 AND id <> $2 AND used_at IS NULL AND expires_at > NOW() \
+           AND code LIKE 'verify:%' = $3 AND code NOT LIKE 'signup:%' \
+           AND (NOT $3 OR organization_id = $4)",
+    )
+    .bind(email)
+    .bind(id)
+    .bind(is_confirmation)
+    .bind(org_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(CurrentCode {
+        id,
+        code: stored.trim_start_matches(VERIFY_CODE_PREFIX).to_string(),
+    })
 }
 
 /// Signup token validity in minutes
@@ -1178,9 +1259,7 @@ pub async fn complete_signup(
     );
     let key_prefix: String = raw_key.chars().take(8).collect();
     // Hash before the transaction so bcrypt does not hold the connection.
-    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key, bcrypt::DEFAULT_COST)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to hash API key: {}", e)))?;
+    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key).await?;
     let lookup_hash = crate::models::api_key_lookup_hash(&raw_key);
 
     let mut tx = state.db.pool().begin().await?;
@@ -1201,7 +1280,9 @@ pub async fn complete_signup(
     .execute(&mut *tx)
     .await
     .map_err(|e| {
-        if e.to_string().contains("duplicate key") {
+        if crate::api::handlers::organizations::is_login_email_conflict(&e) {
+            AppError::Conflict("An account with this email already exists.".to_string())
+        } else if e.to_string().contains("duplicate key") {
             AppError::Conflict("Organization creation failed due to conflict".to_string())
         } else {
             AppError::Database(e)
@@ -1323,11 +1404,6 @@ fn generate_webhook_token() -> String {
         "whk_{}",
         base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
     )
-}
-
-/// Send login code email
-async fn send_login_code_email(state: &AppState, email: &str, code: &str) -> AppResult<()> {
-    send_code_email(state, email, code, CodePurpose::Login).await
 }
 
 /// What a one-time code e-mail is for; only the wording differs.
@@ -1648,6 +1724,12 @@ async fn get_or_create_email_api_key(
         WHERE organization_id = $1
           AND is_system = TRUE
           AND is_active = TRUE
+          -- Not one that was narrowed when that was still allowed: its sessions
+          -- could not manage the organization.
+          AND expires_at IS NULL
+          AND rate_limit IS NULL
+          AND (queues = '{}' OR '*' = ANY(queues))
+        ORDER BY created_at, id
         LIMIT 1
         "#,
     )
@@ -1666,7 +1748,7 @@ async fn get_or_create_email_api_key(
     // Generate a random key (we won't expose it, just for internal use)
     // Uses sp_ prefix (new standard)
     let raw_key = format!("sp_email_{}", Uuid::new_v4().to_string().replace('-', ""));
-    let key_hash = crate::api::middleware::bcrypt_gate::hash(&raw_key, 10)
+    let key_hash = crate::api::middleware::bcrypt_gate::hash_for_sign_in(&raw_key)
         .await
         .map_err(|e| AppError::Internal(format!("Failed to hash key: {}", e)))?;
     let key_prefix = raw_key.chars().take(8).collect::<String>();
@@ -1789,14 +1871,17 @@ fn verified_response() -> Json<BillingEmailVerificationResponse> {
 pub async fn start_billing_email_verification(
     State(state): State<AppState>,
     axum::extract::Extension(ctx): axum::extract::Extension<crate::models::ApiKeyContext>,
-) -> AppResult<Json<BillingEmailVerificationResponse>> {
+    PeerAddr(peer): PeerAddr,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<BillingEmailVerificationResponse>, EmailCodeError> {
     crate::api::handlers::require_unrestricted_key(&ctx, "verify the billing email")?;
 
     let (email, verified) = billing_email_to_verify(&state, &ctx.organization_id).await?;
     let Some(email) = email else {
         return Err(AppError::BadRequest(
             "Set a billing email on the organization before verifying it".to_string(),
-        ));
+        )
+        .into());
     };
     if verified {
         return Ok(verified_response());
@@ -1806,38 +1891,41 @@ pub async fn start_billing_email_verification(
     // code goes to the address either way, and `verify_billing_email` refuses
     // a duplicate once the code proves the caller reads that mailbox.
 
-    // Shares the per-address hourly budget with login codes, so this route
-    // cannot be used to mail an address more often than the login flow can.
-    let (recent,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM email_login_codes \
-         WHERE email = $1 AND created_at > NOW() - INTERVAL '1 hour'",
-    )
-    .bind(&email)
-    .fetch_one(state.db.pool())
-    .await?;
-    if recent >= MAX_CODES_PER_HOUR {
-        return Err(AppError::RateLimit(
-            "Too many codes sent to this address. Please try again later.".to_string(),
-        ));
+    // Limits of its own, per organization and per client: any key holder can enter
+    // any address, so counting for the address would take from its owner's login.
+    let counts = SignInCounts::new(&state);
+    let client_ip = extract_client_ip(&state, &headers, peer);
+    let buckets = [
+        (
+            counts.bucket("confirm-client", &[&client_ip]),
+            MAX_CONFIRMATIONS_PER_CLIENT,
+        ),
+        (
+            counts.bucket("confirm-org", &[&ctx.organization_id]),
+            MAX_CONFIRMATIONS_PER_ORG,
+        ),
+    ];
+    for (bucket, limit) in &buckets {
+        spend_or_refuse(
+            &counts,
+            bucket,
+            *limit,
+            HOUR,
+            "Too many confirmation codes requested. Please",
+        )
+        .await?;
     }
 
-    let code: String = {
-        let mut rng = rand::rng();
-        format!("{:06}", rng.random_range(0..1000000))
-    };
-    // Sent before it is stored, as in `start`: an undelivered code must not
-    // count against the address's hourly allowance.
-    send_code_email(&state, &email, &code, CodePurpose::BillingEmailVerification).await?;
-    sqlx::query(
-        "INSERT INTO email_login_codes (email, code, organization_id, expires_at) \
-         VALUES ($1, $2, $3, $4)",
-    )
-    .bind(&email)
-    .bind(format!("{VERIFY_CODE_PREFIX}{code}"))
-    .bind(&ctx.organization_id)
-    .bind(Utc::now() + Duration::minutes(CODE_VALIDITY_MINUTES))
-    .execute(state.db.pool())
-    .await?;
+    let purpose = CodePurpose::BillingEmailVerification;
+    let code = current_code(&state, &email, purpose, Some(&ctx.organization_id)).await?;
+    if let Err(e) = send_code_email(&state, &email, &code.code, purpose).await {
+        // An undelivered code must not count against the hourly limits.
+        for (bucket, _) in &buckets {
+            counts.give_back(bucket).await?;
+        }
+        return Err(e.into());
+    }
+    counts.prune().await;
 
     let masked = mask_email(&email);
     info!(org_id = %ctx.organization_id, email = %masked, "Billing email confirmation code sent");
@@ -1855,14 +1943,15 @@ pub async fn verify_billing_email(
     State(state): State<AppState>,
     axum::extract::Extension(ctx): axum::extract::Extension<crate::models::ApiKeyContext>,
     ValidatedJson(request): ValidatedJson<VerifyBillingEmailRequest>,
-) -> AppResult<Json<BillingEmailVerificationResponse>> {
+) -> Result<Json<BillingEmailVerificationResponse>, EmailCodeError> {
     crate::api::handlers::require_unrestricted_key(&ctx, "verify the billing email")?;
 
     let (email, verified) = billing_email_to_verify(&state, &ctx.organization_id).await?;
     let Some(email) = email else {
         return Err(AppError::BadRequest(
             "The organization has no billing email to verify".to_string(),
-        ));
+        )
+        .into());
     };
     if verified {
         return Ok(verified_response());
@@ -1870,7 +1959,7 @@ pub async fn verify_billing_email(
 
     // Codes are bound to the address they were sent to: changing the billing
     // email again makes earlier codes useless.
-    let candidates: Vec<(Uuid, String)> = sqlx::query_as(
+    let valid: Option<(Uuid, String)> = sqlx::query_as(
         r#"
         SELECT id, code
         FROM email_login_codes
@@ -1879,78 +1968,62 @@ pub async fn verify_billing_email(
           AND code LIKE 'verify:%'
           AND expires_at > NOW()
           AND used_at IS NULL
-        ORDER BY created_at DESC
-        LIMIT $3
+        ORDER BY created_at DESC, id
+        LIMIT 1
         "#,
     )
     .bind(&email)
     .bind(&ctx.organization_id)
-    .bind(MAX_CODES_PER_HOUR)
-    .fetch_all(state.db.pool())
+    .fetch_optional(state.db.pool())
     .await?;
 
     // 400, not 401: this route is authenticated, and clients treat a 401 as an
     // expired session (the dashboard refreshes and replays the request, which
     // spent a second attempt on the same wrong code, or logged the user out).
     let invalid = || AppError::BadRequest("Invalid or expired code".to_string());
-    if candidates.is_empty() {
-        return Err(invalid());
-    }
+    let Some((code_id, stored)) = valid else {
+        return Err(invalid().into());
+    };
 
-    // Per-address budget, as in the login flow: a guess is compared against
-    // every live code, so without it the reach grows with the codes issued.
-    if let Some(ref cache) = state.cache {
-        let key = format!("billing_verify_attempts:{}:{}", ctx.organization_id, email);
-        let window_secs = (CODE_VALIDITY_MINUTES.max(1) as u64) * 60;
-        match cache
-            .check_rate_limit(&key, MAX_CODE_ATTEMPTS.max(1) as u32, window_secs)
-            .await
-        {
-            Ok(result) if !result.allowed => {
-                return Err(AppError::BadRequest(
-                    "Too many attempts. Please request a new code.".to_string(),
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warn!(error = %e, "Billing email verify budget unavailable; relying on per-code cap");
-            }
-        }
-    }
-
-    let submitted = format!("{VERIFY_CODE_PREFIX}{}", request.code.trim());
-    let matched = candidates
-        .iter()
-        .find(|(_, stored)| constant_time_compare(&submitted, stored));
-    // A wrong guess is charged to the newest code, as in the login flow.
-    let (code_id, _) = matched.unwrap_or(&candidates[0]).clone();
-
-    let charged: Option<(i32,)> = sqlx::query_as(
+    let charged = sqlx::query(
         "UPDATE email_login_codes SET attempts = attempts + 1 \
-         WHERE id = $1 AND attempts < $2 RETURNING attempts",
+         WHERE id = $1 AND used_at IS NULL AND attempts < $2",
     )
     .bind(code_id)
     .bind(MAX_CODE_ATTEMPTS)
-    .fetch_optional(state.db.pool())
+    .execute(state.db.pool())
     .await?;
-    if charged.is_none() {
-        sqlx::query("UPDATE email_login_codes SET used_at = NOW() WHERE id = $1")
-            .bind(code_id)
-            .execute(state.db.pool())
-            .await?;
+    if charged.rows_affected() == 0 {
         return Err(AppError::BadRequest(
             "Too many attempts. Please request a new code.".to_string(),
-        ));
+        )
+        .into());
     }
-    if matched.is_none() {
-        return Err(invalid());
+    // Every organization gets its own code, so guesses are bounded per address too:
+    // whoever guesses one could sign up others' addresses as theirs.
+    let counts = SignInCounts::new(&state);
+    let tries = counts.bucket("confirm-try", &[&email]);
+    spend_or_refuse(
+        &counts,
+        &tries,
+        MAX_CONFIRMATION_TRIES_PER_ADDRESS,
+        HOUR,
+        "Too many attempts for this address. Please",
+    )
+    .await?;
+    let submitted = format!("{VERIFY_CODE_PREFIX}{}", request.code.trim());
+    if !constant_time_compare(&submitted, &stored) {
+        return Err(invalid().into());
     }
+    counts.give_back(&tries).await?;
 
     sqlx::query("UPDATE email_login_codes SET used_at = NOW() WHERE id = $1")
         .bind(code_id)
         .execute(state.db.pool())
         .await?;
 
+    let taken =
+        || AppError::Conflict("Another account already uses this billing email".to_string());
     if crate::api::handlers::organizations::billing_email_taken(
         state.db.pool(),
         &email,
@@ -1958,9 +2031,7 @@ pub async fn verify_billing_email(
     )
     .await?
     {
-        return Err(AppError::Conflict(
-            "Another account already uses this billing email".to_string(),
-        ));
+        return Err(taken().into());
     }
 
     // Only verify the address the code was sent to: if the email changed in the
@@ -1988,9 +2059,16 @@ pub async fn verify_billing_email(
     .bind(&ctx.organization_id)
     .bind(&email)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(|e| {
+        if crate::api::handlers::organizations::is_login_email_conflict(&e) {
+            taken()
+        } else {
+            AppError::Database(e)
+        }
+    })?;
     if updated.rows_affected() == 0 {
-        return Err(invalid());
+        return Err(invalid().into());
     }
     let mut revoked_hashes = Vec::new();
     if let Some((Some(old),)) = previous {
@@ -2520,77 +2598,6 @@ mod tests {
         assert!(json.contains("New Organization"));
         assert!(json.contains("new-org"));
         assert!(json.contains("billing@neworg.com"));
-    }
-
-    // Client-IP extraction now lives in `crate::api::middleware::client_ip` and
-    // is shared with the rate limiters, which is the point: this module used to
-    // have its own (correct) extractor while the security-critical middleware
-    // had a different, spoofable one. These tests pin the behaviour this module
-    // depends on; the exhaustive table is in the shared module.
-    //
-    // Note the deleted test `test_extract_client_ip_forwarded_for` asserted that
-    // the LEFTMOST `X-Forwarded-For` entry wins. That was the bug: the leftmost
-    // entry is supplied by the caller, so it must never be trusted.
-    use crate::api::middleware::client_ip::client_ip_from_peer;
-    use crate::config::TrustedProxySettings;
-
-    fn client_ip(headers: &axum::http::HeaderMap, settings: &TrustedProxySettings) -> String {
-        client_ip_from_peer(headers, None, settings)
-    }
-
-    fn edge_settings() -> TrustedProxySettings {
-        TrustedProxySettings {
-            client_ip_header: Some("CF-Connecting-IP".to_string()),
-            forwarded_hops: 1,
-        }
-    }
-
-    #[test]
-    fn client_ip_prefers_the_edge_header_over_forwarded_for() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert("CF-Connecting-IP", "203.0.113.50".parse().unwrap());
-        headers.insert("X-Forwarded-For", "10.0.0.1, 172.16.0.1".parse().unwrap());
-
-        assert_eq!(client_ip(&headers, &edge_settings()), "203.0.113.50");
-    }
-
-    #[test]
-    fn client_ip_trims_whitespace() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert("CF-Connecting-IP", "  192.168.1.1  ".parse().unwrap());
-
-        assert_eq!(client_ip(&headers, &edge_settings()), "192.168.1.1");
-    }
-
-    #[test]
-    fn client_ip_ignores_untrusted_forwarded_for_by_default() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            "X-Forwarded-For",
-            "203.0.113.195, 70.41.3.18, 150.172.238.178"
-                .parse()
-                .unwrap(),
-        );
-
-        // Default config trusts no proxy, so a client-supplied chain buys nothing.
-        assert_eq!(
-            client_ip(&headers, &TrustedProxySettings::default()),
-            "unknown"
-        );
-
-        // With one trusted hop the entry OUR proxy appended is the last one —
-        // everything to its left was supplied by the caller.
-        assert_eq!(client_ip(&headers, &edge_settings()), "150.172.238.178");
-    }
-
-    #[test]
-    fn client_ip_falls_back_to_unknown() {
-        let headers = axum::http::HeaderMap::new();
-        assert_eq!(client_ip(&headers, &edge_settings()), "unknown");
-
-        let mut empty_xff = axum::http::HeaderMap::new();
-        empty_xff.insert("X-Forwarded-For", "".parse().unwrap());
-        assert_eq!(client_ip(&empty_xff, &edge_settings()), "unknown");
     }
 
     // BEAUTH-06: a throttled verify says how long to wait.

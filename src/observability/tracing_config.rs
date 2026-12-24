@@ -59,9 +59,7 @@ impl TracingConfig {
             .and_then(|s| s.parse().ok())
             .unwrap_or(Level::INFO);
 
-        let json_logs = env::var("JSON_LOGS")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
+        let json_logs = crate::config::env_flag("JSON_LOGS", false).unwrap_or(false);
 
         let environment = env::var("ENVIRONMENT").unwrap_or_else(|_| "development".to_string());
 

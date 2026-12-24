@@ -240,7 +240,7 @@ docker logs spooled-backend --tail 200 | grep -i "schedule"
 ### Trigger Missed Scheduled Job
 
 ```sql
--- Create a job from a schedule (mirrors `process_due_schedules()` logic)
+-- Create a job from a schedule (plan limits are not checked)
 WITH s AS (
   SELECT * FROM schedules WHERE id = 'sch_XXX'
 ),

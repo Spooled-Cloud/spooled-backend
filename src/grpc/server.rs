@@ -30,6 +30,7 @@ use crate::grpc::proto::worker_service_server::WorkerServiceServer;
 use crate::grpc::proto::FILE_DESCRIPTOR_SET;
 use crate::grpc::services::{QueueServiceImpl, WorkerServiceImpl};
 use crate::observability::Metrics;
+use crate::shutdown::Shutdown;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -54,8 +55,8 @@ const INITIAL_STREAM_WINDOW_SIZE: u32 = 512 * 1024; // 512KB
 /// Maximum concurrent streams per connection
 const MAX_CONCURRENT_STREAMS: u32 = 200;
 
-/// How long in-flight calls may run after shutdown starts. Long-lived streams
-/// (StreamJobs, ProcessJobs, health Watch) never end on their own, so the
+/// How long in-flight calls may run after shutdown starts. StreamJobs and
+/// ProcessJobs end at once, but a health Watch never ends on its own, so the
 /// drain is bounded and whatever is still open afterwards ends with the
 /// process.
 pub const GRPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,9 +82,8 @@ impl GrpcTlsConfig {
     /// - `GRPC_TLS_CERT_PATH`: Path to TLS certificate file (PEM format)
     /// - `GRPC_TLS_KEY_PATH`: Path to TLS private key file (PEM format)
     pub fn from_env() -> Self {
-        let enabled = std::env::var("GRPC_TLS_ENABLED")
-            .map(|v| v == "true" || v == "1" || v == "yes")
-            .unwrap_or(false);
+        // A value that is neither yes nor no has stopped the start before this.
+        let enabled = crate::config::env_flag("GRPC_TLS_ENABLED", false).unwrap_or(false);
 
         let cert_path = std::env::var("GRPC_TLS_CERT_PATH").ok();
         let key_path = std::env::var("GRPC_TLS_KEY_PATH").ok();
@@ -135,6 +135,8 @@ pub struct GrpcServer {
     health: HealthReporter,
     db: Arc<crate::db::Database>,
     health_probe_interval: Duration,
+    /// Ends the job streams.
+    streams: Shutdown,
 }
 
 impl GrpcServer {
@@ -160,6 +162,7 @@ impl GrpcServer {
             deps.rate_limit_fail_closed,
             deps.worker_settings.clone(),
         );
+        let streams = queue_service.shutdown();
         let worker_service = WorkerServiceImpl::new(
             pool.clone(),
             deps.metrics.clone(),
@@ -264,6 +267,7 @@ impl GrpcServer {
             health: health_reporter,
             db: deps.db,
             health_probe_interval: HEALTH_PROBE_INTERVAL,
+            streams,
         })
     }
 
@@ -282,8 +286,8 @@ impl GrpcServer {
     ///
     /// Shutdown first turns every health status NOT_SERVING, so load
     /// balancers and clients watching health move away, then stops accepting
-    /// connections and lets in-flight calls finish for up to `drain_timeout`.
-    /// Calls and streams still open after that are left to the process exit.
+    /// connections, ends the job streams with UNAVAILABLE and lets in-flight
+    /// calls finish for up to `drain_timeout`. Calls and streams still open after that are left to the process exit.
     /// `runtime`, when given, tracks whether the server is accepting calls.
     pub async fn serve(
         self,
@@ -298,6 +302,7 @@ impl GrpcServer {
             health,
             db,
             health_probe_interval,
+            streams,
         } = self;
 
         let probe = tokio::spawn(probe_database(db, health.clone(), health_probe_interval));
@@ -315,6 +320,7 @@ impl GrpcServer {
             if let Some(runtime) = &signal_runtime {
                 runtime.set_grpc_serving(false);
             }
+            streams.begin();
             info!(
                 ?drain_timeout,
                 "gRPC health is NOT_SERVING, draining in-flight calls"

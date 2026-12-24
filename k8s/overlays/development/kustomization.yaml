@@ -109,7 +109,9 @@ configMapGenerator:
       # Verbose logging for development
       - RUST_LOG=debug,spooled_backend=trace
       - RUST_ENV=development
-      - JSON_LOGS=false
+
+      # namePrefix renames the PgBouncer service to dev-pgbouncer
+      - PGBOUNCER_HOST=dev-pgbouncer
       
       # Smaller pools for development
       - DATABASE_MAX_CONNECTIONS=5
@@ -121,10 +123,3 @@ configMapGenerator:
       
       # Disable HSTS in development (no TLS)
       - ENABLE_HSTS=false
-      
-      # Local Jaeger for development tracing
-      # - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
-
-images:
-  - name: ghcr.io/spooled-cloud/spooled-backend
-    newTag: dev

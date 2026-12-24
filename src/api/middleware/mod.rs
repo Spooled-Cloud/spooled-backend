@@ -23,10 +23,7 @@ pub use plan_rate_limit::plan_rate_limit_middleware;
 // `rate_limit` was removed: it was never mounted (only `plan_rate_limit` is
 // wired into the router) and every one of its degraded paths returned `Ok`,
 // i.e. ALLOW, while its doc comment claimed "No longer fails open".
-#[allow(unused_imports)]
-pub use security::{
-    is_valid_job_id, is_valid_queue_name, sanitize_string, security_headers_middleware,
-};
+pub use security::security_headers_middleware;
 pub use validation::ValidatedJson;
 #[allow(unused_imports)]
-pub use versioning::{api_versioning_middleware, ApiVersion, CURRENT_API_VERSION};
+pub use versioning::{api_versioning_middleware, mark_api_answer, ApiVersion, CURRENT_API_VERSION};

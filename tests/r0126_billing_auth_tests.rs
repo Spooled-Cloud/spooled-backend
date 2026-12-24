@@ -703,6 +703,17 @@ async fn bill06_stale_invoice_event_does_not_overwrite_subscription_status() {
         "invoice for one subscription changed another org: {other_row:?}"
     );
 
+    // A failure that is newer than the last event is looked up at Stripe.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/v1/subscriptions/{live}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(subscription(live, customer, PRO_PRICE, "past_due")),
+        )
+        .mount(&stripe)
+        .await;
     let (status, body) = deliver(
         &app,
         &stripe,

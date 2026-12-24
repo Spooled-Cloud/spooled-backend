@@ -22,7 +22,6 @@ use spooled_backend::observability::Metrics;
 use common::TestDatabase;
 
 struct Tenant {
-    org_id: String,
     key: String,
 }
 
@@ -58,7 +57,7 @@ async fn seed_tenant(pool: &sqlx::PgPool, plan: &str, subscription: Option<&str>
     .await
     .expect("seed key");
 
-    Tenant { org_id, key }
+    Tenant { key }
 }
 
 fn app(db: &TestDatabase) -> Router {

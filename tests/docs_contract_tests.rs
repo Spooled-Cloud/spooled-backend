@@ -30,6 +30,7 @@ const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 const WORKFLOW_HANDLERS: &str = include_str!("../src/api/handlers/workflows.rs");
 const SCHEDULER: &str = include_str!("../src/scheduler/mod.rs");
 const QUEUE: &str = include_str!("../src/queue/mod.rs");
+const JOBS_HANDLER: &str = include_str!("../src/api/handlers/jobs.rs");
 const INITIAL_SCHEMA: &str = include_str!("../migrations/20241209000001_initial_schema.sql");
 const PARTITIONED_JOBS: &str = include_str!("../migrations/20241209000009_partitioned_jobs.sql");
 
@@ -429,7 +430,7 @@ fn partitioned_jobs_scaffolding_is_fenced_in_the_docs() {
         "the idempotency index of jobs is the one the warning names"
     );
     assert!(
-        QUEUE.contains("ON CONFLICT (organization_id, idempotency_key)"),
+        JOBS_HANDLER.contains("ON CONFLICT (organization_id, idempotency_key)"),
         "the enqueue statements infer the unique index from those two columns"
     );
 

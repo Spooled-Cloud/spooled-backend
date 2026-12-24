@@ -9,7 +9,7 @@
 
 - Workers logging `Redis connection failed, using fallback polling`
 - Real-time features (WebSocket, SSE) not working
-- Rate limiting using conservative fallback (10 req/min)
+- Requests refused with `429` and `Retry-After: 5` (or no rate limits at all, with `RATE_LIMIT_FAIL_CLOSED=false`)
 - `GET /health` reports `"cache": false` and `"status": "degraded"`
 - Calls that use Redis (rate limiting, logout and session revocation, the API-key cache) take their fail-open / fail-closed path (`RATE_LIMIT_FAIL_CLOSED`) after at most half a second each: every Redis call is capped at 500 ms
 
@@ -21,13 +21,13 @@ Redis is **not critical** - the system degrades gracefully:
 
 | Feature | Without Redis | Impact |
 |---------|--------------|--------|
-| Job notifications | Fallback to DB polling (5s interval) | Slight delay in job pickup |
+| Jobs | Not affected: workers claim from the database | None |
 | WebSocket updates | Disabled: a socket whose Redis event channel cannot be opened or drops gets an `Error` event and closes with `1011` (since 0.1.121; it used to stay open and silent). The global SSE stream (`GET /events`) does the same with an `error` event and then ends (since 0.1.126). Clients reconnect with backoff | Dashboard not real-time |
 | Logout and session revocation | The revocation is a row in Postgres (`revoked_sessions`, since 0.1.126); Redis only caches it. A token with a session id is checked in Postgres when Redis has no key or errors, so an evicted key does not revive a logged-out session and an outage does not log live sessions out. A token without a session id (issued before 0.1.114) has only the Redis blacklist and is treated as revoked while Redis errors | None for current tokens |
 | Realtime connection caps | Fail open (a Redis error or the 500 ms timeout admits the connection) | Per-organization caps are not enforced meanwhile |
-| Rate limiting | 10 req/min fallback | More restrictive |
 | Worker coordination | Direct DB queries | Higher DB load |
-| Email-login throttles (`email_start:*`, `email_verify_*`) | Start throttle fails open (429 with `RATE_LIMIT_FAIL_CLOSED`); the verify budgets are skipped and each code allows only 5 attempts | A stranger can burn an address's code again until Redis is back |
+| Signing in by email | Its own limits are counted in Postgres and hold | None, unless the server refuses requests (next row) |
+| New work, reads and the admin API with `RATE_LIMIT_FAIL_CLOSED=true` (the default outside development) | `429` with `Retry-After: 5` (gRPC `RESOURCE_EXHAUSTED`). `complete`, `fail`, `release`, heartbeats and Stripe's events are still answered | Nothing new is enqueued or claimed, running jobs finish. Set `false` and restart to go on without limits |
 
 **Bottom line**: Jobs continue processing, but with higher latency and DB load.
 
@@ -196,7 +196,6 @@ No backend restart is needed: the cache reconnects by itself, and a half-open co
 3. **Connection pooling in application**:
    ```bash
    REDIS_POOL_SIZE=10
-   REDIS_CONNECTION_TIMEOUT=5
    ```
 
 ### Monitoring
@@ -226,14 +225,14 @@ When Redis is unavailable:
 [INFO] Redis connection failed, switching to fallback polling mode
 [INFO] Workers will poll database every 5 seconds for new jobs
 [WARN] Real-time features disabled until Redis reconnects
-[INFO] Rate limiting using conservative fallback (10 req/min per client)
+[WARN] Redis error during org rate limit check; denying (fail-closed)
 ```
 
 When Redis reconnects:
 
 ```
 [INFO] Redis connection restored
-[INFO] Resuming pub/sub notifications
+[WARN] Realtime events were lost lost=42
 [INFO] Real-time features re-enabled
 ```
 

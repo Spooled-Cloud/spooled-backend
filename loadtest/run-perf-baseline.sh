@@ -86,14 +86,12 @@ setup_output() {
 run_smoke_test() {
     log "Running smoke test (quick validation)..."
     
-    k6 run \
+    if k6 run \
         --env "BASE_URL=${BASE_URL}" \
         --env "API_KEY=${API_KEY}" \
         --env "SCENARIO=smoke" \
         --quiet \
-        loadtest/k6-load-test.js
-    
-    if [ $? -eq 0 ]; then
+        loadtest/k6-load-test.js; then
         success "Smoke test passed"
     else
         error "Smoke test failed - aborting baseline"
@@ -106,14 +104,17 @@ run_baseline_test() {
     log "Running performance baseline test (1000 req/sec for 5 min)..."
     log "This will help establish your system's baseline performance."
     
-    k6 run \
+    if k6 run \
         --env "BASE_URL=${BASE_URL}" \
         --env "API_KEY=${API_KEY}" \
         --env "SCENARIO=baseline" \
         --out "json=${RESULTS_FILE}" \
-        loadtest/k6-load-test.js 2>&1 | tee "$SUMMARY_FILE"
-    
-    success "Baseline test completed"
+        loadtest/k6-load-test.js 2>&1 | tee "$SUMMARY_FILE"; then
+        success "Baseline test passed"
+    else
+        # A missed target is a result: keep going and write the report.
+        warn "Baseline test missed its thresholds, see $SUMMARY_FILE"
+    fi
 }
 
 # Run throughput test
@@ -124,14 +125,17 @@ run_throughput_test() {
     THROUGHPUT_FILE="$OUTPUT_DIR/throughput_${TIMESTAMP}.json"
     THROUGHPUT_SUMMARY="$OUTPUT_DIR/throughput_${TIMESTAMP}_summary.txt"
     
-    k6 run \
+    if k6 run \
         --env "BASE_URL=${BASE_URL}" \
         --env "API_KEY=${API_KEY}" \
         --env "SCENARIO=throughput" \
         --out "json=${THROUGHPUT_FILE}" \
-        loadtest/k6-load-test.js 2>&1 | tee "$THROUGHPUT_SUMMARY"
-    
-    success "Throughput test completed"
+        loadtest/k6-load-test.js 2>&1 | tee "$THROUGHPUT_SUMMARY"; then
+        success "Throughput test passed"
+    else
+        # A missed target is a result: keep going and write the report.
+        warn "Throughput test missed its thresholds, see $THROUGHPUT_SUMMARY"
+    fi
 }
 
 # Generate summary report
