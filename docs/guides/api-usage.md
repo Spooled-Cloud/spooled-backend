@@ -538,8 +538,11 @@ Authorization: Bearer <token>
 }
 ```
 
-**Note**: Retry operations respect the plan limit for active jobs. They do not count against the
-daily job limit, because a retry creates no new job.
+**Note**: Retries respect the plan limit for active jobs. A job goes back together with the steps
+that were cancelled because of it, or it stays in the DLQ. A bulk retry takes what fits, oldest first,
+and lists the rest in `skipped_jobs`; when nothing fits it answers `429 QUOTA_EXCEEDED`. The retry of a
+single job and of a workflow answers `429` when it does not fit, and changes nothing. Retries do not
+count against the daily job limit, because they create no new job.
 
 Response:
 ```json
@@ -887,6 +890,10 @@ Authorization: Bearer <token>
 POST /api/v1/schedules/{schedule_id}/resume
 Authorization: Bearer <token>
 ```
+
+A paused schedule takes no place under your plan's limits for schedules and queues. Resuming it
+(also with `"is_active": true` in an update) or triggering it answers `429 QUOTA_EXCEEDED` when there
+is no room for it, or for its queue if nothing else uses that queue.
 
 ### Trigger Now
 

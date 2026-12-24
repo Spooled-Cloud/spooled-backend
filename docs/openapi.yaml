@@ -1634,6 +1634,10 @@ paths:
         slots (only pending and running workflows count), like `POST /workflows/{id}/retry`: the
         call is refused with `429 QUOTA_EXCEEDED` (resource `workflows`) when the organization is
         at its limit, and with `403` (`feature_disabled`) on a plan without workflows.
+
+        The job and the dependents it re-opens count against the active-jobs limit. When they do
+        not fit the call is a `429 QUOTA_EXCEEDED` (resource `active_jobs`), and the job stays
+        dead-lettered and can be retried later.
       operationId: retryJob
       responses:
         '200':
@@ -1656,8 +1660,9 @@ paths:
             workflow ("Job belongs to a cancelled workflow and cannot be retried")
         '429':
           description: >-
-            `QUOTA_EXCEEDED` (resource `workflows`): the job belongs to a failed workflow and
-            reviving it would exceed the plan's limit of pending and running workflows
+            `QUOTA_EXCEEDED`: the job and its dependents do not fit under the active-jobs limit
+            (resource `active_jobs`), or the job belongs to a failed workflow and reviving it would
+            exceed the plan's limit of pending and running workflows (resource `workflows`)
           content:
             application/json:
               schema:
@@ -2168,9 +2173,12 @@ paths:
       tags: [Jobs]
       summary: Retry dead-letter jobs
       description: |
-        Move jobs from dead-letter queue back to pending, oldest first. Only the plan's
-        active-jobs limit applies; the daily job limit does not, because a retry creates no new
-        job. Each retried job resets its retry budget, removes its dead-letter entry and, as
+        Move jobs from dead-letter queue back to pending, oldest first. The plan's active-jobs
+        limit applies, by the rule of `POST /jobs/{id}/retry`: a job goes back together with the
+        dependents it re-opens, or stays in the dead-letter queue. What fits is retried and the
+        rest is listed in `skipped_jobs`; only when nothing fits does the call fail with `429`
+        (before 0.1.133 it failed whenever not everything fitted). The daily job limit does not
+        apply, because a retry creates no new job. Each retried job resets its retry budget, removes its dead-letter entry and, as
         `POST /jobs/{id}/retry` does, re-opens the dependents the scheduler cancelled because of
         it and puts its `failed` workflow back to `running`.
 
@@ -2207,8 +2215,8 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: >-
-            `QUOTA_EXCEEDED`: the active-jobs limit would be exceeded (resource `active_jobs`), or
-            nothing could be retried because every selected job is a step of a failed workflow
+            `QUOTA_EXCEEDED`: not one of the selected jobs fits under the active-jobs limit
+            (resource `active_jobs`), or nothing could be retried because every selected job is a step of a failed workflow
             that does not fit under `max_workflows` (resource `workflows`)
           content:
             application/json:
@@ -3052,7 +3060,8 @@ paths:
           description: The workflow has no failed steps left to retry (they were deleted)
         '429':
           description: >-
-            `QUOTA_EXCEEDED` (resource `workflows`): retrying would exceed the plan's limit of
+            `QUOTA_EXCEEDED`: the steps to retry do not fit under the active-jobs limit (resource
+            `active_jobs`; the workflow stays failed), or retrying would exceed the plan's limit of
             pending and running workflows
           content:
             application/json:
@@ -3565,6 +3574,14 @@ paths:
                 $ref: '#/components/schemas/Schedule'
         '404':
           description: Schedule not found
+        '429':
+          description: >-
+            `QUOTA_EXCEEDED` (resource `schedules` or `queues`): the plan has no room for
+            another active schedule, or for the queue it would open
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/v1/schedules/{id}/trigger:
     post:
@@ -3592,6 +3609,14 @@ paths:
           description: The schedule's queue name is not one a worker can claim
         '404':
           description: Schedule not found
+        '429':
+          description: >-
+            `QUOTA_EXCEEDED` (resource `jobs_per_day`, `active_jobs` or `queues`): the job does
+            not fit under that limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/v1/schedules/{id}/history:
     get:
@@ -5214,10 +5239,11 @@ components:
         skipped_jobs:
           type: array
           description: >-
-            Dead-lettered steps of failed workflows left in the DLQ because
-            reviving their workflow would exceed the plan's max_workflows
-            (oldest first, at most `limit`). When nothing else could be
-            retried the request fails with that limit's error instead.
+            Jobs left in the DLQ because of a plan limit, at most `limit`:
+            those that did not fit under max_active_jobs together with the
+            dependents they re-open, then the steps of failed workflows that
+            did not fit under max_workflows (each oldest first). When nothing
+            could be retried the request fails with the limit's error instead.
           items:
             type: string
 

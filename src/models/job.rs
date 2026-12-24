@@ -934,9 +934,10 @@ pub struct RetryDlqResponse {
     pub retried_count: i64,
     /// Job IDs that were retried
     pub retried_jobs: Vec<String>,
-    /// Dead-lettered steps of failed workflows left in the DLQ because
-    /// reviving their workflow would exceed the plan's max_workflows (oldest
-    /// first, at most `limit`). They can be retried once a workflow slot frees.
+    /// Jobs left in the DLQ because of a plan limit, at most `limit`: those that
+    /// did not fit under max_active_jobs, then the steps of failed workflows
+    /// that did not fit under max_workflows (each oldest first). They can be
+    /// retried once there is room.
     pub skipped_jobs: Vec<String>,
 }
 

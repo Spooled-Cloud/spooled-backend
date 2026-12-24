@@ -375,6 +375,101 @@ pub async fn check_job_limits_generic(
     Ok(())
 }
 
+/// The org's active jobs against `max_active_jobs`, counted under the cap's
+/// lock: the answer stays true until the transaction ends.
+pub struct ActiveJobs {
+    limits: PlanLimits,
+    count: u64,
+}
+
+impl ActiveJobs {
+    /// How many more jobs fit.
+    pub fn room(&self) -> u64 {
+        self.limits
+            .limit_for("active_jobs")
+            .map_or(u64::MAX, |max| max.saturating_sub(self.count))
+    }
+
+    /// The refusal for `adding` jobs on top of the counted ones, if they do not fit.
+    pub fn check(&self, adding: u64) -> Result<(), LimitCheckError> {
+        self.limits
+            .check_limit("active_jobs", self.count, adding)
+            .map_err(LimitCheckError::LimitExceeded)
+    }
+}
+
+/// Take the `active_jobs` lock and count. `None`, without a lock, on a plan that
+/// does not limit them.
+///
+/// Lock order: `workflows`, `queues`, rows, and this one last. Only a retry from
+/// the dead-letter queue takes rows after it, and every retry holds `workflows`.
+pub async fn lock_active_jobs(
+    conn: &mut sqlx::PgConnection,
+    org_id: &str,
+) -> Result<Option<ActiveJobs>, LimitCheckError> {
+    let database = |e: sqlx::Error| LimitCheckError::Database(e.to_string());
+    let (plan_tier, custom_limits): (String, Option<serde_json::Value>) =
+        sqlx::query_as("SELECT plan_tier, custom_limits FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(database)?;
+    let limits = PlanLimits::for_tier_with_overrides(&plan_tier, custom_limits.as_ref());
+    if limits.limit_for("active_jobs").is_none() {
+        return Ok(None);
+    }
+    lock_resource(&mut *conn, org_id, "active_jobs")
+        .await
+        .map_err(database)?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs \
+         WHERE organization_id = $1 AND status IN ('pending', 'processing', 'scheduled')",
+    )
+    .bind(org_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(database)?;
+    Ok(Some(ActiveJobs {
+        limits,
+        count: count as u64,
+    }))
+}
+
+/// Enforce `max_active_jobs` in a transaction that has just put `added` jobs
+/// into the queue. Call it last: an error means that the caller rolls back.
+///
+/// The checks before the transaction read the count without a lock, so parallel
+/// requests all saw the last free place. Counting what is there, after the
+/// change, also covers what a retry brings back with a job.
+pub async fn check_active_jobs_added(
+    conn: &mut sqlx::PgConnection,
+    org_id: &str,
+    added: u64,
+) -> Result<(), LimitCheckError> {
+    if added == 0 {
+        return Ok(());
+    }
+    match lock_active_jobs(conn, org_id).await? {
+        Some(active) => ActiveJobs {
+            count: active.count.saturating_sub(added),
+            ..active
+        }
+        .check(added),
+        None => Ok(()),
+    }
+}
+
+/// The HTTP answer for a failed limit check.
+pub fn limit_response(e: LimitCheckError) -> Response {
+    match e {
+        LimitCheckError::LimitExceeded(err) => LimitExceededResponse::from(err).into_response(),
+        other => {
+            tracing::error!(error = %other, "Failed during limit check");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+        }
+    }
+}
+
 /// What a queue contributes to a job that is about to be enqueued into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueJobDefaults {

@@ -1172,6 +1172,228 @@ async fn retrying_a_job_keeps_a_deadline_that_is_still_ahead() {
     assert_eq!(text_of(db.pool(), EXPIRES_AT, &id).await, before);
 }
 
+// ---- caps on the way back into the queue ----
+
+fn assert_quota(status: StatusCode, body: &Value, resource: &str) {
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "QUOTA_EXCEEDED", "{body}");
+    assert_eq!(body["resource"], resource, "{body}");
+}
+
+/// Single and bulk retry follow one rule: a job that does not fit under
+/// `max_active_jobs` stays in the dead-letter queue, whole.
+#[tokio::test]
+async fn a_retry_respects_the_active_jobs_cap_and_loses_nothing() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({"max_active_jobs": 3})).await;
+    let app = app(&db);
+    insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    // `parent` brings its cancelled dependent back: two jobs, one free place.
+    let parent = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let child = insert_job(db.pool(), &t.org_id, "q", "cancelled").await;
+    depend(db.pool(), &child, &parent).await;
+    exec(
+        db.pool(),
+        "UPDATE jobs SET last_error = 'Dependency job failed or was deadlettered' WHERE id = $1",
+        &child,
+    )
+    .await;
+    exec(
+        db.pool(),
+        "UPDATE jobs SET created_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+        &parent,
+    )
+    .await;
+    let retry = |id: &str| format!("/api/v1/jobs/{id}/retry");
+
+    let (status, body) = call(&app, "POST", &retry(&parent), &t.key, None).await;
+    assert_quota(status, &body, "active_jobs");
+    assert_eq!(status_of(db.pool(), &parent).await.unwrap(), "deadletter");
+    assert_eq!(
+        text_of(db.pool(), LAST_ERROR, &parent).await.unwrap(),
+        "boom"
+    );
+    assert_eq!(status_of(db.pool(), &child).await.unwrap(), "cancelled");
+
+    // In bulk what fits goes, and the rest is named.
+    let first = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    let second = insert_job(db.pool(), &t.org_id, "q", "deadletter").await;
+    exec(
+        db.pool(),
+        "UPDATE jobs SET created_at = NOW() - INTERVAL '30 minutes' WHERE id = $1",
+        &first,
+    )
+    .await;
+    let (status, body) = post(
+        &app,
+        "/api/v1/jobs/dlq/retry",
+        &t.key,
+        json!({"queue_name": "q"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retried_jobs"], json!([first]), "{body}");
+    assert_eq!(body["skipped_jobs"], json!([parent, second]), "{body}");
+    assert_eq!(status_of(db.pool(), &second).await.unwrap(), "deadletter");
+    assert_eq!(count(db.pool(), ACTIVE, &t.org_id).await, 3);
+
+    // Nothing fits: the cap's own answer.
+    let (status, body) = post(
+        &app,
+        "/api/v1/jobs/dlq/retry",
+        &t.key,
+        json!({"queue_name": "q"}),
+    )
+    .await;
+    assert_quota(status, &body, "active_jobs");
+    let (status, body) = call(&app, "POST", &retry(&second), &t.key, None).await;
+    assert_quota(status, &body, "active_jobs");
+
+    // With room the parent and its dependent come back together.
+    exec(
+        db.pool(),
+        "UPDATE jobs SET status = 'completed' WHERE organization_id = $1 AND status IN ('pending', 'processing')",
+        &t.org_id,
+    )
+    .await;
+    let (status, body) = call(&app, "POST", &retry(&parent), &t.key, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status_of(db.pool(), &child).await.unwrap(), "pending");
+}
+
+#[tokio::test]
+async fn a_workflow_retry_respects_the_active_jobs_cap() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({"max_active_jobs": 2})).await;
+    let app = app(&db);
+    let flow = insert_workflow(db.pool(), &t.org_id, "failed", 2).await;
+    let mut steps = Vec::new();
+    for _ in 0..2 {
+        let id = uuid::Uuid::new_v4().to_string();
+        insert_job_as(db.pool(), &t.org_id, &id, "q", "deadletter", Some(&flow)).await;
+        steps.push(id);
+    }
+    let blocker = insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    let uri = format!("/api/v1/workflows/{flow}/retry");
+
+    let (status, body) = call(&app, "POST", &uri, &t.key, None).await;
+    assert_quota(status, &body, "active_jobs");
+    for id in &steps {
+        assert_eq!(status_of(db.pool(), id).await.unwrap(), "deadletter");
+    }
+    let state = "SELECT status FROM workflows WHERE id = $1";
+    assert_eq!(text_of(db.pool(), state, &flow).await.unwrap(), "failed");
+
+    exec(db.pool(), "DELETE FROM jobs WHERE id = $1", &blocker).await;
+    let (status, body) = call(&app, "POST", &uri, &t.key, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(count(db.pool(), ACTIVE, &t.org_id).await, 2);
+}
+
+/// Parallel requests used to read the same count and all pass the cap.
+#[tokio::test]
+async fn parallel_enqueues_do_not_overshoot_the_active_jobs_cap() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({"max_active_jobs": 4})).await;
+    let pool = own_pool(&db, 20, &[]).await;
+    let app = app_on(Arc::clone(&pool));
+    let svc = grpc_on(Arc::clone(&pool));
+    // The queue exists, so no request waits for another at the queue cap.
+    for _ in 0..3 {
+        insert_job(db.pool(), &t.org_id, "q", "pending").await;
+    }
+    let one = json!({"queue_name": "q", "payload": {}});
+    let mut tasks = Vec::new();
+    for n in 0..12 {
+        let (app, svc, key, org, one) = (
+            app.clone(),
+            svc.clone(),
+            t.key.clone(),
+            t.org_id.clone(),
+            one.clone(),
+        );
+        tasks.push(tokio::spawn(async move {
+            match n % 4 {
+                0 => post(&app, "/api/v1/jobs", &key, one).await.0 == StatusCode::CREATED,
+                1 => {
+                    let batch = json!({"queue_name": "q", "jobs": [{"payload": {}}]});
+                    post(&app, "/api/v1/jobs/bulk", &key, batch).await.0 == StatusCode::OK
+                }
+                2 => {
+                    let headers = [("X-Webhook-Token", "hook-token")];
+                    let uri = format!("/api/v1/webhooks/{org}/custom");
+                    send(&app, "POST", &uri, &headers, Some(one)).await.0 == StatusCode::OK
+                }
+                _ => {
+                    let request = EnqueueRequest {
+                        queue_name: "q".to_string(),
+                        ..Default::default()
+                    };
+                    svc.enqueue(grpc(&key, request)).await.is_ok()
+                }
+            }
+        }));
+    }
+    let mut accepted = 0;
+    for task in tasks {
+        accepted += usize::from(task.await.unwrap());
+    }
+    assert_eq!(count(db.pool(), ACTIVE, &t.org_id).await, 4);
+    assert_eq!(accepted, 1);
+    let used: i64 = sqlx::query_scalar("SELECT get_daily_jobs($1)")
+        .bind(&t.org_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(used, 1, "a refused job costs no daily quota");
+}
+
+/// A paused schedule holds no queue, so waking it up may open one.
+#[tokio::test]
+async fn a_paused_schedule_cannot_open_a_queue_over_the_cap() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({"max_queues": 1, "max_schedules": 5})).await;
+    let app = app(&db);
+    let used = insert_job(db.pool(), &t.org_id, "used", "pending").await;
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO schedules (id, organization_id, name, cron_expression, timezone, queue_name, payload_template, \
+                                priority, max_retries, timeout_seconds, is_active, created_at, updated_at) \
+         VALUES ($1, $2, 's', '0 0 * * *', 'UTC', 'fresh', '{}'::JSONB, 0, 3, 300, FALSE, NOW(), NOW())",
+    )
+    .bind(&id)
+    .bind(&t.org_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let wake = [
+        ("POST", format!("/api/v1/schedules/{id}/trigger"), None),
+        ("POST", format!("/api/v1/schedules/{id}/resume"), None),
+        (
+            "PUT",
+            format!("/api/v1/schedules/{id}"),
+            Some(json!({"is_active": true})),
+        ),
+    ];
+    for (method, uri, body) in &wake {
+        let (status, answer) = call(&app, method, uri, &t.key, body.clone()).await;
+        assert_quota(status, &answer, "queues");
+    }
+    let state = "SELECT is_active::TEXT FROM schedules WHERE id = $1";
+    assert_eq!(text_of(db.pool(), state, &id).await.unwrap(), "false");
+    assert_eq!(count(db.pool(), ACTIVE, &t.org_id).await, 1);
+    let daily = "SELECT get_daily_jobs($1)";
+    assert_eq!(count(db.pool(), daily, &t.org_id).await, 0);
+
+    // With a free place all three work.
+    exec(db.pool(), "DELETE FROM jobs WHERE id = $1", &used).await;
+    for (method, uri, body) in &wake {
+        let (status, answer) = call(&app, method, uri, &t.key, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{method} {uri}: {answer}");
+    }
+}
+
 // ---- settling under load ----
 
 /// The three ways to settle a job that touches a workflow.
