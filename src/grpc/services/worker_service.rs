@@ -520,6 +520,9 @@ impl WorkerService for WorkerServiceImpl {
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "Failed to register worker");
+            if crate::error::is_nul_refusal(&e) {
+                return Status::invalid_argument(crate::models::NUL_REFUSED);
+            }
             Status::internal("Failed to register worker")
         })?;
 
@@ -658,6 +661,9 @@ impl WorkerService for WorkerServiceImpl {
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "Failed to process heartbeat");
+            if crate::error::is_nul_refusal(&e) {
+                return Status::invalid_argument(crate::models::NUL_REFUSED);
+            }
             Status::internal("Heartbeat failed")
         })?;
 

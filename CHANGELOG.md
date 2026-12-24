@@ -32,6 +32,10 @@ A fix for a way to stall the server, and library updates. No migration.
 - **A gRPC lease renewal without a length keeps the granted one.** `RenewLease` with `extension_secs` 0, which is what a client sends when it leaves the field out, renewed for 300 seconds and so cut a longer lease
   short. The job now keeps the length of its lease, as over REST. A claim without a length still gets 300 seconds.
 - **A gRPC lease renewal counts as a sign of life of its worker**, as a REST heartbeat does. A worker busy in one long job was marked offline when it sent nothing else.
+- **A NUL character no longer stops a job from being completed or failed.** Postgres cannot store `\u0000`, so a result or an error text that held one (text from a PDF, the output of a program, the name of an anonymous
+  PHP class) was answered with a 500 every time, over REST and gRPC, and the finished job ran again until its retries were used up. The character is now removed from results and errors.
+- **A NUL character in any other request is invalid input.** It is a `400 VALIDATION_ERROR` (gRPC `INVALID_ARGUMENT`) instead of a 500 (`INTERNAL`) that asks for a repeat: idempotency keys, worker ids, workflow steps, schedules,
+  worker, queue, organization and webhook settings, and the payload, tags and key of a gRPC `Enqueue`. In `POST /jobs/bulk` only the item with the bad key fails; it used to take the whole batch down.
 
 ---
 

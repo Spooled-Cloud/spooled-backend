@@ -415,6 +415,7 @@ pub struct CustomWebhookRequest {
     pub payload: serde_json::Value,
     /// Optional idempotency key
     #[validate(length(max = 255, message = "Idempotency key must be at most 255 characters"))]
+    #[validate(custom(function = "crate::models::validate_no_nul"))]
     pub idempotency_key: Option<String>,
     /// Optional priority
     #[validate(range(min = -100, max = 100, message = "Priority must be between -100 and 100"))]

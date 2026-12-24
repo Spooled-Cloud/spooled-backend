@@ -415,7 +415,7 @@ impl QueueManager {
         worker_id: &str,
         lease_duration_secs: i64,
         batch_size: i32,
-    ) -> Result<Vec<Job>> {
+    ) -> Result<Vec<Job>, sqlx::Error> {
         // Bound lease duration and batch size
         let safe_lease_duration =
             lease_duration_secs.clamp(Self::MIN_LEASE_DURATION_SECS, Self::MAX_LEASE_DURATION_SECS);
@@ -825,7 +825,7 @@ impl QueueManager {
         lease: HeldLease<'_>,
         result: Option<&serde_json::Value>,
     ) -> Result<Settled<settle::CompletedJob>, sqlx::Error> {
-        let result = result.map(|r| r.to_string());
+        let result = result.map(crate::models::result_text);
         let settled = settle::complete_in(&self.db, lease, result.as_deref()).await?;
         if let Settled::Done(_) = settled {
             info!(job_id = %lease.job_id, "Job completed by worker");

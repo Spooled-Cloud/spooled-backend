@@ -140,6 +140,11 @@ impl IntoResponse for AppError {
         // Sanitize error messages to prevent information disclosure
         // User-facing messages should not contain internal details
         let (status, code, message) = match &self {
+            AppError::Database(e) if is_nul_refusal(e) => (
+                StatusCode::BAD_REQUEST,
+                "VALIDATION_ERROR",
+                crate::models::NUL_REFUSED.to_string(),
+            ),
             AppError::Database(e) => {
                 error!(error = %e, "Database error");
                 (
@@ -237,6 +242,15 @@ impl IntoResponse for AppError {
 
         (status, body).into_response()
     }
+}
+
+/// Whether Postgres refused a value because of a NUL character, in a text
+/// (22021) or in JSON (22P05). Rust strings are valid UTF-8, so nothing else
+/// raises these two. It is the caller's input, not a server fault.
+pub fn is_nul_refusal(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == "22021" || code == "22P05")
 }
 
 /// Result type alias for AppError
