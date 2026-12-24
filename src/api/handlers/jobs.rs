@@ -1661,13 +1661,14 @@ async fn reopen_cancelled_dependents(
             WHERE child.organization_id = $1
               AND child.status = 'cancelled'
               AND child.last_error = ANY($3)
-              AND (
-                  child.parent_job_id = ANY($2)
-                  OR EXISTS (
-                      SELECT 1 FROM job_dependencies jd
-                      WHERE jd.job_id = child.id AND jd.depends_on_job_id = ANY($2)
-                  )
-              )
+              -- Found from the retried jobs through the two indexes. As a
+              -- condition on `child` it read every cancelled job of the
+              -- organization, once per job of a bulk retry.
+              AND child.id = ANY(ARRAY(
+                  SELECT id FROM jobs WHERE parent_job_id = ANY($2)
+                  UNION
+                  SELECT job_id FROM job_dependencies WHERE depends_on_job_id = ANY($2)
+              ))
               AND NOT EXISTS (
                   SELECT 1 FROM workflows w
                   WHERE w.id = child.workflow_id AND w.status = 'cancelled'
