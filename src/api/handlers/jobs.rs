@@ -1614,6 +1614,7 @@ async fn reopen_cancelled_dependents(
                 status = CASE WHEN child.scheduled_at > NOW() THEN 'scheduled' ELSE 'pending' END,
                 last_error = NULL,
                 completed_at = NULL,
+                expires_at = CASE WHEN child.expires_at <= NOW() THEN NULL ELSE child.expires_at END,
                 dependencies_met = check_job_dependencies_met(child.id)
                     AND NOT EXISTS (
                         SELECT 1 FROM jobs parent
@@ -1814,6 +1815,9 @@ pub async fn retry(
             -- retry_count > max_retries, so one more failure skipped every retry.
             retry_count = 0,
             last_error = NULL,
+            -- A deadline that has passed would keep the job from ever
+            -- being claimed; one that is still ahead stays.
+            expires_at = CASE WHEN expires_at <= NOW() THEN NULL ELSE expires_at END,
             updated_at = NOW()
         WHERE id = $1 AND organization_id = $2 AND status IN ('failed', 'deadletter')
           AND NOT EXISTS (
@@ -2716,6 +2720,7 @@ pub async fn retry_dlq(
     // must not be reset a second time.
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "UPDATE jobs SET status = 'pending', retry_count = 0, last_error = NULL, \
+         expires_at = CASE WHEN expires_at <= NOW() THEN NULL ELSE expires_at END, \
          updated_at = NOW() WHERE id IN (SELECT j.id",
     );
     scope.push_from(&mut qb, org_id);

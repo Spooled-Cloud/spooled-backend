@@ -154,6 +154,9 @@ impl Drop for MarkStoppedOnDrop {
 #[derive(sqlx::FromRow)]
 struct DeadletteredJob {
     id: String,
+    /// Its status before; `None` is `processing`.
+    #[sqlx(default)]
+    old_status: Option<String>,
     organization_id: String,
     queue_name: String,
     retry_count: i32,
@@ -495,7 +498,7 @@ impl Scheduler {
                         "data": {
                             "job_id": job.id,
                             "queue_name": job.queue_name,
-                            "old_status": "processing",
+                            "old_status": job.old_status.as_deref().unwrap_or("processing"),
                             "new_status": "deadletter",
                             "timestamp": now,
                         }
@@ -1755,6 +1758,7 @@ impl Scheduler {
 
         // Cleanup old data based on each organization's plan tier + custom overrides
         // This respects per-org custom_limits overrides for job_retention_days and history_retention_days
+        self.dead_letter_expired_retries().await?;
         let total_cleaned = self.cleanup_old_data_by_org().await?;
         if total_cleaned > 0 {
             info!(
@@ -1763,6 +1767,90 @@ impl Scheduler {
             );
         }
 
+        Ok(())
+    }
+
+    /// Dead-letter jobs whose `expires_at` passed while they waited for a retry.
+    ///
+    /// No claim takes them any more, so they would stay active for ever. The
+    /// expiry sweep used to delete them with their history: the work had
+    /// failed and nobody heard of it.
+    async fn dead_letter_expired_retries(&self) -> Result<()> {
+        const REASON: &str = "Job expired before its next attempt";
+        let expired: Vec<DeadletteredJob> = sqlx::query_as(
+            r#"
+            WITH expired AS (
+                SELECT id, status, last_error
+                FROM jobs
+                WHERE expires_at IS NOT NULL
+                  AND expires_at < NOW()
+                  AND status IN ('pending', 'scheduled')
+                  -- Not the ones the expiry sweep removes: these have run.
+                  AND (started_at IS NOT NULL OR retry_count > 0)
+                ORDER BY id
+                LIMIT 10000
+                FOR UPDATE SKIP LOCKED
+            ),
+            deadlettered AS (
+                UPDATE jobs
+                SET
+                    status = 'deadletter',
+                    -- The failure that made it wait is worth more than the deadline.
+                    last_error = LEFT(
+                        $1 || COALESCE('; last error: ' || expired.last_error, ''), 4096
+                    ),
+                    updated_at = NOW()
+                FROM expired
+                WHERE jobs.id = expired.id
+                RETURNING jobs.id, jobs.organization_id, jobs.queue_name, jobs.payload,
+                          jobs.last_error, jobs.retry_count, jobs.completion_webhook,
+                          jobs.completion_webhook_secret, expired.status AS old_status
+            ),
+            dlq AS (
+                INSERT INTO dead_letter_queue
+                    (id, job_id, organization_id, queue_name, reason, original_payload, error_details, created_at)
+                SELECT
+                    gen_random_uuid()::TEXT,
+                    id,
+                    organization_id,
+                    queue_name,
+                    $1,
+                    payload,
+                    jsonb_build_object('final_error', last_error, 'total_retries', retry_count),
+                    NOW()
+                FROM deadlettered
+            ),
+            history AS (
+                INSERT INTO job_history (id, job_id, event_type, details, created_at)
+                SELECT
+                    gen_random_uuid()::TEXT,
+                    id,
+                    'deadlettered',
+                    jsonb_build_object(
+                        'error', $1::TEXT,
+                        'total_retries', retry_count,
+                        'organization_id', organization_id
+                    ),
+                    NOW()
+                FROM deadlettered
+            )
+            SELECT id, old_status, organization_id, queue_name, retry_count,
+                   completion_webhook, completion_webhook_secret
+            FROM deadlettered
+            "#,
+        )
+        .bind(REASON)
+        .fetch_all(&*self.db)
+        .await?;
+
+        if !expired.is_empty() {
+            warn!(
+                count = expired.len(),
+                "Dead-lettered jobs that expired while waiting for a retry"
+            );
+            self.metrics.jobs_deadlettered.inc_by(expired.len() as u64);
+            self.announce_deadlettered(&expired, REASON).await;
+        }
         Ok(())
     }
 
@@ -2179,6 +2267,9 @@ impl Scheduler {
         // Cleanup jobs that have passed their expires_at timestamp
         // These are jobs created with explicit expiration (e.g., demo/temporary jobs)
         // They remain pending/scheduled but are never claimed, so delete them.
+        // Only jobs that never started: one that ran is the record of that run.
+        // A failed or dead-lettered job stays for the plan's retention, and a
+        // waiting retry goes to the dead-letter queue (dead_letter_expired_retries).
         //
         // Children still waiting on an expiring parent are cancelled first: the
         // parent never ran, so they must not run either. Deleting the parent
@@ -2190,7 +2281,9 @@ impl Scheduler {
             SELECT id FROM jobs
             WHERE expires_at IS NOT NULL
               AND expires_at < NOW()
-              AND status IN ('pending', 'scheduled', 'failed', 'deadletter')
+              AND status IN ('pending', 'scheduled')
+              AND started_at IS NULL
+              AND retry_count = 0
             LIMIT 10000
             FOR UPDATE SKIP LOCKED
             "#,

@@ -1533,7 +1533,11 @@ paths:
         see the stored queue still gets `200` with `created: false`.
 
         `expires_at` must be in the future and later than `scheduled_at`, otherwise the request
-        is a `400`. A payload, tags or any other text containing the NUL character (`\u0000`) is also a `400`.
+        is a `400`. It says until when the job may start: a job that has not started by then is
+        removed, and a retry that is still waiting then moves to the dead-letter queue. Retrying a
+        job whose `expires_at` has passed clears it.
+
+        A payload, tags or any other text containing the NUL character (`\u0000`) is a `400`.
         At the daily job limit the job is refused before it is created.
 
         `completion_webhook` is POSTed once when the job completes, fails, or is dead-lettered.
@@ -1615,8 +1619,8 @@ paths:
       tags: [Jobs]
       summary: Retry job
       description: |
-        Retry a failed or dead-lettered job. The retry resets the job (fresh retry budget) and
-        removes its dead-letter entry. In the same transaction it re-opens the dependents the
+        Retry a failed or dead-lettered job. The retry resets the job (fresh retry budget),
+        removes its dead-letter entry and clears an `expires_at` that has passed. In the same transaction it re-opens the dependents the
         scheduler cancelled because of this job ("Dependency job failed or was deadlettered",
         "Parent job failed or was deadlettered"), which wait again until the job completes, and
         puts the job's `failed` workflow back to `running`. A job someone cancelled stays
@@ -1972,9 +1976,9 @@ paths:
         Enqueue multiple jobs in a single request.
         Maximum 100 jobs per request.
 
-        Items are validated one by one. An invalid item (payload over the plan limit or
-        or an `idempotency_key` containing the NUL character, `priority` outside -100..100, `idempotency_key` over 255
-        characters) is listed in `failed` with its `index` and the reason, and the valid items
+        Items are validated one by one. An invalid item (payload over the plan limit, a
+        payload or an `idempotency_key` containing the NUL character, `priority` outside
+        -100..100, `idempotency_key` over 255 characters) is listed in `failed` with its `index` and the reason, and the valid items
         are still created. The batch defaults are range-checked too (`default_priority`
         -100..100, `default_max_retries` 0..100, `default_timeout_seconds` 1..86400).
 
