@@ -193,7 +193,7 @@ Portainer details (Git stacks, ephemeral checkouts, recreate): [docs/guides/prod
 | `DATABASE_DIRECT_URL` | ❌ | - | Direct (non-PgBouncer) Postgres URL; migrations run over it when set |
 | `DATABASE_LIST_STATEMENT_TIMEOUT_MS` | ❌ | `5000` | Statement timeout of `GET /jobs` and `GET /jobs/dlq` in milliseconds; a list it stops answers `400 QUERY_TIMEOUT`. `0` is refused (Postgres would read it as no timeout) |
 | `WORKER_LEASE_DURATION_SECS` | ❌ | `30` | Default job lease for a REST claim that sends none |
-| `GRPC_DEFAULT_LEASE_DURATION_SECS` | ❌ | `300` | Lease for gRPC claims and renewals that send none (`0` = 300, at most 3600, must be greater than `WORKER_HEARTBEAT_INTERVAL_SECS`); reported by gRPC `Register` |
+| `GRPC_DEFAULT_LEASE_DURATION_SECS` | ❌ | `300` | Lease for gRPC claims that send none (`0` = 300, at most 3600, must be greater than `WORKER_HEARTBEAT_INTERVAL_SECS`); reported by gRPC `Register` |
 
 A blank value counts as unset, so compose `${NAME:-}` forwarding is safe. `docker-compose.prod.yml` forwards all of the above (it builds `DATABASE_URL` and `REDIS_URL` itself) plus the `SPOOLED_PLAN_LIMITS_JSON` / `SPOOLED_PLAN_<TIER>_LIMITS_JSON` overrides below.
 

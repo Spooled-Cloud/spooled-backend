@@ -255,7 +255,12 @@ curl -X POST https://api.spooled.cloud/api/v1/jobs/job_xxx/heartbeat \
 Without `lease_duration_secs` the lease is renewed for the length it was claimed with (a job
 claimed with `lease_duration_secs: 600` keeps getting 600 seconds); send `lease_duration_secs`
 (5-3600) to change it, and later heartbeats keep the new length. `worker_id` and `lease_id` are
-required (`422` when missing); a wrong or expired `lease_id` is a `409`.
+required (`422` when missing).
+
+`409` with code `LEASE_EXPIRED` means that the worker no longer holds the job: the lease ran out, or
+the job was put back into the queue, claimed again, finished or dead-lettered since. `complete` and
+`fail` answer the same way. Stop the handler; another worker may already be running the job. A job
+that does not exist is a `404`.
 
 ### Cancel Job
 

@@ -29,6 +29,7 @@ use crate::models::{
     CreateJobRequest, CreateJobResponse, FailJobRequest, HeartbeatJobRequest, Job, JobHistory,
     JobHistoryQuery, JobStats, JobStatsQuery, JobSummary, ListJobsQuery, DEPENDENCY_CANCEL_REASONS,
 };
+use crate::queue::settle::{CompletedJob, FailedJob, HeldLease, Settled};
 use crate::queue::{QueueManager, WorkerOpOutcome};
 use axum::extract::Extension;
 
@@ -555,10 +556,20 @@ fn lease_mismatch_error() -> AppError {
     )
 }
 
-/// A worker acted on a job it owned that already reached a terminal status
-/// (a duplicate `complete`, for example): 409 rather than a misleading 404.
-fn already_finished_error(status: &str) -> AppError {
-    AppError::Conflict(format!("Job is already {}", status))
+/// Why a worker's complete, fail or heartbeat changed nothing. `expired` is the
+/// message for a lease that is over.
+fn worker_miss_error(outcome: WorkerOpOutcome, expired: &str) -> AppError {
+    match outcome {
+        WorkerOpOutcome::LeaseExpired => AppError::LeaseExpired(expired.to_string()),
+        WorkerOpOutcome::LeaseMismatch => lease_mismatch_error(),
+        // A duplicate `complete`, for example: 409 rather than a misleading 404.
+        WorkerOpOutcome::AlreadyFinished(status) => {
+            AppError::Conflict(format!("Job is already {}", status))
+        }
+        WorkerOpOutcome::Ok | WorkerOpOutcome::NotOwned => {
+            AppError::NotFound("Job not found or not owned by worker".to_string())
+        }
+    }
 }
 
 /// The job an idempotency key already names in this org, if any: id and queue.
@@ -1136,63 +1147,37 @@ pub async fn complete(
         state.cache.as_ref().map(|c| Arc::new(c.clone())),
     );
 
-    let outcome = queue
-        .complete_by_worker(
-            &id,
-            &request.worker_id,
-            &ctx.organization_id,
-            Some(request.lease_id.as_str()),
-            ctx.queue_scope_filter(),
-            request.result,
-        )
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    match outcome {
-        WorkerOpOutcome::Ok => {}
-        WorkerOpOutcome::LeaseExpired => {
-            return Err(AppError::LeaseExpired(
-                "Job lease expired before completion".to_string(),
+    let lease = HeldLease {
+        job_id: &id,
+        worker_id: &request.worker_id,
+        org_id: &ctx.organization_id,
+        lease_id: Some(request.lease_id.as_str()),
+        queues: ctx.queue_scope_filter(),
+    };
+    let job = match queue
+        .complete_leased(lease, request.result.as_ref())
+        .await?
+    {
+        Settled::Done(job) => job,
+        Settled::Missed(outcome) => {
+            return Err(worker_miss_error(
+                outcome,
+                "Job lease expired before completion",
             ));
         }
-        WorkerOpOutcome::LeaseMismatch => return Err(lease_mismatch_error()),
-        WorkerOpOutcome::AlreadyFinished(status) => {
-            return Err(already_finished_error(&status));
-        }
-        WorkerOpOutcome::NotOwned => {
-            return Err(AppError::NotFound(
-                "Job not found or not owned by worker".to_string(),
-            ));
-        }
-    }
+    };
 
     // Metrics: processing -> completed
     state.metrics.jobs_processing.dec();
     state.metrics.jobs_completed.inc();
 
-    // Fetch job fields once for realtime + org webhooks + per-job completion_webhook.
-    type CompletionJobRow = (
-        String,
-        Option<serde_json::Value>,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-    );
-    let job_data: Option<CompletionJobRow> = sqlx::query_as(
-        r#"
-        SELECT queue_name, result, completion_webhook, completion_webhook_secret,
-               (EXTRACT(EPOCH FROM (completed_at - started_at)) * 1000)::BIGINT
-        FROM jobs WHERE id = $1 AND organization_id = $2
-        "#,
-    )
-    .bind(&id)
-    .bind(&ctx.organization_id)
-    .fetch_optional(state.db.pool())
-    .await
-    .unwrap_or(None);
-
-    let (queue_name, result, completion_webhook, completion_webhook_secret, duration_ms) =
-        job_data.unwrap_or_else(|| ("unknown".to_string(), None, None, None, None));
+    let CompletedJob {
+        queue_name,
+        result,
+        completion_webhook,
+        completion_webhook_secret,
+        duration_ms,
+    } = job;
     // Processing time (claim -> completion). Was hard-coded to 0 before 0.1.114.
     // Feeds spooled_job_duration_seconds (SlowJobProcessing alerts); skipped when
     // the timing columns were unavailable rather than observing a fake 0.
@@ -1262,57 +1247,38 @@ pub async fn fail(
     Path(id): Path<String>,
     ValidatedJson(request): ValidatedJson<FailJobRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    // `fail_by_worker` folds the previous SELECT-then-UPDATE pre-check into
-    // a single atomic UPDATE guarded by the lease predicate, so a lease that
-    // expires between check and write can no longer sneak past as success.
     let queue = QueueManager::new(
         state.db.pool_arc(),
         state.cache.as_ref().map(|c| Arc::new(c.clone())),
     );
-
-    let outcome = queue
-        .fail_by_worker(
-            &id,
-            &request.worker_id,
-            &ctx.organization_id,
-            Some(request.lease_id.as_str()),
-            ctx.queue_scope_filter(),
-            &crate::models::normalize_failure_message(&request.error),
-        )
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    match outcome.outcome {
-        WorkerOpOutcome::Ok => {}
-        WorkerOpOutcome::LeaseExpired => {
-            return Err(AppError::LeaseExpired(
-                "Job lease expired before failure was reported".to_string(),
+    let error = crate::models::normalize_failure_message(&request.error);
+    let lease = HeldLease {
+        job_id: &id,
+        worker_id: &request.worker_id,
+        org_id: &ctx.organization_id,
+        lease_id: Some(request.lease_id.as_str()),
+        queues: ctx.queue_scope_filter(),
+    };
+    // The row as this transition left it (`scheduled` for a retry, `deadletter`),
+    // not read back after the commit: by then the retry may be claimed again or
+    // the dead-lettered job retried, and job.failed would be skipped or carry
+    // the wrong status.
+    let FailedJob {
+        queue_name,
+        status: new_status,
+        retry_count,
+        completion_webhook,
+        completion_webhook_secret,
+        ..
+    } = match queue.fail_leased(lease, &error).await? {
+        Settled::Done(job) => job,
+        Settled::Missed(outcome) => {
+            return Err(worker_miss_error(
+                outcome,
+                "Job lease expired before failure was reported",
             ));
         }
-        WorkerOpOutcome::LeaseMismatch => return Err(lease_mismatch_error()),
-        WorkerOpOutcome::AlreadyFinished(status) => {
-            return Err(already_finished_error(&status));
-        }
-        WorkerOpOutcome::NotOwned => {
-            return Err(AppError::NotFound(
-                "Job not found or not owned by worker".to_string(),
-            ));
-        }
-    }
-
-    // The status this transition set (`scheduled` for a retry, `deadletter`).
-    // It is taken from the transition, not read back after the commit: by then
-    // the retry may be claimed again or the dead-lettered job retried, and
-    // job.failed (with the job.deadlettered it implies) would be skipped or
-    // carry the wrong status.
-    let new_status = outcome.new_status.clone().unwrap_or_else(|| {
-        if outcome.will_retry {
-            "scheduled"
-        } else {
-            "deadletter"
-        }
-        .to_string()
-    });
+    };
 
     // Metrics: processing -> pending (retry) OR processing -> deadletter. The gRPC
     // fail path counts the same series; without this REST workers' failures never
@@ -1323,85 +1289,66 @@ pub async fn fail(
         state.metrics.jobs_deadlettered.inc();
     }
 
-    // Best-effort realtime publish and webhooks; the row supplies the other
-    // fields.
-    type FailJobRow = (String, i32, Option<String>, Option<String>);
-    let updated: Option<FailJobRow> = sqlx::query_as(
-        "SELECT queue_name, retry_count, completion_webhook, completion_webhook_secret FROM jobs WHERE id = $1 AND organization_id = $2",
-    )
-    .bind(&id)
-    .bind(&ctx.organization_id)
-    .fetch_optional(state.db.pool())
-    .await
-    .unwrap_or(None);
-
-    if let Some((queue_name, retry_count, completion_webhook, completion_webhook_secret)) = updated
-    {
-        if let Some(ref cache) = state.cache {
-            let now = Utc::now().to_rfc3339();
-            publish_realtime_event(
-                cache,
-                &ctx.organization_id,
-                serde_json::json!({
-                    "type": "JobStatusChange",
-                    "data": {
-                        "job_id": id,
-                        "queue_name": queue_name,
-                        "old_status": "processing",
-                        "new_status": new_status,
-                        "timestamp": now
-                    }
-                }),
-            )
-            .await;
-            // `job.failed` is documented as "job failed (may retry)", so it fires on
-            // every reported failure — `retry_count` and the status event above tell
-            // a scheduled retry apart from a dead-lettered job.
-            publish_realtime_event(
-                cache,
-                &ctx.organization_id,
-                serde_json::json!({
-                    "type": "JobFailed",
-                    "data": {
-                        "job_id": id,
-                        "queue_name": queue_name,
-                        "error": request.error,
-                        "retry_count": retry_count,
-                        "timestamp": now
-                    }
-                }),
-            )
-            .await;
-        }
-
-        // Fire job.failed for terminal failure / DLQ; a retry is `scheduled`.
-        if new_status == "failed" || new_status == "deadletter" {
-            state.outgoing_webhooks.spawn_dispatch(
-                ctx.organization_id.clone(),
-                "job.failed".to_string(),
-                id.clone(),
-                serde_json::json!({
+    // Best-effort realtime publish and webhooks.
+    if let Some(ref cache) = state.cache {
+        let now = Utc::now().to_rfc3339();
+        publish_realtime_event(
+            cache,
+            &ctx.organization_id,
+            serde_json::json!({
+                "type": "JobStatusChange",
+                "data": {
                     "job_id": id,
                     "queue_name": queue_name,
-                    "status": new_status,
-                    "error": request.error,
-                }),
-            );
+                    "old_status": "processing",
+                    "new_status": new_status,
+                    "timestamp": now
+                }
+            }),
+        )
+        .await;
+        // `job.failed` is documented as "job failed (may retry)", so it fires on
+        // every reported failure — `retry_count` and the status event above tell
+        // a scheduled retry apart from a dead-lettered job.
+        publish_realtime_event(
+            cache,
+            &ctx.organization_id,
+            serde_json::json!({
+                "type": "JobFailed",
+                "data": {
+                    "job_id": id,
+                    "queue_name": queue_name,
+                    "error": error,
+                    "retry_count": retry_count,
+                    "timestamp": now
+                }
+            }),
+        )
+        .await;
+    }
 
-            if let Some(url) = completion_webhook.filter(|u| !u.is_empty()) {
-                crate::outgoing_webhooks::service::spawn_completion_webhook(
-                    &ctx.organization_id,
-                    url,
-                    "job.failed".to_string(),
-                    serde_json::json!({
-                        "job_id": id,
-                        "queue_name": queue_name,
-                        "status": new_status,
-                        "error": request.error,
-                    }),
-                    completion_webhook_secret.filter(|s| !s.is_empty()),
-                );
-            }
+    // Fire job.failed for terminal failure / DLQ; a retry is `scheduled`.
+    if new_status == "deadletter" {
+        let event = serde_json::json!({
+            "job_id": id,
+            "queue_name": queue_name,
+            "status": new_status,
+            "error": error,
+        });
+        state.outgoing_webhooks.spawn_dispatch(
+            ctx.organization_id.clone(),
+            "job.failed".to_string(),
+            id.clone(),
+            event.clone(),
+        );
+        if let Some(url) = completion_webhook.filter(|u| !u.is_empty()) {
+            crate::outgoing_webhooks::service::spawn_completion_webhook(
+                &ctx.organization_id,
+                url,
+                "job.failed".to_string(),
+                event,
+                completion_webhook_secret.filter(|s| !s.is_empty()),
+            );
         }
     }
 
@@ -1434,18 +1381,13 @@ pub async fn heartbeat(
             request.lease_duration_secs,
             state.settings.worker.lease_duration_secs as i64,
         )
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .await?;
 
     match outcome {
         WorkerOpOutcome::Ok => Ok((StatusCode::OK, Json(serde_json::json!({ "success": true })))),
-        WorkerOpOutcome::LeaseExpired => Err(AppError::LeaseExpired(
-            "Job lease expired and cannot be extended".to_string(),
-        )),
-        WorkerOpOutcome::LeaseMismatch => Err(lease_mismatch_error()),
-        WorkerOpOutcome::AlreadyFinished(status) => Err(already_finished_error(&status)),
-        WorkerOpOutcome::NotOwned => Err(AppError::NotFound(
-            "Job not found or not owned by worker".to_string(),
+        missed => Err(worker_miss_error(
+            missed,
+            "Job lease expired and cannot be extended",
         )),
     }
 }

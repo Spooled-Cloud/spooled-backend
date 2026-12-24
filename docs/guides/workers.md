@@ -367,7 +367,8 @@ curl -X POST https://api.spooled.cloud/api/v1/jobs/job_xxx/complete \
 ```
 
 `worker_id` and `lease_id` (from the claim response) are required on complete, fail and heartbeat;
-a request without `lease_id` is a `422`, and a stale one is a `409`.
+a request without `lease_id` is a `422`, and a stale one is a `409` with code `LEASE_EXPIRED`: the
+worker no longer holds the job and should stop working on it.
 
 ### Fail Job
 

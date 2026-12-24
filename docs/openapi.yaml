@@ -1716,9 +1716,19 @@ paths:
                   success:
                     type: boolean
         '404':
-          description: Job not found
+          description: No such job in the organization and the key's queues
         '409':
-          description: Job not in processing state or lease expired
+          description: |
+            `LEASE_EXPIRED`: this worker no longer holds the job. The lease ran out, or `lease_id`
+            is not the job's current lease because the job was put back into the queue, claimed
+            again, finished by another worker or dead-lettered since. Stop working on it.
+
+            `CONFLICT`: this lease has completed the job before ("Job is already completed"), for
+            example when the answer to the first call was lost.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '422':
           description: >-
             `VALIDATION_ERROR`: `worker_id` or `lease_id` is missing (a missing `lease_id` used to
@@ -1762,7 +1772,17 @@ paths:
                   success:
                     type: boolean
         '404':
-          description: Job not found
+          description: No such job in the organization and the key's queues
+        '409':
+          description: |
+            `LEASE_EXPIRED`: this worker no longer holds the job. The lease ran out, or `lease_id`
+            is not the job's current lease because the job was put back into the queue, claimed
+            again, finished by another worker or dead-lettered since. Stop working on it.
+            A repeated `fail` whose first call was applied gets this answer too.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '422':
           description: >-
             `VALIDATION_ERROR`: `worker_id`, `error` or `lease_id` is missing
@@ -1807,9 +1827,16 @@ paths:
                   success:
                     type: boolean
         '404':
-          description: Job not found
+          description: No such job in the organization and the key's queues
         '409':
-          description: Job not in processing state
+          description: |
+            `LEASE_EXPIRED`: this worker no longer holds the job. The lease ran out, or `lease_id`
+            is not the job's current lease because the job was put back into the queue, claimed
+            again, finished by another worker or dead-lettered since. Stop working on it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '422':
           description: >-
             `VALIDATION_ERROR`: `worker_id` or `lease_id` is missing, or `lease_duration_secs` is

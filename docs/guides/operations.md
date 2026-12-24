@@ -571,7 +571,7 @@ Postgres connections use TLS when the URL asks for it (`sslmode=require` / `veri
 |----------|---------|-------------|
 | `WORKER_HEARTBEAT_INTERVAL_SECS` | `10` | Heartbeat frequency |
 | `WORKER_LEASE_DURATION_SECS` | `30` | Default job lease for a REST claim or heartbeat that sets none |
-| `GRPC_DEFAULT_LEASE_DURATION_SECS` | `300` | Lease for gRPC `Dequeue` / `StreamJobs` / `ProcessJobs` / `RenewLease` when the request sets none (`0` or blank = 300; at most 3600 s; at or below `WORKER_HEARTBEAT_INTERVAL_SECS` the server refuses to start). Returned by gRPC `Register`. Kept at 300 by default because the Go SDK's `StreamJobs` cannot send a lease |
+| `GRPC_DEFAULT_LEASE_DURATION_SECS` | `300` | Lease for gRPC `Dequeue` / `StreamJobs` / `ProcessJobs` claims when the request sets none (`0` or blank = 300; at most 3600 s; at or below `WORKER_HEARTBEAT_INTERVAL_SECS` the server refuses to start). Returned by gRPC `Register`. Kept at 300 by default because the Go SDK's `StreamJobs` cannot send a lease |
 | `WORKER_MAX_CONCURRENCY` | `5` | Max jobs per worker |
 | `WORKER_FALLBACK_POLL_INTERVAL_SECS` | `5` | Poll interval when Redis unavailable |
 
