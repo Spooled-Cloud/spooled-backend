@@ -4363,12 +4363,12 @@ components:
         event_type:
           type: string
           description: >-
-            Lifecycle event: `processing`, `completed`, `retry_scheduled` or `deadlettered`
-            (`created` exists, but only the internal queue manager's enqueue writes it and no
-            REST or gRPC handler calls that). Events are recorded by REST claim, complete and
-            fail, by the scheduler's dead-letter sweeps and, since 0.1.126, by its requeues of an
-            expired lease or an offline worker and by a worker deregister that releases an expired
-            lease (`retry_scheduled`); gRPC settlements record none.
+            Lifecycle event: `processing` (a claim), `completed`, `retry_scheduled` (a failure or a
+            lost lease with retries left), `deadlettered`, `retried` (by a person: job, dead-letter
+            queue or workflow retry, named in `details.source`; `details.reopened` marks a
+            dependent that came back with the job) or `cancelled` (`details.source` for a request,
+            `details.reason` for a sweep). REST and gRPC record the same events. The creation is
+            not recorded: see the job's `created_at`.
         worker_id:
           type: [string, 'null']
         details:

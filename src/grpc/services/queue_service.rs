@@ -528,7 +528,7 @@ impl QueueServiceImpl {
             UPDATE jobs
             SET
                 status = 'processing',
-                started_at = COALESCE(started_at, NOW()),
+                started_at = NOW(),
                 assigned_worker_id = $1,
                 lease_id = $2,
                 lease_expires_at = NOW() + ($3 || ' seconds')::INTERVAL,
@@ -1629,7 +1629,7 @@ impl QueueServiceImpl {
                     lease_expires_at = NOW() + ($3 || ' seconds')::INTERVAL,
                     -- The granted length, so a REST heartbeat that names none keeps it.
                     lease_duration_secs = $3,
-                    started_at = COALESCE(started_at, NOW()),
+                    started_at = NOW(),
                     updated_at = NOW()
                 WHERE id = (
                     SELECT id FROM jobs
@@ -1939,7 +1939,7 @@ fn enqueue_db_error_status(e: &sqlx::Error) -> Status {
 }
 
 /// Undo a claim whose job never reached the worker: back to `pending` with the
-/// lease cleared and `retry_count` untouched. Fenced on the claim's `lease_id`,
+/// lease and the start time cleared and `retry_count` untouched. Fenced on the claim's `lease_id`,
 /// so a job settled or claimed again since is left alone. Returns whether the
 /// job was released.
 async fn release_unsent_claim(pool: &PgPool, org_id: &str, job_id: &str, lease_id: &str) -> bool {
@@ -1951,6 +1951,7 @@ async fn release_unsent_claim(pool: &PgPool, org_id: &str, job_id: &str, lease_i
             assigned_worker_id = NULL,
             lease_id = NULL,
             lease_expires_at = NULL,
+            started_at = NULL,
             updated_at = NOW()
         WHERE id = $1
           AND organization_id = $2
@@ -2181,7 +2182,7 @@ async fn handle_process_dequeue(
                 lease_expires_at = NOW() + ($3 || ' seconds')::INTERVAL,
                 -- The granted length, so a REST heartbeat that names none keeps it.
                 lease_duration_secs = $3,
-                started_at = COALESCE(started_at, NOW()),
+                started_at = NOW(),
                 updated_at = NOW()
             WHERE id = (
                 SELECT id FROM jobs

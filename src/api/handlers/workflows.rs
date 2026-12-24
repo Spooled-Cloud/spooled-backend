@@ -811,6 +811,15 @@ pub async fn retry(
         ));
     }
 
+    let retried_ids: Vec<String> = retried.iter().map(|(id, _, _)| id.clone()).collect();
+    crate::queue::record_job_events(
+        &mut tx,
+        &retried_ids,
+        "retried",
+        serde_json::json!({ "source": events::RETRY_SOURCE_WORKFLOW }),
+    )
+    .await?;
+
     // Update workflow status back to running. NOTE: the workflows table has no
     // `updated_at` column — referencing it here raised 42703 (undefined_column)
     // and 500'd every retry. Only touch columns that exist (cancel() is the model).
@@ -1018,16 +1027,24 @@ async fn cancel_workflow_once(
     .await?;
 
     // Cancel only pending/scheduled jobs belonging to this organization's workflow.
-    sqlx::query(
+    let cancelled: Vec<String> = sqlx::query_scalar(
         r#"
         UPDATE jobs
         SET status = 'cancelled', completed_at = NOW(), updated_at = NOW()
         WHERE workflow_id = $1 AND organization_id = $2 AND status IN ('pending', 'scheduled')
+        RETURNING id
         "#,
     )
     .bind(&workflow_id)
     .bind(&ctx.organization_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
+    .await?;
+    crate::queue::record_job_events(
+        &mut tx,
+        &cancelled,
+        "cancelled",
+        serde_json::json!({ "source": "workflow_cancel" }),
+    )
     .await?;
 
     // Fetch the response inside the transaction so it reflects the committed state.

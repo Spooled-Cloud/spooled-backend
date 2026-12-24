@@ -360,12 +360,19 @@ alias `order` works too). `limit` is 1 to 500 (default 100), `offset` skips even
 ]
 ```
 
-`event_type` is `processing`, `completed`, `retry_scheduled` or `deadlettered` (`created` exists,
-but only the internal queue manager's enqueue writes it and no REST or gRPC handler calls that).
-Events exist only where the server records them: REST claim, complete and fail, the scheduler's
-dead-letter sweeps and (since 0.1.126) its requeue of a job whose lease expired or whose worker went
-offline, and a deregister that releases an expired lease (`retry_scheduled`). **The history is sparse for jobs handled over gRPC, and a job has no `created`
-event.** Another organization's job, an unknown id and a job in a queue outside the key's scope all
+`event_type` is one of:
+
+| Event | When |
+|-------|------|
+| `processing` | A worker claimed the job |
+| `completed` | The worker completed it |
+| `retry_scheduled` | It failed, or its lease was lost, and it runs again |
+| `deadlettered` | It has no retries left, or expired while waiting for one |
+| `retried` | Someone retried it: `details.source` is `job_retry`, `dlq_retry` or `workflow_retry`. `details.reopened` marks a dependent that came back with the job |
+| `cancelled` | By a request (`details.source` is `job_cancel` or `workflow_cancel`) or because a job it waits for cannot complete (`details.reason`) |
+
+REST and gRPC record the same events. The creation is not recorded: see the job's `created_at`.
+Another organization's job, an unknown id and a job in a queue outside the key's scope all
 answer `404`.
 
 ### Cancel Job

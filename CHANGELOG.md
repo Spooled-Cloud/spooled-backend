@@ -47,6 +47,16 @@ A fix for a way to stall the server, and library updates. No migration.
 - **The events of a completed or failed job no longer depend on a second read.** When that read failed, `job.completed` named the queue `unknown` and the job's completion webhook was never sent.
 - **A failed inbound webhook delivery leaves no job behind.** The job was stored before the delivery log, so an error in between was answered with a 500 for a job that existed, and the repeated delivery made a second one.
 - **A repeated inbound webhook delivery is answered at a full plan limit.** With an `idempotency_key` whose job exists it got a `429`, although it creates nothing; now it is the `200` with that job, as on `POST /jobs`.
+- **Leases follow the database clock.** `POST /jobs/claim` stamped a lease with the application's clock, read before it waited for a database connection, while every later check uses the database's. On a host whose clock was behind,
+  or under load, a short lease was over when it was granted and the job ran twice; on one that was ahead, scheduled jobs were claimed early. The backoff of a failed job follows the database clock too.
+- **`started_at` is the start of the current attempt over gRPC too.** gRPC claims kept the first attempt's, so the processing time of a retried job included the waiting (`avg_processing_time_ms`, `spooled_job_duration_seconds`).
+- **A dead-letter queue retry wakes the workers and tells the dashboard.** `POST /jobs/dlq/retry` now publishes the queue wake-up and the `job.status_changed` event and moves the pending gauge, as the retry of a single job does.
+- **`POST /jobs/bulk` announces the real status.** The `job.created` webhook of an item with a future `scheduled_at` said `pending`; it says `scheduled` now, as for `POST /jobs`.
+- **`PUT /jobs/{id}/priority` no longer reports a change that came too late.** A job claimed in the same moment was answered with a 200; it is the `404` for a job that is no longer waiting.
+
+### Added
+
+- **Retries and cancellations are in `GET /jobs/{id}/history`.** New events `retried` (job, dead-letter queue and workflow retry) and `cancelled` (a request, a cancelled workflow, or a job it waited for that cannot complete).
 
 ---
 

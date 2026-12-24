@@ -7251,15 +7251,12 @@ mod w5_jobsapi {
             .await
             .unwrap();
 
-        let now = chrono::Utc::now();
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN {}",
             spooled_backend::queue::CLAIM_BATCH_SQL
         )))
         .bind("w5-worker")
         .bind("w5-lease")
-        .bind(now + chrono::Duration::seconds(30))
-        .bind(now)
         .bind(&t.org_id)
         .bind("big")
         .bind(10_i32)
