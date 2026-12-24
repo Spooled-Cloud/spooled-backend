@@ -53,6 +53,14 @@ const SSE_QUEUE_POLL_INTERVAL_SECS: u64 = 5;
 /// Made configurable via constant
 const WEBSOCKET_PING_INTERVAL_SECS: u64 = 30;
 
+/// Largest message a client may send over the WebSocket. A subscribe command
+/// is a few names; the default of 64 MiB let one message occupy the runtime.
+const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Subscriptions one WebSocket may hold. Every event is compared with each of
+/// them, and every new one with those already there.
+const MAX_FILTERS_PER_SOCKET: usize = 1000;
+
 /// Event types for real-time updates
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
@@ -845,7 +853,10 @@ pub async fn websocket_handler(
         session,
         Duration::from_secs(MAX_WEBSOCKET_DURATION_SECS),
     );
-    Ok(ws.on_upgrade(move |socket| handle_websocket(socket, query, auth, slot, state)))
+    Ok(ws
+        .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
+        .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_websocket(socket, query, auth, slot, state)))
 }
 
 async fn send_realtime(sender: &mut SplitSink<WebSocket, Message>, event: &RealtimeEvent) -> bool {
@@ -1136,6 +1147,28 @@ fn optional_command_string<E: serde::de::Error>(
     }
 }
 
+const TOO_MANY_SUBSCRIPTIONS: &str = "Too many subscriptions on this connection (limit 1000)";
+
+/// Adds the filters that are not there yet. Over the limit nothing is added,
+/// so a client never ends up with an unknown part of what it asked for.
+fn install_filters(
+    filters: &mut Vec<SubscriptionFilter>,
+    wanted: impl Iterator<Item = SubscriptionFilter>,
+) -> Result<(), &'static str> {
+    let before = filters.len();
+    for filter in wanted {
+        if filters.contains(&filter) {
+            continue;
+        }
+        if filters.len() == MAX_FILTERS_PER_SOCKET {
+            filters.truncate(before);
+            return Err(TOO_MANY_SUBSCRIPTIONS);
+        }
+        filters.push(filter);
+    }
+    Ok(())
+}
+
 /// `Ok(true)` means "send a pong". The error string is an `Error` event; the
 /// socket stays up. An invalid queue rejects the whole command so a bad name
 /// in a list cannot subscribe the others.
@@ -1147,6 +1180,9 @@ fn apply_client_command(
     match cmd {
         ClientCommand::Ping => Ok(true),
         ClientCommand::Subscribe { queues, job_id } => {
+            if queues.len() > MAX_FILTERS_PER_SOCKET {
+                return Err(TOO_MANY_SUBSCRIPTIONS);
+            }
             for queue in &queues {
                 validate_queue_filter(&Some(queue.clone()))?;
             }
@@ -1169,18 +1205,17 @@ fn apply_client_command(
             } else {
                 allowed.into_iter().map(Some).collect()
             };
-            for queue in targets {
-                let filter = SubscriptionFilter {
-                    queue,
-                    job_id: job_id.clone(),
-                };
-                if !filters.contains(&filter) {
-                    filters.push(filter);
-                }
-            }
+            let wanted = targets.into_iter().map(|queue| SubscriptionFilter {
+                queue,
+                job_id: job_id.clone(),
+            });
+            install_filters(filters, wanted)?;
             Ok(false)
         }
         ClientCommand::Unsubscribe { queues, job_id } => {
+            if queues.len() > MAX_FILTERS_PER_SOCKET {
+                return Err("Too many queues in one command");
+            }
             for queue in &queues {
                 validate_queue_filter(&Some(queue.clone()))?;
             }
@@ -1734,6 +1769,34 @@ pub async fn sse_events_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue_filter(name: String) -> SubscriptionFilter {
+        SubscriptionFilter {
+            queue: Some(name),
+            job_id: None,
+        }
+    }
+
+    #[test]
+    fn filters_over_the_limit_are_refused_as_a_whole() {
+        let mut filters = vec![queue_filter("first".into())];
+        let wanted = (0..MAX_FILTERS_PER_SOCKET).map(|n| queue_filter(format!("q{n}")));
+        assert_eq!(
+            install_filters(&mut filters, wanted),
+            Err(TOO_MANY_SUBSCRIPTIONS)
+        );
+        assert_eq!(filters, vec![queue_filter("first".into())]);
+    }
+
+    #[test]
+    fn a_repeated_filter_does_not_count_against_the_limit() {
+        let mut filters: Vec<_> = (0..MAX_FILTERS_PER_SOCKET)
+            .map(|n| queue_filter(format!("q{n}")))
+            .collect();
+        let again = filters.clone();
+        assert_eq!(install_filters(&mut filters, again.into_iter()), Ok(()));
+        assert_eq!(filters.len(), MAX_FILTERS_PER_SOCKET);
+    }
 
     #[test]
     fn test_queue_filter_counts_characters_not_bytes() {

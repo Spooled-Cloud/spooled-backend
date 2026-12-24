@@ -13,13 +13,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.132] - 2026-12-24
 
-Library updates only. No API change, no migration.
+A fix for a way to stall the server, and library updates. No migration.
 
 ### Security
 
+- **One WebSocket message could stall the whole server.** A `Subscribe` command had no size limit, and each queue name in it was compared with all names before it, on a thread that also serves other
+  requests: some hundred thousand names stopped the API for everybody while they were added. A message may now have 64 KiB (a larger one ends the connection) and a connection holds at most 1000
+  subscriptions; a command over that adds nothing and gets an `Error` event.
 - **Updated libraries with published security advisories.** `lettre` 0.11.23 to 0.11.26, the library that sends mail when `EMAIL_PROVIDER=smtp` (SMTP command and header injection, messages for a quoted
   address sent to another one, forged replies before STARTTLS, crashes and unbounded memory on hostile server replies); `serde_json` 1.0.151 to 1.0.157 (untrusted input could overflow the stack);
-  `url` 2.5.8 to 2.5.9 (the same for nested `blob:` addresses); `jsonwebtoken` 11 to 12, which brings `curve25519-dalek` 5.1.0. Access tokens issued before the update stay valid.
+  `url` 2.5.8 to 2.5.9 (the same for nested `blob:` addresses); `jsonwebtoken` 11 to 12, which brings `curve25519-dalek` 5.1.0. An empty `JWT_SECRET` stops the server at start; it used to be accepted outside production.
 
 ---
 

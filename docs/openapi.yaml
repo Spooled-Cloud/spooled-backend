@@ -3134,6 +3134,9 @@ paths:
         its `job_id` is combined (AND) with each of those queues. An unsubscribe removes the
         subscriptions whose named fields all match, and removes nothing when it names nothing.
 
+        One socket holds at most 1000 subscriptions; a subscribe that would pass the limit adds
+        nothing and gets an `Error` event. A message over 64 KiB ends the connection.
+
         ## Lifetime and close codes
         The socket lives as long as the credential it was opened with. The server re-checks
         the access token's session (logout), the API key (revoked, expired, organization
