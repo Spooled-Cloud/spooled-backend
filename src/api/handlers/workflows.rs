@@ -923,18 +923,15 @@ pub async fn cancel(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(workflow_id): Path<String>,
 ) -> AppResult<Json<WorkflowResponse>> {
-    // The scheduler's dependency sweep cancels a workflow's jobs first and then
-    // locks the workflow row (update_workflow_progress runs on `cancelled`);
-    // this handler locks the workflow first and then its jobs. Postgres aborts
-    // one side of that cycle as a deadlock. Retry it here rather than answer
-    // 500: the whole cancel is one transaction, so a retry starts clean.
+    // Everyone locks the steps before the workflow, but a step that comes back
+    // to `pending` meanwhile (a lost lease) is locked after it. Postgres aborts
+    // one side of such a cycle. The whole cancel is one transaction, so it can
+    // run again.
     let mut attempt = 0;
     let workflow = loop {
         attempt += 1;
         match cancel_workflow_once(&state, &ctx, &workflow_id).await {
-            Err(AppError::Database(sqlx::Error::Database(e)))
-                if attempt < 3 && e.code().as_deref() == Some("40P01") =>
-            {
+            Err(AppError::Database(e)) if attempt < 3 && crate::db::is_conflict(&e) => {
                 warn!(workflow_id = %workflow_id, attempt, "Workflow cancel hit a deadlock; retrying");
             }
             other => break other?,
@@ -966,6 +963,23 @@ async fn cancel_workflow_once(
     let workflow_id = workflow_id.to_string();
     let mut tx = state.db.pool().begin().await?;
     require_workflow_access(&mut *tx, ctx, &workflow_id).await?;
+
+    // The steps first, in id order, and then the workflow: the order in which a
+    // step that completes takes its dependents and the workflow. The other way
+    // round a cancel and a completion waited for each other, and Postgres
+    // stopped the completion: the worker got a 500 for finished work.
+    sqlx::query(
+        r#"
+        SELECT 1 FROM jobs
+        WHERE workflow_id = $1 AND organization_id = $2 AND status IN ('pending', 'scheduled')
+        ORDER BY id
+        FOR NO KEY UPDATE
+        "#,
+    )
+    .bind(&workflow_id)
+    .bind(&ctx.organization_id)
+    .execute(&mut *tx)
+    .await?;
 
     // Lock the workflow row so cancellation serializes with retry and other workflow
     // state transitions. All workflow/job changes below commit or roll back together.

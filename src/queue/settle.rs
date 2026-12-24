@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 
 use super::{record_job_history, WorkerOpOutcome};
+use crate::db::repeat_on_conflict;
 
 /// The lease a worker acts under.
 #[derive(Debug, Clone, Copy)]
@@ -297,9 +298,13 @@ pub async fn complete_in(
     lease: HeldLease<'_>,
     result: Option<&str>,
 ) -> Result<Settled<CompletedJob>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let settled = complete(&mut tx, lease, result).await?;
-    tx.commit().await?;
+    let settled = repeat_on_conflict("complete", || async {
+        let mut tx = pool.begin().await?;
+        let settled = complete(&mut tx, lease, result).await?;
+        tx.commit().await?;
+        Ok(settled)
+    })
+    .await?;
     if let Settled::Done(_) = settled {
         record_job_history(pool, lease.job_id, "completed", serde_json::json!({})).await;
     }
@@ -314,10 +319,13 @@ pub async fn fail_in(
     error: &str,
     may_retry: bool,
 ) -> Result<Settled<FailedJob>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let settled = fail(&mut tx, lease, error, may_retry).await?;
-    tx.commit().await?;
-    Ok(settled)
+    repeat_on_conflict("fail", || async {
+        let mut tx = pool.begin().await?;
+        let settled = fail(&mut tx, lease, error, may_retry).await?;
+        tx.commit().await?;
+        Ok(settled)
+    })
+    .await
 }
 
 /// [`renew`], then a sign of life for the worker.

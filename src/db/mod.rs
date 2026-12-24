@@ -189,6 +189,41 @@ impl Database {
     }
 }
 
+/// How often a transaction runs before a conflict is reported.
+const MAX_CONFLICT_RUNS: u32 = 5;
+
+/// Whether Postgres rolled the transaction back because of a concurrent one: a
+/// deadlock (40P01) or a serialization failure (40001). Nothing of it was
+/// applied, so it can run again.
+pub fn is_conflict(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == "40P01" || code == "40001")
+}
+
+/// Run a transaction, again when a concurrent one made Postgres roll it back.
+/// `run` is the whole transaction, commit included, and must do nothing else:
+/// each run starts from the beginning.
+pub async fn repeat_on_conflict<T, F, Fut>(what: &'static str, mut run: F) -> sqlx::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = sqlx::Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        match run().await {
+            Err(e) if attempt < MAX_CONFLICT_RUNS && is_conflict(&e) => {
+                tracing::warn!(what, attempt, error = %e, "Transaction conflict; running it again");
+                // Apart, so that the same two do not meet again.
+                let pause = u64::from(attempt) * 10 + u64::from(rand::random::<u8>() % 40);
+                tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Apply the embedded migrations.
 ///
 /// `ignore_missing` lets an older image start against a database that a newer release

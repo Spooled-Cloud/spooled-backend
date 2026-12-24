@@ -28,6 +28,7 @@ use crate::api::middleware::limits::{
 };
 use crate::cache::RedisCache;
 use crate::config::{PlanLimits, QueueSettings, WorkerSettings};
+use crate::db::repeat_on_conflict;
 use crate::grpc::auth::{
     authenticate_from_metadata_with_cache, authenticate_request_with_cache, reload_api_key_context,
     GrpcAuthContext,
@@ -2455,15 +2456,15 @@ async fn handle_process_complete(
         lease_id: Some(&req.lease_id),
         queues: None,
     };
-    let settled = async {
+    let settled = repeat_on_conflict("ProcessJobs complete", || async {
         let (mut tx, key) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
             Ok(locked) => locked,
             Err(status) => return Ok(Err(status)),
         };
         let settled = settle::complete(&mut tx, key.scope(lease), result_json.as_deref()).await?;
         tx.commit().await?;
-        Ok::<_, sqlx::Error>(Ok(settled))
-    }
+        Ok(Ok(settled))
+    })
     .await;
     match settled {
         Ok(Ok(Settled::Done(job))) => {
@@ -2515,15 +2516,15 @@ async fn handle_process_fail(
         queues: None,
     };
     let may_retry = req.retry.unwrap_or(true);
-    let settled = async {
+    let settled = repeat_on_conflict("ProcessJobs fail", || async {
         let (mut tx, key) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
             Ok(locked) => locked,
             Err(status) => return Ok(Err(status)),
         };
         let settled = settle::fail(&mut tx, key.scope(lease), &error_message, may_retry).await?;
         tx.commit().await?;
-        Ok::<_, sqlx::Error>(Ok(settled))
-    }
+        Ok(Ok(settled))
+    })
     .await;
     match settled {
         Ok(Ok(Settled::Done(job))) => {
@@ -2583,15 +2584,15 @@ async fn handle_process_renew(
         lease_id: Some(&req.lease_id),
         queues: None,
     };
-    let settled = async {
+    let settled = repeat_on_conflict("ProcessJobs renew", || async {
         let (mut tx, key) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
             Ok(locked) => locked,
             Err(status) => return Ok(Err(status)),
         };
         let settled = settle::renew(&mut tx, key.scope(lease), requested, default_secs).await?;
         tx.commit().await?;
-        Ok::<_, sqlx::Error>(Ok(settled))
-    }
+        Ok(Ok(settled))
+    })
     .await;
     match settled {
         Ok(Ok(Settled::Done(new_expires_at))) => {
