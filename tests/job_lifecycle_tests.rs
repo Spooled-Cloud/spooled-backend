@@ -20,7 +20,7 @@ use tonic::{Code, Streaming};
 use tower::ServiceExt;
 
 use spooled_backend::api::{router, AppState};
-use spooled_backend::config::Settings;
+use spooled_backend::config::{Environment, Settings};
 use spooled_backend::db::Database;
 use spooled_backend::grpc::proto::process_request::Request as Op;
 use spooled_backend::grpc::proto::process_response::Response as Answer;
@@ -33,6 +33,7 @@ use spooled_backend::grpc::services::QueueServiceImpl;
 use spooled_backend::observability::Metrics;
 use spooled_backend::outgoing_webhooks::service::OutgoingWebhookService;
 use spooled_backend::scheduler::Scheduler;
+use spooled_backend::security::url_validator::set_url_policy_environment;
 
 use common::TestDatabase;
 
@@ -489,6 +490,9 @@ type Received = Arc<Mutex<Vec<Value>>>;
 
 /// A receiver, registered for `events` of the organization.
 async fn receive(pool: &PgPool, org_id: &str, events: &[&str]) -> Received {
+    // A receiver on this machine is refused under the production policy, which
+    // applies until an app is built, and a test of the scheduler builds none.
+    set_url_policy_environment(&Environment::Development);
     let received = Received::default();
     let shared = received.clone();
     let app = Router::new().fallback(move |body: String| {
