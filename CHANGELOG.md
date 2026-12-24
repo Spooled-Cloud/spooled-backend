@@ -9,21 +9,6 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
----
-
-## [0.1.132] - 2026-12-24
-
-A fix for a way to stall the server, and library updates. No migration.
-
-### Security
-
-- **One WebSocket message could stall the whole server.** A `Subscribe` command had no size limit, and each queue name in it was compared with all names before it, on a thread that also serves other
-  requests: some hundred thousand names stopped the API for everybody while they were added. A message may now have 64 KiB (a larger one ends the connection) and a connection holds at most 1000
-  subscriptions; a command over that adds nothing and gets an `Error` event.
-- **Updated libraries with published security advisories.** `lettre` 0.11.23 to 0.11.26, the library that sends mail when `EMAIL_PROVIDER=smtp` (SMTP command and header injection, messages for a quoted
-  address sent to another one, forged replies before STARTTLS, crashes and unbounded memory on hostile server replies); `serde_json` 1.0.151 to 1.0.157 (untrusted input could overflow the stack);
-  `url` 2.5.8 to 2.5.9 (the same for nested `blob:` addresses); `jsonwebtoken` 11 to 12, which brings `curve25519-dalek` 5.1.0. An empty `JWT_SECRET` stops the server at start; it used to be accepted outside production.
-
 ### Fixed
 
 - **A worker that lost its lease is always told so.** `complete`, `fail` and `heartbeat` answered `409 LEASE_EXPIRED` only until the lease sweep ran (at most 10 seconds after the lease ended). As soon as the
@@ -64,6 +49,21 @@ A fix for a way to stall the server, and library updates. No migration.
 ### Added
 
 - **Retries and cancellations are in `GET /jobs/{id}/history`.** New events `retried` (job, dead-letter queue and workflow retry) and `cancelled` (a request, a cancelled workflow, or a job it waited for that cannot complete).
+
+---
+
+## [0.1.132] - 2026-12-24
+
+A fix for a way to stall the server, and library updates. No migration.
+
+### Security
+
+- **One WebSocket message could stall the whole server.** A `Subscribe` command had no size limit, and each queue name in it was compared with all names before it, on a thread that also serves other
+  requests: some hundred thousand names stopped the API for everybody while they were added. A message may now have 64 KiB (a larger one ends the connection) and a connection holds at most 1000
+  subscriptions; a command over that adds nothing and gets an `Error` event.
+- **Updated libraries with published security advisories.** `lettre` 0.11.23 to 0.11.26, the library that sends mail when `EMAIL_PROVIDER=smtp` (SMTP command and header injection, messages for a quoted
+  address sent to another one, forged replies before STARTTLS, crashes and unbounded memory on hostile server replies); `serde_json` 1.0.151 to 1.0.157 (untrusted input could overflow the stack);
+  `url` 2.5.8 to 2.5.9 (the same for nested `blob:` addresses); `jsonwebtoken` 11 to 12, which brings `curve25519-dalek` 5.1.0. An empty `JWT_SECRET` stops the server at start; it used to be accepted outside production.
 
 ---
 
