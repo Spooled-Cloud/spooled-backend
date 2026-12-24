@@ -475,13 +475,23 @@ async fn worker_outcomes_retry_budget_and_schedule_history() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // Second complete: 409 "already completed", not 404.
+    // Second complete under the same lease: the first answer was lost, so 200.
     let (status, body) = call(
         &app,
         "POST",
         &format!("/api/v1/jobs/{job_id}/complete"),
         Some(&t.key),
         Some(json!({"worker_id": "w1", "lease_id": lease_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A fail after it is another call: 409 "already completed", not 404.
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/jobs/{job_id}/fail"),
+        Some(&t.key),
+        Some(json!({"worker_id": "w1", "lease_id": lease_id, "error": "late"})),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");

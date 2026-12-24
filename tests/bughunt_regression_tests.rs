@@ -1854,6 +1854,7 @@ mod grpcq {
     }
 
     // BEGRPC-17: settling a job that already finished says so, like REST's 409.
+    // Repeating the Complete itself succeeds: its first answer was lost.
     #[tokio::test]
     async fn grpc_settling_a_finished_job_is_failed_precondition() {
         let db = TestDatabase::new().await;
@@ -1868,12 +1869,8 @@ mod grpcq {
         };
         service.complete(grpc(&t.key, complete())).await.unwrap();
 
-        let again = service
-            .complete(grpc(&t.key, complete()))
-            .await
-            .unwrap_err();
-        assert_eq!(again.code(), Code::FailedPrecondition, "{again:?}");
-        assert_eq!(again.message(), "Job is already completed");
+        let again = service.complete(grpc(&t.key, complete())).await.unwrap();
+        assert!(again.into_inner().success);
         let fail = service
             .fail(grpc(
                 &t.key,
@@ -1888,6 +1885,7 @@ mod grpcq {
             .await
             .unwrap_err();
         assert_eq!(fail.code(), Code::FailedPrecondition, "{fail:?}");
+        assert_eq!(fail.message(), "Job is already completed");
         let renew = service
             .renew_lease(grpc(
                 &t.key,
@@ -1916,12 +1914,23 @@ mod grpcq {
         assert_eq!(stranger.code(), Code::NotFound, "{stranger:?}");
 
         // ProcessJobs answers in band with the same meaning.
+        let late = FailRequest {
+            job_id: id.clone(),
+            worker_id: "w-done".to_string(),
+            error: "late".to_string(),
+            retry: None,
+            lease_id: "lease-done".to_string(),
+        };
         let replies = process(
             &service,
-            process_stream(&t.key, vec![Op::Complete(complete())], &[]),
+            process_stream(&t.key, vec![Op::Complete(complete()), Op::Fail(late)], &[]),
         )
         .await;
-        match replies[0].as_ref().unwrap().response.as_ref().unwrap() {
+        assert!(matches!(
+            replies[0].as_ref().unwrap().response,
+            Some(Reply::Complete(_))
+        ));
+        match replies[1].as_ref().unwrap().response.as_ref().unwrap() {
             Reply::Error(e) => {
                 assert_eq!(e.code, "CONFLICT");
                 assert_eq!(e.message, "Job is already completed");

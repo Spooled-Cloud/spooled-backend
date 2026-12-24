@@ -425,6 +425,64 @@ fn text_struct(key: &str, text: &str) -> prost_types::Struct {
     }
 }
 
+/// The three ways to settle a job.
+#[derive(Clone, Copy, Debug)]
+enum Via {
+    Rest,
+    Unary,
+    Stream,
+}
+
+async fn settle(
+    app: Router,
+    svc: QueueServiceImpl,
+    key: String,
+    via: Via,
+    id: String,
+    ok: bool,
+) -> String {
+    let done = match (via, ok) {
+        (Via::Rest, _) => {
+            let (op, body) = if ok {
+                ("complete", json!({"worker_id": WORKER, "lease_id": LEASE}))
+            } else {
+                (
+                    "fail",
+                    json!({"worker_id": WORKER, "lease_id": LEASE, "error": "no"}),
+                )
+            };
+            let (status, body) = post(&app, &format!("/api/v1/jobs/{id}/{op}"), &key, body).await;
+            if status == StatusCode::OK {
+                Ok(())
+            } else {
+                Err(format!("{status} {body}"))
+            }
+        }
+        (Via::Unary, true) => svc
+            .complete(grpc(&key, complete_req(&id, LEASE)))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        (Via::Unary, false) => svc
+            .fail(grpc(&key, fail_req(&id, LEASE, "no")))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        (Via::Stream, _) => {
+            let op = if ok {
+                Op::Complete(complete_req(&id, LEASE))
+            } else {
+                Op::Fail(fail_req(&id, LEASE, "no"))
+            };
+            match process(&svc, &key, op).await {
+                Answer::Error(e) => Err(format!("{}: {}", e.code, e.message)),
+                _ => Ok(()),
+            }
+        }
+    };
+    done.err().unwrap_or_default()
+}
+
 // ---- outgoing webhooks ----
 
 type Received = Arc<Mutex<Vec<Value>>>;
@@ -586,11 +644,87 @@ async fn unknown_foreign_and_finished_jobs_keep_their_answers() {
 
     let (status, answer) = post(&app, &complete, &t.key, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    // The repeat of an ack whose answer was lost: the lease is still this one.
-    let (status, answer) = post(&app, &complete, &t.key, body).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
-    assert_eq!(answer["code"], "CONFLICT", "{answer}");
-    assert_eq!(answer["message"], "Job is already completed", "{answer}");
+    // Another call under the lease that completed the job: not a lost lease.
+    for op in ["fail", "heartbeat"] {
+        let mut late = body.clone();
+        late["error"] = json!("late");
+        let (status, answer) = post(&app, &format!("/api/v1/jobs/{id}/{op}"), &t.key, late).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{op}: {answer}");
+        assert_eq!(answer["code"], "CONFLICT", "{op}: {answer}");
+        assert_eq!(
+            answer["message"], "Job is already completed",
+            "{op}: {answer}"
+        );
+    }
+}
+
+/// A worker whose answer got lost sends the same call again. It hears that the
+/// job is settled, and nothing happens twice.
+#[tokio::test]
+async fn repeating_an_ack_that_landed_is_a_success() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let (app, svc) = (app(&db), grpc_on(Arc::clone(&db.pool)));
+    let mut wrong = Vec::new();
+    for via in [Via::Rest, Via::Unary, Via::Stream] {
+        for (ok, retries, status, event) in [
+            (true, 0, "completed", "completed"),
+            (false, 0, "scheduled", "retry_scheduled"),
+            (false, 3, "deadletter", "deadlettered"),
+        ] {
+            let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+            if retries == 3 {
+                exec(
+                    db.pool(),
+                    "UPDATE jobs SET retry_count = 3 WHERE id = $1",
+                    &id,
+                )
+                .await;
+            }
+            let again = || settle(app.clone(), svc.clone(), t.key.clone(), via, id.clone(), ok);
+            let errors = [again().await, again().await, again().await];
+            let row: (String, i32) =
+                sqlx::query_as("SELECT status, retry_count FROM jobs WHERE id = $1")
+                    .bind(&id)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            let count = if status == "scheduled" { 1 } else { retries };
+            let history = events_of(db.pool(), &id).await;
+            if errors.iter().any(|e| !e.is_empty())
+                || row != (status.to_string(), count)
+                || history != [event]
+            {
+                wrong.push(format!("{via:?}, {status}: {errors:?} {row:?} {history:?}"));
+            }
+
+            // Another lease is a lost one, also on a settled job.
+            let uri = format!("/api/v1/jobs/{id}/{}", if ok { "complete" } else { "fail" });
+            let stale = json!({"worker_id": WORKER, "lease_id": "other", "error": "x"});
+            let (code, answer) = post(&app, &uri, &t.key, stale).await;
+            if code != StatusCode::CONFLICT || answer["code"] != "LEASE_EXPIRED" {
+                wrong.push(format!("{via:?}, {status}, another lease: {code} {answer}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The repeat says as well whether the job runs again.
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    for _ in 0..2 {
+        let answer = svc.fail(grpc(&t.key, fail_req(&id, LEASE, "x"))).await;
+        assert!(answer.unwrap().into_inner().will_retry);
+    }
+    // Once the retry is claimed the lease is gone.
+    exec(
+        db.pool(),
+        "UPDATE jobs SET status = 'processing', assigned_worker_id = 'worker-b', lease_id = 'lease-b', \
+                lease_expires_at = NOW() + INTERVAL '10 minutes' WHERE id = $1",
+        &id,
+    )
+    .await;
+    let answer = svc.fail(grpc(&t.key, fail_req(&id, LEASE, "x"))).await;
+    assert_eq!(answer.unwrap_err().code(), Code::FailedPrecondition);
 }
 
 #[tokio::test]
@@ -813,6 +947,7 @@ async fn a_nul_in_a_request_is_invalid_input_over_rest() {
     let db = TestDatabase::new().await;
     let t = seed_tenant(db.pool(), json!({})).await;
     let app = app(&db);
+    insert_job(db.pool(), &t.org_id, "q", "pending").await;
     let (status, worker) = post(
         &app,
         "/api/v1/workers/register",
@@ -1396,64 +1531,6 @@ async fn a_paused_schedule_cannot_open_a_queue_over_the_cap() {
 
 // ---- settling under load ----
 
-/// The three ways to settle a job that touches a workflow.
-#[derive(Clone, Copy, Debug)]
-enum Via {
-    Rest,
-    Unary,
-    Stream,
-}
-
-async fn settle(
-    app: Router,
-    svc: QueueServiceImpl,
-    key: String,
-    via: Via,
-    id: String,
-    ok: bool,
-) -> String {
-    let done = match (via, ok) {
-        (Via::Rest, _) => {
-            let (op, body) = if ok {
-                ("complete", json!({"worker_id": WORKER, "lease_id": LEASE}))
-            } else {
-                (
-                    "fail",
-                    json!({"worker_id": WORKER, "lease_id": LEASE, "error": "no"}),
-                )
-            };
-            let (status, body) = post(&app, &format!("/api/v1/jobs/{id}/{op}"), &key, body).await;
-            if status == StatusCode::OK {
-                Ok(())
-            } else {
-                Err(format!("{status} {body}"))
-            }
-        }
-        (Via::Unary, true) => svc
-            .complete(grpc(&key, complete_req(&id, LEASE)))
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        (Via::Unary, false) => svc
-            .fail(grpc(&key, fail_req(&id, LEASE, "no")))
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        (Via::Stream, _) => {
-            let op = if ok {
-                Op::Complete(complete_req(&id, LEASE))
-            } else {
-                Op::Fail(fail_req(&id, LEASE, "no"))
-            };
-            match process(&svc, &key, op).await {
-                Answer::Error(e) => Err(format!("{}: {}", e.code, e.message)),
-                _ => Ok(()),
-            }
-        }
-    };
-    done.err().unwrap_or_default()
-}
-
 /// Postgres stops one side of a deadlock. When that is a worker's finished
 /// job, the server repeats the transaction instead of answering with an error.
 #[tokio::test]
@@ -1613,13 +1690,17 @@ async fn parallel_completions_in_one_workflow_all_succeed() {
             insert_job_as(db.pool(), &t.org_id, &id, "q", "processing", Some(&flow)).await;
             parents.push(id);
         }
-        for n in 0..12usize {
+        let mut children = Vec::new();
+        for _ in 0..12 {
             let id = uuid::Uuid::new_v4().to_string();
             insert_job_as(db.pool(), &t.org_id, &id, "q", "pending", Some(&flow)).await;
-            for (m, parent) in parents.iter().enumerate() {
-                if (n * 7 + m * 5) % 3 != 0 {
-                    depend(db.pool(), &id, parent).await;
-                }
+            children.push(id);
+        }
+        // Every other parent lists its dependents the other way round.
+        for (m, parent) in parents.iter().enumerate() {
+            for n in 0..12 {
+                let child = if m % 2 == 0 { n } else { 11 - n };
+                depend(db.pool(), &children[child], parent).await;
             }
         }
         let tasks: Vec<_> = parents

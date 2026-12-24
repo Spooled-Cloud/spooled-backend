@@ -23,17 +23,36 @@ pub struct HeldLease<'a> {
     pub queues: Option<&'a [String]>,
 }
 
-/// `Missed` carries the reason and means that nothing was written.
+/// The answer to a worker's operation. Only `Done` changed the job, so only
+/// `Done` has events, metrics and history.
 #[derive(Debug, Clone)]
 pub enum Settled<T> {
     Done(T),
+    /// The same call under the same lease was applied before: the worker repeats
+    /// it because the first answer was lost, and hears that it succeeded.
+    Repeated(Repeat),
     Missed(WorkerOpOutcome),
+}
+
+/// The job a repeated call finds.
+#[derive(Debug, Clone)]
+pub struct Repeat {
+    pub status: String,
+    /// Seconds until a waiting retry is due.
+    pub retry_delay_secs: Option<i64>,
+}
+
+impl Repeat {
+    /// Whether the failure the call repeats left the job in the queue.
+    pub fn will_retry(&self) -> bool {
+        self.status == "scheduled" || self.status == "pending"
+    }
 }
 
 impl<T> Settled<T> {
     pub fn outcome(&self) -> WorkerOpOutcome {
         match self {
-            Settled::Done(_) => WorkerOpOutcome::Ok,
+            Settled::Done(_) | Settled::Repeated(_) => WorkerOpOutcome::Ok,
             Settled::Missed(outcome) => outcome.clone(),
         }
     }
@@ -113,7 +132,7 @@ pub async fn complete(
     .fetch_optional(&mut *conn)
     .await?;
     let Some(done) = done else {
-        return classify_miss(conn, lease).await;
+        return classify_miss(conn, lease, Operation::Complete).await;
     };
 
     // Children linked by `parent_job_id` (the trigger releases those linked by
@@ -187,7 +206,8 @@ pub async fn fail(
                     ELSE scheduled_at
                 END,
                 assigned_worker_id = NULL,
-                lease_id = NULL,
+                -- lease_id stays, as on a completed job: it is how a repeat of
+                -- this call is recognised. The next claim replaces it.
                 lease_expires_at = NULL,
                 updated_at = NOW()
             WHERE id = $3
@@ -242,7 +262,7 @@ pub async fn fail(
     .await?;
     match failed {
         Some(failed) => Ok(Settled::Done(failed)),
-        None => classify_miss(conn, lease).await,
+        None => classify_miss(conn, lease, Operation::Fail).await,
     }
 }
 
@@ -288,7 +308,7 @@ pub async fn renew(
     .await?;
     match expires_at {
         Some(expires_at) => Ok(Settled::Done(expires_at)),
-        None => classify_miss(conn, lease).await,
+        None => classify_miss(conn, lease, Operation::Renew).await,
     }
 }
 
@@ -344,22 +364,37 @@ pub async fn renew_in(
     Ok(settled)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Complete,
+    Fail,
+    Renew,
+}
+
 /// Why no row matched the lease.
 ///
 /// The lease is compared before the status, and the job is looked up without
 /// the worker: every path that takes a job from a worker (the lease sweep,
-/// another claim, the dead-letter queue) also clears or replaces
-/// `assigned_worker_id`. Asking for it found nothing and told a worker that had
-/// lost its job "not found", on which no client stops the handler.
+/// another claim) clears or replaces both. Asking for the worker found nothing
+/// and told one that had lost its job "not found", on which no client stops the
+/// handler.
+///
+/// Only a claim sets `lease_id` and only losing the lease clears it, so a job
+/// that is no longer `processing` but still has this one was settled under it.
 async fn classify_miss<T>(
     conn: &mut PgConnection,
     lease: HeldLease<'_>,
+    operation: Operation,
 ) -> Result<Settled<T>, sqlx::Error> {
-    type Row = (String, Option<String>, Option<String>, bool);
+    type Row = (String, Option<String>, Option<String>, bool, Option<i64>);
     let row: Option<Row> = sqlx::query_as(
         r#"
         SELECT status, lease_id, assigned_worker_id,
-               COALESCE(lease_expires_at > NOW(), FALSE)
+               COALESCE(lease_expires_at > NOW(), FALSE),
+               CASE
+                   WHEN status = 'scheduled'
+                   THEN GREATEST(EXTRACT(EPOCH FROM (scheduled_at - NOW())), 0)::BIGINT
+               END
         FROM jobs
         WHERE id = $1
           AND organization_id = $2
@@ -372,21 +407,34 @@ async fn classify_miss<T>(
     .fetch_optional(&mut *conn)
     .await?;
 
-    let Some((status, current_lease, current_worker, live)) = row else {
+    let Some((status, current_lease, current_worker, live, retry_delay_secs)) = row else {
         return Ok(Settled::Missed(WorkerOpOutcome::NotOwned));
     };
-    let held_by_other = current_worker.as_deref() != Some(lease.worker_id);
-    let outcome = if lease.lease_id.is_some() && lease.lease_id != current_lease.as_deref() {
-        if status == "processing" && live {
+    let processing = status == "processing";
+    if lease.lease_id.is_some() && lease.lease_id != current_lease.as_deref() {
+        return Ok(Settled::Missed(if processing && live {
             WorkerOpOutcome::LeaseMismatch
         } else {
             WorkerOpOutcome::LeaseExpired
-        }
-    } else if held_by_other {
-        // The right lease with somebody else's worker id (or no lease at all).
+        }));
+    }
+    let other_worker = current_worker.as_deref() != Some(lease.worker_id);
+    let outcome = if other_worker && (current_worker.is_some() || lease.lease_id.is_none()) {
+        // The right lease with somebody else's worker id, or no lease at all.
         WorkerOpOutcome::NotOwned
-    } else if status != "processing" {
-        // The repeat of a `complete` whose answer was lost.
+    } else if !processing {
+        let repeated = match operation {
+            Operation::Complete => status == "completed",
+            // The retry may have been activated, cancelled or retried since.
+            Operation::Fail => status != "completed",
+            Operation::Renew => false,
+        };
+        if repeated {
+            return Ok(Settled::Repeated(Repeat {
+                status,
+                retry_delay_secs,
+            }));
+        }
         WorkerOpOutcome::AlreadyFinished(status)
     } else if !live {
         WorkerOpOutcome::LeaseExpired

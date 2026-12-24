@@ -33,8 +33,8 @@ pub enum WorkerOpOutcome {
     /// Reported with the same `LEASE_EXPIRED` code (the worker no longer holds
     /// the job) but a message that does not claim a timeout.
     LeaseMismatch,
-    /// The lease is this worker's, but the job already reached a terminal
-    /// status (a second `complete`). Carries that status.
+    /// This worker settled the job under this lease in another way (a `fail` or
+    /// a renewal after its `complete`). Carries the job's status.
     AlreadyFinished(String),
     /// No such job in the organization and the key's queues, or the lease is
     /// presented with another worker's id.
@@ -926,14 +926,15 @@ impl QueueManager {
             queues: allowed_queues,
         };
         let settled = self.fail_leased(lease, error).await?;
-        let failed = match &settled {
-            Settled::Done(failed) => Some(failed),
-            Settled::Missed(_) => None,
+        let (will_retry, new_status) = match &settled {
+            Settled::Done(failed) => (failed.will_retry(), Some(failed.status.clone())),
+            Settled::Repeated(job) => (job.will_retry(), Some(job.status.clone())),
+            Settled::Missed(_) => (false, None),
         };
         Ok(FailByWorkerOutcome {
             outcome: settled.outcome(),
-            will_retry: failed.is_some_and(|f| f.will_retry()),
-            new_status: failed.map(|f| f.status.clone()),
+            will_retry,
+            new_status,
         })
     }
 

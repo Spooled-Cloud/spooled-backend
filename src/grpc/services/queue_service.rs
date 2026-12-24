@@ -1112,6 +1112,9 @@ impl QueueService for QueueServiceImpl {
             })?;
         let job = match settled {
             Settled::Done(job) => job,
+            Settled::Repeated(_) => {
+                return Ok(Response::new(CompleteResponse { success: true }));
+            }
             Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
         };
 
@@ -1168,6 +1171,7 @@ impl QueueService for QueueServiceImpl {
             })?;
         let job = match settled {
             Settled::Done(job) => job,
+            Settled::Repeated(job) => return Ok(Response::new(repeated_failure(&job))),
             Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
         };
 
@@ -1231,6 +1235,12 @@ impl QueueService for QueueServiceImpl {
             })?;
         let new_expires_at = match settled {
             Settled::Done(new_expires_at) => new_expires_at,
+            // A renewal is never one; it asks for nothing that could be done.
+            Settled::Repeated(job) => {
+                return Err(worker_miss_status(WorkerOpOutcome::AlreadyFinished(
+                    job.status,
+                )));
+            }
             Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
         };
         debug!(
@@ -2313,8 +2323,7 @@ fn worker_miss(outcome: WorkerOpOutcome) -> (&'static str, String) {
     match outcome {
         WorkerOpOutcome::LeaseExpired => ("LEASE_EXPIRED", "Lease expired".to_string()),
         WorkerOpOutcome::LeaseMismatch => ("LEASE_EXPIRED", LEASE_MISMATCH_MESSAGE.to_string()),
-        // Same text as REST's 409, e.g. a repeated Complete whose first answer
-        // was lost.
+        // Same text as REST's 409, e.g. a RenewLease after the Complete.
         WorkerOpOutcome::AlreadyFinished(status) => {
             ("CONFLICT", format!("Job is already {}", status))
         }
@@ -2366,6 +2375,15 @@ fn dispatch_completed(
             event,
             job.completion_webhook_secret.filter(|s| !s.is_empty()),
         );
+    }
+}
+
+/// The answer to a `Fail` that was applied before.
+fn repeated_failure(job: &settle::Repeat) -> FailResponse {
+    FailResponse {
+        success: true,
+        will_retry: job.will_retry(),
+        next_retry_delay_secs: job.retry_delay_secs.unwrap_or(0) as i32,
     }
 }
 
@@ -2497,6 +2515,11 @@ async fn handle_process_complete(
                 )),
             }
         }
+        Ok(Ok(Settled::Repeated(_))) => ProcessResponse {
+            response: Some(crate::grpc::proto::process_response::Response::Complete(
+                CompleteResponse { success: true },
+            )),
+        },
         Ok(Ok(Settled::Missed(outcome))) => worker_miss_response(outcome),
         Ok(Err(status)) => process_status_error(&status),
         Err(e) => {
@@ -2567,6 +2590,11 @@ async fn handle_process_fail(
                 )),
             }
         }
+        Ok(Ok(Settled::Repeated(job))) => ProcessResponse {
+            response: Some(crate::grpc::proto::process_response::Response::Fail(
+                repeated_failure(&job),
+            )),
+        },
         Ok(Ok(Settled::Missed(outcome))) => worker_miss_response(outcome),
         Ok(Err(status)) => process_status_error(&status),
         Err(e) => {
@@ -2623,6 +2651,9 @@ async fn handle_process_renew(
                     },
                 )),
             }
+        }
+        Ok(Ok(Settled::Repeated(job))) => {
+            worker_miss_response(WorkerOpOutcome::AlreadyFinished(job.status))
         }
         Ok(Ok(Settled::Missed(outcome))) => worker_miss_response(outcome),
         Ok(Err(status)) => process_status_error(&status),

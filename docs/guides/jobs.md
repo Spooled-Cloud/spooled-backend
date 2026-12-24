@@ -265,6 +265,9 @@ the job was put back into the queue, claimed again, finished or dead-lettered si
 `fail` answer the same way. Stop the handler; another worker may already be running the job. A job
 that does not exist is a `404`.
 
+When the answer to a `complete` or `fail` is lost, send the call again with the same `lease_id`: it
+succeeds and changes nothing.
+
 ### Cancel Job
 
 Cancel a pending or scheduled job:
