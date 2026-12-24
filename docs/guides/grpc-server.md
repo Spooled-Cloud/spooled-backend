@@ -27,7 +27,7 @@ Spooled Backend provides a high-performance gRPC API alongside the REST API for 
 | `GRPC_TLS_ENABLED` | `false` | Enable TLS for gRPC connections |
 | `GRPC_TLS_CERT_PATH` | - | Path to TLS certificate (PEM format) |
 | `GRPC_TLS_KEY_PATH` | - | Path to TLS private key (PEM format) |
-| `GRPC_DEFAULT_LEASE_DURATION_SECS` | `300` | Lease for `Dequeue` / `StreamJobs` / `ProcessJobs` / `RenewLease` that send none (`0` = 300, at most 3600 s; at or below `WORKER_HEARTBEAT_INTERVAL_SECS` the server does not start); reported by `Register` |
+| `GRPC_DEFAULT_LEASE_DURATION_SECS` | `300` | Lease for `Dequeue` / `StreamJobs` / `ProcessJobs` claims that send none (`0` = 300, at most 3600 s; at or below `WORKER_HEARTBEAT_INTERVAL_SECS` the server does not start); reported by `Register` |
 
 ### Example Startup
 
@@ -108,13 +108,14 @@ Job queue operations for enqueueing, processing, and managing jobs.
 > **`Enqueue` timeouts**: if `timeout_seconds` is omitted (or `0`), the job
 > timeout defaults to `300` seconds (matching the REST API).
 
-> **Leases**: if `lease_duration_secs` (`Dequeue`, `StreamJobs`, `ProcessJobs`) or
-> `extension_secs` (`RenewLease`) is omitted or `0`, the lease is the server's
+> **Leases**: if `lease_duration_secs` (`Dequeue`, `StreamJobs`, `ProcessJobs`) is omitted or
+> `0`, the lease is the server's
 > `GRPC_DEFAULT_LEASE_DURATION_SECS`: 300 s unless the operator changes it (at most
 > 3600 s, always longer than the heartbeat interval). This is separate from the REST default (`WORKER_LEASE_DURATION_SECS`, 30 s on
 > Spooled Cloud) because some SDK calls, such as the Go SDK's `StreamJobs`, cannot send a
 > lease. An explicit lease (5-3600 s) is honoured. For jobs that can run longer than the
-> lease, send a longer one or call `RenewLease` before it expires.
+> lease, send a longer one or call `RenewLease` before it expires. A `RenewLease` whose
+> `extension_secs` is omitted or `0` keeps the length the lease was granted with.
 
 **`Enqueue` limits** (same as REST, `INVALID_ARGUMENT` otherwise): queue name up to 100
 characters, `max_retries` 0..100 (a negative value is rejected since 0.1.126; `0` means the queue
@@ -158,9 +159,13 @@ documented here rather than changed (tracked as BEGRPC-05).
 message limit (it always returns at least one job; the rest stay pending). A job too large for
 one message is dead-lettered with the reason `Job too large for a gRPC message`.
 
-**Settling a job that already finished** (`Complete`, `Fail`, `RenewLease`) returns
-`FAILED_PRECONDITION` `Job is already <status>` (inside `ProcessJobs`: error code `CONFLICT`),
-like REST's 409. `NOT_FOUND` means the job is not this worker's or not in the key's scope.
+**A lost lease** (`Complete`, `Fail`, `RenewLease`) is `FAILED_PRECONDITION` with "Lease expired" or,
+while another claim holds the job, "lease_id does not match the job's current lease; this worker no
+longer holds it" (inside `ProcessJobs`: error code `LEASE_EXPIRED`), like REST's `409 LEASE_EXPIRED`.
+That is the answer whatever became of the job since: requeued, claimed again, finished or
+dead-lettered. Stop working on it. Repeating a `Complete` that was applied returns
+`FAILED_PRECONDITION` `Job is already completed` (`CONFLICT`). `NOT_FOUND` means there is no such job
+in the organization and the key's queues.
 
 **`ProcessJobs` queue names**: a `dequeue` message validates its queue name like unary `Dequeue`
 (1-100 characters of letters, digits, `-`, `_` and `.`, not starting with `.` or `-`). A bad name is
@@ -212,10 +217,9 @@ to be rewritten to `healthy`). `Deregister` releases only the worker's jobs whos
 expired; a live lease stays with the worker.
 
 **Settlement details (same as REST).** `Complete` without a `result` stores NULL (an explicit empty
-Struct stores `{}`); a `lease_id` that is not the job's live lease is `FAILED_PRECONDITION` with
-"lease_id does not match the job's current lease; this worker no longer holds it", and "Lease
-expired" is kept for a lease that is gone. `Fail` with retries left sets the job `scheduled` until
-its backoff elapses. `RenewLease` stamps the new expiry with the database clock.
+Struct stores `{}`). `Fail` with retries left sets the job `scheduled` until
+its backoff elapses. `RenewLease` stamps the new expiry with the database clock and counts as a
+sign of life of the worker.
 
 ### 3. Health Service (`grpc.health.v1.Health`)
 

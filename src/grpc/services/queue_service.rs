@@ -50,6 +50,8 @@ use crate::grpc::validation::lease_duration_or_default;
 use crate::models::Job as DbJob;
 use crate::observability::Metrics;
 use crate::outgoing_webhooks::service::OutgoingWebhookService;
+use crate::queue::settle::{self, CompletedJob, FailedJob, HeldLease, Settled};
+use crate::queue::WorkerOpOutcome;
 
 /// Maximum error message length
 #[cfg(test)]
@@ -266,7 +268,7 @@ impl QueueServiceImpl {
         }
     }
 
-    /// Lease for a claim or renewal: `<= 0` (omitted) is
+    /// Lease for a claim: `<= 0` (omitted) is
     /// `GRPC_DEFAULT_LEASE_DURATION_SECS` (300 s unless configured), an explicit
     /// value is clamped to 5-3600 s.
     ///
@@ -278,6 +280,16 @@ impl QueueServiceImpl {
         lease_duration_or_default(
             requested,
             self.worker_settings.grpc_default_lease_duration_secs,
+        )
+    }
+
+    /// `(requested, default)` of a renewal. `<= 0` (omitted) requests nothing,
+    /// so the job keeps the length its lease was granted with; renewing for the
+    /// default cut a claim of 3600 s down to 300 s.
+    fn renewal_secs(&self, requested: i32) -> (Option<i32>, i32) {
+        (
+            (requested > 0).then(|| self.lease_secs(requested)),
+            self.lease_secs(0),
         )
     }
 
@@ -1059,122 +1071,45 @@ impl QueueService for QueueServiceImpl {
         }
 
         let lease_id = Self::require_lease_id(&req.lease_id)?;
-        let allowed_queues = queue_scope_filter(&auth);
 
         // Omitted `result` is SQL NULL, matching REST. A present Struct,
         // including `{}`, is stored as that JSON.
         let result_json =
             complete_result_text(req.result.as_ref()).map_err(Status::invalid_argument)?;
 
-        // NOTE: this SQL is byte-identical to QueueManager::complete_by_worker's.
-        // sqlx caches prepared statements per connection KEYED BY THE SQL STRING,
-        // so $1 must be bound with the same wire type as the REST path (a TEXT
-        // JSON string, NULL when omitted, cast by ::JSONB) — binding
-        // serde_json::Value (JSONB oid) here poisons whichever path prepares
-        // second on a shared pool connection ("invalid input syntax for type json").
-        let db_result = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET
-                status = 'completed',
-                result = $1::JSONB,
-                completed_at = NOW(),
-                updated_at = NOW()
-            WHERE id = $2
-              AND assigned_worker_id = $3
-              AND organization_id = $4
-              AND status = 'processing'
-              AND lease_expires_at IS NOT NULL
-              AND lease_expires_at > NOW()
-              AND lease_id = $5
-              AND queue_in_key_scope(queue_name, $6::TEXT[])
-            "#,
-        )
-        .bind(&result_json)
-        .bind(&req.job_id)
-        .bind(&req.worker_id)
-        .bind(&auth.organization_id)
-        .bind(lease_id)
-        .bind(allowed_queues)
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to complete job");
-            Status::internal("Failed to complete job")
-        })?;
-
-        if db_result.rows_affected() == 0 {
-            return Err(classify_worker_miss_status(
-                self.pool.as_ref(),
-                &req.job_id,
-                &req.worker_id,
-                &auth.organization_id,
-                Some(lease_id),
-                allowed_queues,
-            )
-            .await);
-        }
+        let lease = HeldLease {
+            job_id: &req.job_id,
+            worker_id: &req.worker_id,
+            org_id: &auth.organization_id,
+            lease_id: Some(lease_id),
+            queues: queue_scope_filter(&auth),
+        };
+        let settled = settle::complete_in(self.pool.as_ref(), lease, result_json.as_deref())
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to complete job");
+                Status::internal("Failed to complete job")
+            })?;
+        let job = match settled {
+            Settled::Done(job) => job,
+            Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
+        };
 
         self.metrics.jobs_completed.inc();
         self.metrics.jobs_processing.dec();
         self.settle_signals.settled(&req.job_id);
-        crate::queue::record_job_history(
-            self.pool.as_ref(),
-            &req.job_id,
-            "completed",
-            serde_json::json!({}),
-        )
-        .await;
-
         info!(job_id = %req.job_id, "Job completed via gRPC");
 
-        type CompletionJobRow = (
-            String,
-            Option<serde_json::Value>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-        );
-        let job_data: Option<CompletionJobRow> = sqlx::query_as(
-            "SELECT queue_name, result, completion_webhook, completion_webhook_secret,              (EXTRACT(EPOCH FROM (completed_at - started_at)) * 1000)::BIGINT              FROM jobs WHERE id = $1 AND organization_id = $2",
-        )
-        .bind(&req.job_id)
-        .bind(&auth.organization_id)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .unwrap_or(None);
-        let (queue_name, result, completion_webhook, completion_webhook_secret, duration_ms) =
-            job_data.unwrap_or_else(|| ("unknown".to_string(), None, None, None, None));
         // Same observation as REST complete (spooled_job_duration_seconds).
-        if let Some(ms) = duration_ms {
+        if let Some(ms) = job.duration_ms {
             self.metrics.job_duration.observe(ms.max(0) as f64 / 1000.0);
         }
-
-        self.outgoing_webhooks.spawn_dispatch(
-            auth.organization_id.clone(),
-            "job.completed".to_string(),
-            req.job_id.clone(),
-            serde_json::json!({
-                "job_id": req.job_id,
-                "queue_name": queue_name,
-                "status": "completed",
-                "result": result,
-            }),
+        dispatch_completed(
+            &self.outgoing_webhooks,
+            &auth.organization_id,
+            &req.job_id,
+            job,
         );
-        if let Some(url) = completion_webhook.filter(|u| !u.is_empty()) {
-            crate::outgoing_webhooks::service::spawn_completion_webhook(
-                &auth.organization_id,
-                url,
-                "job.completed".to_string(),
-                serde_json::json!({
-                    "job_id": req.job_id,
-                    "queue_name": queue_name,
-                    "status": "completed",
-                    "result": result,
-                }),
-                completion_webhook_secret.filter(|s| !s.is_empty()),
-            );
-        }
 
         Ok(Response::new(CompleteResponse { success: true }))
     }
@@ -1196,216 +1131,51 @@ impl QueueService for QueueServiceImpl {
         }
 
         let lease_id = Self::require_lease_id(&req.lease_id)?;
-        let allowed_queues = queue_scope_filter(&auth);
         let error_message = truncate_error_message(&req.error);
-
-        #[derive(sqlx::FromRow)]
-        struct UpdateResult {
-            new_status: String,
-            new_retry_count: i32,
-            retry_delay_secs: Option<i64>,
-        }
-
-        // Settle the job AND write its dead-letter audit row in ONE statement.
-        //
-        // These used to be two independent statements on the pool, so a crash or
-        // a DB error between them left the job `deadletter` with no
-        // `dead_letter_queue` row — and that table is the only place holding
-        // `original_payload`/`error_details` once retention deletes the job. The
-        // INSERT's error was merely logged, so the RPC reported success while
-        // the audit trail silently lost the most interesting failures.
-        //
-        // The data-modifying CTE also removes a second latent bug: the old
-        // INSERT re-read the job with `SELECT ... FROM jobs WHERE id = ...`
-        // AFTER the UPDATE committed, so a concurrent purge in that window
-        // inserted zero rows and reported no error at all.
-        let result: Option<UpdateResult> = sqlx::query_as(
-            r#"
-            WITH updated AS (
-                UPDATE jobs
-                SET
-                    status = CASE
-                        WHEN $1 = FALSE OR retry_count >= max_retries THEN 'deadletter'
-                        ELSE 'scheduled'
-                    END,
-                    last_error = $2,
-                    -- Like REST, dead-lettering counts no further retry: the
-                    -- DLQ row's total_retries is the retries actually run.
-                    retry_count = CASE
-                        WHEN $1 = FALSE OR retry_count >= max_retries THEN retry_count
-                        ELSE retry_count + 1
-                    END,
-                    scheduled_at = CASE
-                        WHEN $1 = TRUE AND retry_count < max_retries
-                        THEN NOW() + (LEAST(POWER(2, LEAST(retry_count, 6)), 60) || ' seconds')::INTERVAL
-                        ELSE scheduled_at
-                    END,
-                    assigned_worker_id = NULL,
-                    lease_id = NULL,
-                    lease_expires_at = NULL,
-                    updated_at = NOW()
-                WHERE id = $3
-                  AND assigned_worker_id = $4
-                  AND organization_id = $5
-                  AND status = 'processing'
-                  AND lease_expires_at IS NOT NULL
-                  AND lease_expires_at > NOW()
-                  AND lease_id = $6
-                  AND queue_in_key_scope(queue_name, $7::TEXT[])
-                RETURNING
-                    id,
-                    organization_id,
-                    queue_name,
-                    payload,
-                    status,
-                    retry_count,
-                    scheduled_at
-            ),
-            dlq AS (
-                -- Parity with REST: DLQ listings must surface gRPC failures too.
-                INSERT INTO dead_letter_queue (
-                    id, job_id, organization_id, queue_name, reason,
-                    original_payload, error_details, created_at
-                )
-                SELECT
-                    gen_random_uuid()::TEXT,
-                    u.id,
-                    u.organization_id,
-                    u.queue_name,
-                    $2,
-                    u.payload,
-                    jsonb_build_object(
-                        'final_error', $2::TEXT,
-                        'total_retries', u.retry_count
-                    ),
-                    NOW()
-                FROM updated u
-                WHERE u.status = 'deadletter'
-            )
-            SELECT
-                u.status as new_status,
-                u.retry_count as new_retry_count,
-                CASE
-                    WHEN u.status = 'scheduled'
-                    THEN EXTRACT(EPOCH FROM (u.scheduled_at - NOW()))::BIGINT
-                    ELSE NULL
-                END as retry_delay_secs
-            FROM updated u
-            "#,
-        )
+        let lease = HeldLease {
+            job_id: &req.job_id,
+            worker_id: &req.worker_id,
+            org_id: &auth.organization_id,
+            lease_id: Some(lease_id),
+            queues: queue_scope_filter(&auth),
+        };
         // Omitted `retry` (proto3 optional) means "retry per max_retries", like
         // REST; only an explicit false dead-letters immediately.
-        .bind(req.retry.unwrap_or(true))
-        .bind(&error_message)
-        .bind(&req.job_id)
-        .bind(&req.worker_id)
-        .bind(&auth.organization_id)
-        .bind(lease_id)
-        .bind(allowed_queues)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to fail job");
-            Status::internal("Failed to update job")
-        })?;
-
-        let result = match result {
-            Some(r) => r,
-            None => {
-                return Err(classify_worker_miss_status(
-                    self.pool.as_ref(),
-                    &req.job_id,
-                    &req.worker_id,
-                    &auth.organization_id,
-                    Some(lease_id),
-                    allowed_queues,
-                )
-                .await);
-            }
+        let may_retry = req.retry.unwrap_or(true);
+        let settled = settle::fail_in(self.pool.as_ref(), lease, &error_message, may_retry)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to fail job");
+                Status::internal("Failed to update job")
+            })?;
+        let job = match settled {
+            Settled::Done(job) => job,
+            Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
         };
 
-        self.metrics.jobs_failed.inc();
-        self.metrics.jobs_processing.dec();
         self.settle_signals.settled(&req.job_id);
-
-        let will_retry = result.new_status == "scheduled";
-        if result.new_status == "deadletter" {
-            // The dead_letter_queue row was written by the same statement that
-            // set this status — see the CTE above.
-            self.metrics.jobs_deadlettered.inc();
-        }
-        record_fail_history(
-            self.pool.as_ref(),
-            &req.job_id,
-            &result.new_status,
-            &error_message,
-            result.new_retry_count,
-            result.retry_delay_secs,
-        )
-        .await;
-
+        let (will_retry, retry_delay_secs) = (job.will_retry(), job.retry_delay_secs);
         info!(
             job_id = %req.job_id,
             will_retry = will_retry,
-            new_status = %result.new_status,
+            new_status = %job.status,
             "Job failed via gRPC"
         );
-
-        if result.new_status == "deadletter" || result.new_status == "failed" {
-            let queue_name: String = sqlx::query_scalar(
-                "SELECT queue_name FROM jobs WHERE id = $1 AND organization_id = $2",
-            )
-            .bind(&req.job_id)
-            .bind(&auth.organization_id)
-            .fetch_optional(self.pool.as_ref())
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "unknown".to_string());
-
-            self.outgoing_webhooks.spawn_dispatch(
-                auth.organization_id.clone(),
-                "job.failed".to_string(),
-                req.job_id.clone(),
-                serde_json::json!({
-                    "job_id": req.job_id,
-                    "queue_name": queue_name,
-                    "status": result.new_status,
-                    "error": error_message,
-                }),
-            );
-
-            let completion_meta: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-                "SELECT completion_webhook, completion_webhook_secret FROM jobs WHERE id = $1 AND organization_id = $2",
-            )
-            .bind(&req.job_id)
-            .bind(&auth.organization_id)
-            .fetch_optional(self.pool.as_ref())
-            .await
-            .ok()
-            .flatten();
-            if let Some((url, secret)) = completion_meta {
-                if let Some(url) = url.filter(|u| !u.is_empty()) {
-                    crate::outgoing_webhooks::service::spawn_completion_webhook(
-                        &auth.organization_id,
-                        url,
-                        "job.failed".to_string(),
-                        serde_json::json!({
-                            "job_id": req.job_id,
-                            "queue_name": queue_name,
-                            "status": result.new_status,
-                            "error": error_message,
-                        }),
-                        secret.filter(|s| !s.is_empty()),
-                    );
-                }
-            }
-        }
+        announce_failure(
+            self.pool.as_ref(),
+            &self.metrics,
+            &self.outgoing_webhooks,
+            &auth.organization_id,
+            &req.job_id,
+            &error_message,
+            job,
+        )
+        .await;
 
         Ok(Response::new(FailResponse {
             success: true,
             will_retry,
-            next_retry_delay_secs: result.retry_delay_secs.unwrap_or(0) as i32,
+            next_retry_delay_secs: retry_delay_secs.unwrap_or(0) as i32,
         }))
     }
 
@@ -1429,54 +1199,24 @@ impl QueueService for QueueServiceImpl {
         }
 
         let lease_id = Self::require_lease_id(&req.lease_id)?;
-        let allowed_queues = queue_scope_filter(&auth);
-        let extension_secs = self.lease_secs(req.extension_secs);
-
-        // `NOW()` is the transaction clock, after this statement has a
-        // connection. A timestamp taken in Rust first goes stale while the
-        // pool acquire waits, and a 30s extension can be stored already due.
-        let new_expires_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-            r#"
-            UPDATE jobs
-            SET lease_expires_at = NOW() + make_interval(secs => $1::int),
-                lease_duration_secs = $1,
-                updated_at = NOW()
-            WHERE id = $2
-              AND assigned_worker_id = $3
-              AND organization_id = $4
-              AND status = 'processing'
-              AND lease_expires_at IS NOT NULL
-              AND lease_expires_at > NOW()
-              AND lease_id = $5
-              AND queue_in_key_scope(queue_name, $6::TEXT[])
-            RETURNING lease_expires_at
-            "#,
-        )
-        .bind(extension_secs)
-        .bind(&req.job_id)
-        .bind(&req.worker_id)
-        .bind(&auth.organization_id)
-        .bind(lease_id)
-        .bind(allowed_queues)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            error!(error = %e, "Failed to renew lease");
-            Status::internal("Failed to renew lease")
-        })?;
-
-        let Some(new_expires_at) = new_expires_at else {
-            return Err(classify_worker_miss_status(
-                self.pool.as_ref(),
-                &req.job_id,
-                &req.worker_id,
-                &auth.organization_id,
-                Some(lease_id),
-                allowed_queues,
-            )
-            .await);
+        let lease = HeldLease {
+            job_id: &req.job_id,
+            worker_id: &req.worker_id,
+            org_id: &auth.organization_id,
+            lease_id: Some(lease_id),
+            queues: queue_scope_filter(&auth),
         };
-
+        let (requested, default_secs) = self.renewal_secs(req.extension_secs);
+        let settled = settle::renew_in(self.pool.as_ref(), lease, requested, default_secs)
+            .await
+            .map_err(|e| {
+                error!(error = %e, "Failed to renew lease");
+                Status::internal("Failed to renew lease")
+            })?;
+        let new_expires_at = match settled {
+            Settled::Done(new_expires_at) => new_expires_at,
+            Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
+        };
         debug!(
             job_id = %req.job_id,
             "Lease renewed via gRPC"
@@ -1777,9 +1517,8 @@ impl QueueService for QueueServiceImpl {
                         response
                     }
                     Some(crate::grpc::proto::process_request::Request::RenewLease(renew_req)) => {
-                        let extension_secs = this.lease_secs(renew_req.extension_secs);
-                        handle_process_renew(&pool, &org_id, &api_key_id, extension_secs, renew_req)
-                            .await
+                        let secs = this.renewal_secs(renew_req.extension_secs);
+                        handle_process_renew(&pool, &org_id, &api_key_id, secs, renew_req).await
                     }
                     None => ProcessResponse {
                         response: Some(crate::grpc::proto::process_response::Response::Error(
@@ -2073,10 +1812,22 @@ fn queue_scope_filter_from_queues(queues: &[String]) -> Option<&[String]> {
 
 /// What a stream operation read from its locked key row.
 struct LockedStreamKey {
+    /// The key's current queue scope.
+    queues: Vec<String>,
     /// The key's current per-minute rate limit.
     key_rate_limit: Option<i32>,
     /// The org's current plan rate limits.
     org_limits: OrgRateLimits,
+}
+
+impl LockedStreamKey {
+    /// `lease`, limited to the queues the key may use right now.
+    fn scope<'a>(&'a self, lease: HeldLease<'a>) -> HeldLease<'a> {
+        HeldLease {
+            queues: queue_scope_filter_from_queues(&self.queues),
+            ..lease
+        }
+    }
 }
 
 /// Open a stream operation's transaction with the key's row locked `FOR SHARE`
@@ -2131,6 +1882,7 @@ async fn begin_stream_operation<'a>(
     Ok((
         tx,
         LockedStreamKey {
+            queues,
             key_rate_limit,
             org_limits: OrgRateLimits::from_plan(&plan_tier, custom_limits.as_ref()),
         },
@@ -2524,28 +2276,107 @@ async fn handle_process_dequeue(
 const LEASE_MISMATCH_MESSAGE: &str =
     "lease_id does not match the job's current lease; this worker no longer holds it";
 
-/// Why a still-`processing` row's worker UPDATE missed, when it is a lease
-/// problem. An expired (or missing) lease is "Lease expired", even if the
-/// token also differs — REST checks expiry first. A live lease whose token
-/// is not the one presented is [`LEASE_MISMATCH_MESSAGE`]. `None` means the
-/// row looked eligible, so the miss is reported as not found.
-fn processing_lease_miss(
-    lease: Option<chrono::DateTime<Utc>>,
-    current_lease_id: Option<&str>,
-    presented: Option<&str>,
-) -> Option<&'static str> {
-    let expired = lease.map(|t| t <= Utc::now()).unwrap_or(true);
-    if expired {
-        return Some("Lease expired");
+/// `(ProcessJobs code, message)` of a worker operation that changed nothing. The
+/// clients recognise a lost lease by the code in ProcessJobs and by the exact
+/// text in a unary call.
+fn worker_miss(outcome: WorkerOpOutcome) -> (&'static str, String) {
+    match outcome {
+        WorkerOpOutcome::LeaseExpired => ("LEASE_EXPIRED", "Lease expired".to_string()),
+        WorkerOpOutcome::LeaseMismatch => ("LEASE_EXPIRED", LEASE_MISMATCH_MESSAGE.to_string()),
+        // Same text as REST's 409, e.g. a repeated Complete whose first answer
+        // was lost.
+        WorkerOpOutcome::AlreadyFinished(status) => {
+            ("CONFLICT", format!("Job is already {}", status))
+        }
+        WorkerOpOutcome::Ok | WorkerOpOutcome::NotOwned => {
+            ("NOT_FOUND", "Job not found or not authorized".to_string())
+        }
     }
-    let fenced_out = match presented {
-        Some(token) => current_lease_id != Some(token),
-        None => false,
-    };
-    if fenced_out {
-        Some(LEASE_MISMATCH_MESSAGE)
-    } else {
-        None
+}
+
+/// [`worker_miss`] for a unary call: FAILED_PRECONDITION where REST answers 409,
+/// NOT_FOUND where it answers 404.
+fn worker_miss_status(outcome: WorkerOpOutcome) -> Status {
+    match worker_miss(outcome) {
+        ("NOT_FOUND", message) => Status::not_found(message),
+        (_, message) => Status::failed_precondition(message),
+    }
+}
+
+/// [`worker_miss`] as an in-band ProcessJobs answer.
+fn worker_miss_response(outcome: WorkerOpOutcome) -> ProcessResponse {
+    let (code, message) = worker_miss(outcome);
+    process_error(code, &message)
+}
+
+/// `job.completed` and the job's completion webhook.
+fn dispatch_completed(
+    outgoing_webhooks: &Arc<OutgoingWebhookService>,
+    org_id: &str,
+    job_id: &str,
+    job: CompletedJob,
+) {
+    let event = serde_json::json!({
+        "job_id": job_id,
+        "queue_name": job.queue_name,
+        "status": "completed",
+        "result": job.result,
+    });
+    outgoing_webhooks.spawn_dispatch(
+        org_id.to_string(),
+        "job.completed".to_string(),
+        job_id.to_string(),
+        event.clone(),
+    );
+    if let Some(url) = job.completion_webhook.filter(|u| !u.is_empty()) {
+        crate::outgoing_webhooks::service::spawn_completion_webhook(
+            org_id,
+            url,
+            "job.completed".to_string(),
+            event,
+            job.completion_webhook_secret.filter(|s| !s.is_empty()),
+        );
+    }
+}
+
+/// Everything that follows a reported failure: metrics, history and, for a
+/// dead-lettered job, `job.failed` and the completion webhook.
+async fn announce_failure(
+    pool: &PgPool,
+    metrics: &Metrics,
+    outgoing_webhooks: &Arc<OutgoingWebhookService>,
+    org_id: &str,
+    job_id: &str,
+    error: &str,
+    job: FailedJob,
+) {
+    metrics.jobs_failed.inc();
+    metrics.jobs_processing.dec();
+    crate::queue::record_failure(pool, job_id, &job, error, Some("grpc")).await;
+    if job.will_retry() {
+        return;
+    }
+    metrics.jobs_deadlettered.inc();
+    let event = serde_json::json!({
+        "job_id": job_id,
+        "queue_name": job.queue_name,
+        "status": job.status,
+        "error": error,
+    });
+    outgoing_webhooks.spawn_dispatch(
+        org_id.to_string(),
+        "job.failed".to_string(),
+        job_id.to_string(),
+        event.clone(),
+    );
+    if let Some(url) = job.completion_webhook.filter(|u| !u.is_empty()) {
+        crate::outgoing_webhooks::service::spawn_completion_webhook(
+            org_id,
+            url,
+            "job.failed".to_string(),
+            event,
+            job.completion_webhook_secret.filter(|s| !s.is_empty()),
+        );
     }
 }
 
@@ -2567,161 +2398,6 @@ fn complete_result_text(result: Option<&prost_types::Struct>) -> Result<Option<S
         ));
     }
     Ok(Some(result_str))
-}
-
-/// The `job_history` row a gRPC failure writes, as REST's `fail_by_worker`
-/// does: `retry_scheduled` for a retry, `deadlettered` otherwise.
-async fn record_fail_history(
-    pool: &PgPool,
-    job_id: &str,
-    new_status: &str,
-    error: &str,
-    retry_count: i32,
-    retry_delay_secs: Option<i64>,
-) {
-    let (event, details) = if new_status == "scheduled" {
-        (
-            "retry_scheduled",
-            serde_json::json!({
-                "error": error,
-                "retry_count": retry_count,
-                "next_run": retry_delay_secs
-                    .map(|secs| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339()),
-                "source": "grpc",
-            }),
-        )
-    } else {
-        (
-            "deadlettered",
-            serde_json::json!({
-                "error": error,
-                "total_retries": retry_count,
-                "source": "grpc",
-            }),
-        )
-    };
-    crate::queue::record_job_history(pool, job_id, event, details).await;
-}
-
-/// Classify why a worker-scoped UPDATE affected zero rows into a
-/// `tonic::Status` for unary RPCs. Returns `FailedPrecondition`
-/// (LEASE_EXPIRED) when a matching row exists but its lease is
-/// null/past or was requeued, `FailedPrecondition` with the REST mismatch
-/// text when the presented token is not the live lease, `FailedPrecondition`
-/// "Job is already <status>" when it already finished (REST 409), and
-/// `NotFound` otherwise.
-async fn classify_worker_miss_status(
-    pool: &PgPool,
-    job_id: &str,
-    worker_id: &str,
-    org_id: &str,
-    lease_id: Option<&str>,
-    allowed_queues: Option<&[String]>,
-) -> Status {
-    /// Same shape as the ProcessJobs helper below — factored to a type alias
-    /// to appease clippy's `type_complexity` lint.
-    type WorkerMissRow = (String, Option<chrono::DateTime<Utc>>, Option<String>);
-
-    let row: Result<Option<WorkerMissRow>, _> = sqlx::query_as(
-        r#"
-        SELECT status, lease_expires_at, lease_id
-        FROM jobs
-        WHERE id = $1
-          AND organization_id = $2
-          AND assigned_worker_id = $3
-          AND queue_in_key_scope(queue_name, $4::TEXT[])
-        "#,
-    )
-    .bind(job_id)
-    .bind(org_id)
-    .bind(worker_id)
-    .bind(allowed_queues)
-    .fetch_optional(pool)
-    .await;
-
-    match row {
-        Ok(Some((status, lease, current_lease_id))) if status == "processing" => {
-            match processing_lease_miss(lease, current_lease_id.as_deref(), lease_id) {
-                Some(message) => Status::failed_precondition(message),
-                None => Status::not_found("Job not found or not authorized"),
-            }
-        }
-        // Requeued after its lease ran out: the worker lost the job.
-        Ok(Some((status, _, _))) if status == "pending" || status == "scheduled" => {
-            Status::failed_precondition("Lease expired")
-        }
-        // Completed, failed, dead-lettered or cancelled, e.g. a retried Complete
-        // whose first response was lost. REST answers 409 with the same text.
-        Ok(Some((status, _, _))) => {
-            Status::failed_precondition(format!("Job is already {}", status))
-        }
-        Ok(None) => Status::not_found("Job not found or not authorized"),
-        Err(e) => {
-            error!(error = %e, job_id = %job_id, "Failed to classify worker miss");
-            Status::internal("Failed to check job state")
-        }
-    }
-}
-
-/// Same as [`classify_worker_miss_status`] but returning an in-band
-/// `ErrorResponse` for ProcessJobs streaming replies. Uses code
-/// `LEASE_EXPIRED` (mirrors REST) so clients can distinguish it from
-/// generic `NOT_FOUND`.
-async fn classify_worker_miss_process_response(
-    tx: &mut Transaction<'_, Postgres>,
-    job_id: &str,
-    worker_id: &str,
-    org_id: &str,
-    api_key_id: &str,
-    lease_id: Option<&str>,
-) -> ProcessResponse {
-    /// Row returned by the worker-miss classifier: current `status`, the
-    /// job's `lease_expires_at` (nullable), and its current `lease_id`.
-    /// Factored out to keep clippy's `type_complexity` lint happy.
-    type WorkerMissRow = (String, Option<chrono::DateTime<Utc>>, Option<String>);
-
-    let (code, message) = match sqlx::query_as::<_, WorkerMissRow>(
-        r#"
-        SELECT status, lease_expires_at, lease_id
-        FROM jobs
-        WHERE id = $1
-          AND organization_id = $2
-          AND assigned_worker_id = $3
-          AND EXISTS (
-              SELECT 1 FROM api_keys k
-              WHERE k.id = $4
-                AND k.organization_id = jobs.organization_id
-                AND queue_in_key_scope(jobs.queue_name, k.queues)
-          )
-        "#,
-    )
-    .bind(job_id)
-    .bind(org_id)
-    .bind(worker_id)
-    .bind(api_key_id)
-    .fetch_optional(&mut **tx)
-    .await
-    {
-        Ok(Some((status, lease, current_lease_id))) if status == "processing" => {
-            match processing_lease_miss(lease, current_lease_id.as_deref(), lease_id) {
-                Some(message) => ("LEASE_EXPIRED", message.to_string()),
-                None => ("NOT_FOUND", "Job not found or not authorized".to_string()),
-            }
-        }
-        // Requeued after its lease ran out: the worker lost the job.
-        Ok(Some((status, _, _))) if status == "pending" || status == "scheduled" => {
-            ("LEASE_EXPIRED", "Lease expired".to_string())
-        }
-        // Already finished: same code and text as REST's 409.
-        Ok(Some((status, _, _))) => ("CONFLICT", format!("Job is already {}", status)),
-        Ok(None) => ("NOT_FOUND", "Job not found or not authorized".to_string()),
-        Err(e) => {
-            error!(error = %e, job_id = %job_id, "Failed to classify worker miss in ProcessJobs");
-            ("INTERNAL", "Failed to check job state".to_string())
-        }
-    };
-
-    process_error(code, &message)
 }
 
 /// Handle complete request in ProcessJobs stream
@@ -2761,129 +2437,41 @@ async fn handle_process_complete(
         }
     };
 
-    let (mut tx, _) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
-        Ok(locked) => locked,
-        Err(status) => return process_status_error(&status),
+    let lease = HeldLease {
+        job_id: &req.job_id,
+        worker_id: &req.worker_id,
+        org_id,
+        lease_id: Some(&req.lease_id),
+        queues: None,
     };
-
-    let db_result = sqlx::query(
-        r#"
-        UPDATE jobs
-        SET
-            status = 'completed',
-            result = $1::JSONB,
-            completed_at = NOW(),
-            updated_at = NOW()
-        WHERE id = $2
-          AND assigned_worker_id = $3
-          AND organization_id = $4
-          AND status = 'processing'
-          AND lease_expires_at IS NOT NULL
-          AND lease_expires_at > NOW()
-          AND lease_id = $5
-          AND EXISTS (
-              SELECT 1 FROM api_keys k
-              WHERE k.id = $6
-                AND k.organization_id = jobs.organization_id
-                AND queue_in_key_scope(jobs.queue_name, k.queues)
-          )
-        "#,
-    )
-    .bind(&result_json)
-    .bind(&req.job_id)
-    .bind(&req.worker_id)
-    .bind(org_id)
-    .bind(QueueServiceImpl::opt_lease_id(&req.lease_id))
-    .bind(api_key_id)
-    .execute(&mut *tx)
+    let settled = async {
+        let (mut tx, key) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
+            Ok(locked) => locked,
+            Err(status) => return Ok(Err(status)),
+        };
+        let settled = settle::complete(&mut tx, key.scope(lease), result_json.as_deref()).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(Ok(settled))
+    }
     .await;
-
-    match db_result {
-        Ok(result) if result.rows_affected() > 0 => {
-            if let Err(e) = tx.commit().await {
-                error!(error = %e, "Failed to commit ProcessJobs completion");
-                return process_error("INTERNAL", "Failed to complete job");
-            }
+    match settled {
+        Ok(Ok(Settled::Done(job))) => {
             metrics.jobs_completed.inc();
             metrics.jobs_processing.dec();
             crate::queue::record_job_history(pool, &req.job_id, "completed", serde_json::json!({}))
                 .await;
-
-            type CompletionJobRow = (
-                String,
-                Option<serde_json::Value>,
-                Option<String>,
-                Option<String>,
-            );
-            let job_data: Option<CompletionJobRow> = sqlx::query_as(
-                "SELECT queue_name, result, completion_webhook, completion_webhook_secret FROM jobs WHERE id = $1 AND organization_id = $2",
-            )
-            .bind(&req.job_id)
-            .bind(org_id)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or(None);
-            let (queue_name, result_payload, completion_webhook, completion_webhook_secret) =
-                job_data.unwrap_or_else(|| ("unknown".to_string(), None, None, None));
-
-            outgoing_webhooks.spawn_dispatch(
-                org_id.to_string(),
-                "job.completed".to_string(),
-                req.job_id.clone(),
-                serde_json::json!({
-                    "job_id": req.job_id,
-                    "queue_name": queue_name,
-                    "status": "completed",
-                    "result": result_payload,
-                }),
-            );
-            if let Some(url) = completion_webhook.filter(|u| !u.is_empty()) {
-                crate::outgoing_webhooks::service::spawn_completion_webhook(
-                    org_id,
-                    url,
-                    "job.completed".to_string(),
-                    serde_json::json!({
-                        "job_id": req.job_id,
-                        "queue_name": queue_name,
-                        "status": "completed",
-                        "result": result_payload,
-                    }),
-                    completion_webhook_secret.filter(|s| !s.is_empty()),
-                );
-            }
-
+            dispatch_completed(outgoing_webhooks, org_id, &req.job_id, job);
             ProcessResponse {
                 response: Some(crate::grpc::proto::process_response::Response::Complete(
                     CompleteResponse { success: true },
                 )),
             }
         }
-        Ok(_) => {
-            let response = classify_worker_miss_process_response(
-                &mut tx,
-                &req.job_id,
-                &req.worker_id,
-                org_id,
-                api_key_id,
-                QueueServiceImpl::opt_lease_id(&req.lease_id),
-            )
-            .await;
-            if let Err(e) = tx.commit().await {
-                error!(error = %e, "Failed to commit ProcessJobs completion miss");
-                return process_error("INTERNAL", "Failed to complete job");
-            }
-            response
-        }
+        Ok(Ok(Settled::Missed(outcome))) => worker_miss_response(outcome),
+        Ok(Err(status)) => process_status_error(&status),
         Err(e) => {
             error!(error = %e, "Failed to complete in ProcessJobs");
-            ProcessResponse {
-                response: Some(crate::grpc::proto::process_response::Response::Error(
-                    crate::grpc::proto::ErrorResponse {
-                        code: "INTERNAL".to_string(),
-                        message: "Failed to complete job".to_string(),
-                    },
-                )),
-            }
+            process_error("INTERNAL", "Failed to complete job")
         }
     }
 }
@@ -2908,224 +2496,63 @@ async fn handle_process_fail(
         };
     }
     let error_message = truncate_error_message(&req.error);
-    let (mut tx, _) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
-        Ok(locked) => locked,
-        Err(status) => return process_status_error(&status),
+    let lease = HeldLease {
+        job_id: &req.job_id,
+        worker_id: &req.worker_id,
+        org_id,
+        lease_id: Some(&req.lease_id),
+        queues: None,
     };
-
-    #[derive(sqlx::FromRow)]
-    struct UpdateResult {
-        new_status: String,
-        new_retry_count: i32,
-        retry_delay_secs: Option<i64>,
+    let may_retry = req.retry.unwrap_or(true);
+    let settled = async {
+        let (mut tx, key) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
+            Ok(locked) => locked,
+            Err(status) => return Ok(Err(status)),
+        };
+        let settled = settle::fail(&mut tx, key.scope(lease), &error_message, may_retry).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(Ok(settled))
     }
-
-    let result: Result<Option<UpdateResult>, _> = sqlx::query_as(
-        r#"
-        UPDATE jobs
-        SET
-            status = CASE
-                WHEN $1 = FALSE OR retry_count >= max_retries THEN 'deadletter'
-                ELSE 'scheduled'
-            END,
-            last_error = $2,
-            -- Like REST, dead-lettering counts no further retry.
-            retry_count = CASE
-                WHEN $1 = FALSE OR retry_count >= max_retries THEN retry_count
-                ELSE retry_count + 1
-            END,
-            scheduled_at = CASE
-                WHEN $1 = TRUE AND retry_count < max_retries
-                THEN NOW() + (LEAST(POWER(2, LEAST(retry_count, 6)), 60) || ' seconds')::INTERVAL
-                ELSE scheduled_at
-            END,
-            assigned_worker_id = NULL,
-            lease_id = NULL,
-            lease_expires_at = NULL,
-            updated_at = NOW()
-        WHERE id = $3
-          AND assigned_worker_id = $4
-          AND organization_id = $5
-          AND status = 'processing'
-          AND lease_expires_at IS NOT NULL
-          AND lease_expires_at > NOW()
-          AND lease_id = $6
-          AND EXISTS (
-              SELECT 1 FROM api_keys k
-              WHERE k.id = $7
-                AND k.organization_id = jobs.organization_id
-                AND queue_in_key_scope(jobs.queue_name, k.queues)
-          )
-        RETURNING
-            status as new_status,
-            retry_count as new_retry_count,
-            CASE
-                WHEN status = 'scheduled'
-                THEN EXTRACT(EPOCH FROM (scheduled_at - NOW()))::BIGINT
-                ELSE NULL
-            END as retry_delay_secs
-        "#,
-    )
-    .bind(req.retry.unwrap_or(true))
-    .bind(&error_message)
-    .bind(&req.job_id)
-    .bind(&req.worker_id)
-    .bind(org_id)
-    .bind(QueueServiceImpl::opt_lease_id(&req.lease_id))
-    .bind(api_key_id)
-    .fetch_optional(&mut *tx)
     .await;
-
-    match result {
-        Ok(Some(update_result)) => {
-            let will_retry = update_result.new_status == "scheduled";
-            if update_result.new_status == "deadletter" {
-                // Parity with REST: insert into dead_letter_queue.
-                //
-                // This runs INSIDE the transaction, so a failure here must abort
-                // the settlement rather than be logged and stepped over: in
-                // Postgres a failed statement poisons the surrounding
-                // transaction, and the previous log-and-continue therefore
-                // guaranteed that the `tx.commit()` below would fail anyway —
-                // rolling back the status update too and returning INTERNAL,
-                // while the log line claimed only the audit row was lost.
-                // Returning here makes that outcome explicit and releases the
-                // transaction immediately.
-                if let Err(e) = sqlx::query(
-                    r#"
-                    INSERT INTO dead_letter_queue (id, job_id, organization_id, queue_name, reason, original_payload, error_details, created_at)
-                    SELECT
-                        gen_random_uuid()::TEXT,
-                        id,
-                        organization_id,
-                        queue_name,
-                        $1,
-                        payload,
-                        $2::JSONB,
-                        NOW()
-                    FROM jobs WHERE id = $3 AND organization_id = $4
-                    "#,
-                )
-                .bind(&error_message)
-                .bind(serde_json::json!({
-                    "final_error": error_message,
-                    "total_retries": update_result.new_retry_count,
-                }))
-                .bind(&req.job_id)
-                .bind(org_id)
-                .execute(&mut *tx)
-                .await
-                {
-                    error!(error = %e, job_id = %req.job_id, "Failed to insert dead_letter_queue row in ProcessJobs; rolling back settlement");
-                    let _ = tx.rollback().await;
-                    return process_error("INTERNAL", "Failed to update job");
-                }
-            }
-            if let Err(e) = tx.commit().await {
-                error!(error = %e, "Failed to commit ProcessJobs failure");
-                return process_error("INTERNAL", "Failed to update job");
-            }
-            metrics.jobs_failed.inc();
-            metrics.jobs_processing.dec();
-            if update_result.new_status == "deadletter" {
-                metrics.jobs_deadlettered.inc();
-            }
-            record_fail_history(
+    match settled {
+        Ok(Ok(Settled::Done(job))) => {
+            let response = FailResponse {
+                success: true,
+                will_retry: job.will_retry(),
+                next_retry_delay_secs: job.retry_delay_secs.unwrap_or(0) as i32,
+            };
+            announce_failure(
                 pool,
+                metrics,
+                outgoing_webhooks,
+                org_id,
                 &req.job_id,
-                &update_result.new_status,
                 &error_message,
-                update_result.new_retry_count,
-                update_result.retry_delay_secs,
+                job,
             )
             .await;
-
-            if update_result.new_status == "deadletter" || update_result.new_status == "failed" {
-                let job_data: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-                    "SELECT queue_name, completion_webhook, completion_webhook_secret FROM jobs WHERE id = $1 AND organization_id = $2",
-                )
-                .bind(&req.job_id)
-                .bind(org_id)
-                .fetch_optional(pool)
-                .await
-                .unwrap_or(None);
-                let (queue_name, completion_webhook, completion_webhook_secret) =
-                    job_data.unwrap_or_else(|| ("unknown".to_string(), None, None));
-
-                outgoing_webhooks.spawn_dispatch(
-                    org_id.to_string(),
-                    "job.failed".to_string(),
-                    req.job_id.clone(),
-                    serde_json::json!({
-                        "job_id": req.job_id,
-                        "queue_name": queue_name,
-                        "status": update_result.new_status,
-                        "error": error_message,
-                    }),
-                );
-                if let Some(url) = completion_webhook.filter(|u| !u.is_empty()) {
-                    crate::outgoing_webhooks::service::spawn_completion_webhook(
-                        org_id,
-                        url,
-                        "job.failed".to_string(),
-                        serde_json::json!({
-                            "job_id": req.job_id,
-                            "queue_name": queue_name,
-                            "status": update_result.new_status,
-                            "error": error_message,
-                        }),
-                        completion_webhook_secret.filter(|s| !s.is_empty()),
-                    );
-                }
-            }
-
             ProcessResponse {
                 response: Some(crate::grpc::proto::process_response::Response::Fail(
-                    FailResponse {
-                        success: true,
-                        will_retry,
-                        next_retry_delay_secs: update_result.retry_delay_secs.unwrap_or(0) as i32,
-                    },
+                    response,
                 )),
             }
         }
-        Ok(None) => {
-            let response = classify_worker_miss_process_response(
-                &mut tx,
-                &req.job_id,
-                &req.worker_id,
-                org_id,
-                api_key_id,
-                QueueServiceImpl::opt_lease_id(&req.lease_id),
-            )
-            .await;
-            if let Err(e) = tx.commit().await {
-                error!(error = %e, "Failed to commit ProcessJobs failure miss");
-                return process_error("INTERNAL", "Failed to update job");
-            }
-            response
-        }
+        Ok(Ok(Settled::Missed(outcome))) => worker_miss_response(outcome),
+        Ok(Err(status)) => process_status_error(&status),
         Err(e) => {
             error!(error = %e, "Failed to fail in ProcessJobs");
-            ProcessResponse {
-                response: Some(crate::grpc::proto::process_response::Response::Error(
-                    crate::grpc::proto::ErrorResponse {
-                        code: "INTERNAL".to_string(),
-                        message: "Failed to update job".to_string(),
-                    },
-                )),
-            }
+            process_error("INTERNAL", "Failed to update job")
         }
     }
 }
 
-/// Handle renew lease request in ProcessJobs stream. `extension_secs` is
-/// already resolved by [`QueueServiceImpl::lease_secs`].
+/// Handle renew lease request in ProcessJobs stream. The lengths come from
+/// [`QueueServiceImpl::renewal_secs`].
 async fn handle_process_renew(
     pool: &PgPool,
     org_id: &str,
     api_key_id: &str,
-    extension_secs: i32,
+    (requested, default_secs): (Option<i32>, i32),
     req: RenewLeaseRequest,
 ) -> ProcessResponse {
     if req.lease_id.is_empty() {
@@ -3138,51 +2565,26 @@ async fn handle_process_renew(
             )),
         };
     }
-    // Same clock as unary RenewLease: the expiry is Postgres `NOW()` once
-    // `begin_stream_operation` has a connection, not a Rust timestamp taken
-    // while that acquire is still waiting.
-    let (mut tx, _) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
-        Ok(locked) => locked,
-        Err(status) => return process_status_error(&status),
+    let lease = HeldLease {
+        job_id: &req.job_id,
+        worker_id: &req.worker_id,
+        org_id,
+        lease_id: Some(&req.lease_id),
+        queues: None,
     };
-
-    let result: Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> = sqlx::query_scalar(
-        r#"
-        UPDATE jobs
-        SET lease_expires_at = NOW() + make_interval(secs => $1::int),
-            lease_duration_secs = $1,
-            updated_at = NOW()
-        WHERE id = $2
-          AND assigned_worker_id = $3
-          AND organization_id = $4
-          AND status = 'processing'
-          AND lease_expires_at IS NOT NULL
-          AND lease_expires_at > NOW()
-          AND lease_id = $5
-          AND EXISTS (
-              SELECT 1 FROM api_keys k
-              WHERE k.id = $6
-                AND k.organization_id = jobs.organization_id
-                AND queue_in_key_scope(jobs.queue_name, k.queues)
-          )
-        RETURNING lease_expires_at
-        "#,
-    )
-    .bind(extension_secs)
-    .bind(&req.job_id)
-    .bind(&req.worker_id)
-    .bind(org_id)
-    .bind(QueueServiceImpl::opt_lease_id(&req.lease_id))
-    .bind(api_key_id)
-    .fetch_optional(&mut *tx)
+    let settled = async {
+        let (mut tx, key) = match begin_stream_operation(pool, api_key_id, org_id, None).await {
+            Ok(locked) => locked,
+            Err(status) => return Ok(Err(status)),
+        };
+        let settled = settle::renew(&mut tx, key.scope(lease), requested, default_secs).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(Ok(settled))
+    }
     .await;
-
-    match result {
-        Ok(Some(new_expires_at)) => {
-            if let Err(e) = tx.commit().await {
-                error!(error = %e, "Failed to commit ProcessJobs lease renewal");
-                return process_error("INTERNAL", "Failed to renew lease");
-            }
+    match settled {
+        Ok(Ok(Settled::Done(new_expires_at))) => {
+            settle::note_worker_alive(pool, org_id, &req.worker_id).await;
             ProcessResponse {
                 response: Some(crate::grpc::proto::process_response::Response::RenewLease(
                     RenewLeaseResponse {
@@ -3192,32 +2594,11 @@ async fn handle_process_renew(
                 )),
             }
         }
-        Ok(None) => {
-            let response = classify_worker_miss_process_response(
-                &mut tx,
-                &req.job_id,
-                &req.worker_id,
-                org_id,
-                api_key_id,
-                QueueServiceImpl::opt_lease_id(&req.lease_id),
-            )
-            .await;
-            if let Err(e) = tx.commit().await {
-                error!(error = %e, "Failed to commit ProcessJobs lease renewal miss");
-                return process_error("INTERNAL", "Failed to renew lease");
-            }
-            response
-        }
+        Ok(Ok(Settled::Missed(outcome))) => worker_miss_response(outcome),
+        Ok(Err(status)) => process_status_error(&status),
         Err(e) => {
             error!(error = %e, "Failed to renew lease in ProcessJobs");
-            ProcessResponse {
-                response: Some(crate::grpc::proto::process_response::Response::Error(
-                    crate::grpc::proto::ErrorResponse {
-                        code: "INTERNAL".to_string(),
-                        message: "Failed to renew lease".to_string(),
-                    },
-                )),
-            }
+            process_error("INTERNAL", "Failed to renew lease")
         }
     }
 }
@@ -3303,34 +2684,37 @@ mod tests {
     }
 
     #[test]
-    fn processing_lease_miss_distinguishes_a_live_mismatch_from_expiry() {
-        let future = Utc::now() + chrono::Duration::minutes(5);
-        let past = Utc::now() - chrono::Duration::minutes(5);
-        assert_eq!(
-            processing_lease_miss(Some(future), Some("real"), Some("other")),
-            Some(LEASE_MISMATCH_MESSAGE)
-        );
-        assert_eq!(
-            processing_lease_miss(Some(past), Some("real"), Some("real")),
-            Some("Lease expired")
-        );
-        // Expiry wins when the token is also wrong, same as REST.
-        assert_eq!(
-            processing_lease_miss(Some(past), Some("real"), Some("other")),
-            Some("Lease expired")
-        );
-        assert_eq!(
-            processing_lease_miss(None, Some("real"), Some("other")),
-            Some("Lease expired")
-        );
-        assert_eq!(
-            processing_lease_miss(Some(future), Some("real"), Some("real")),
-            None
-        );
-        assert_eq!(
-            processing_lease_miss(Some(future), Some("real"), None),
-            None
-        );
+    fn a_worker_miss_keeps_the_texts_the_clients_know() {
+        for (outcome, code, grpc, text) in [
+            (
+                WorkerOpOutcome::LeaseExpired,
+                "LEASE_EXPIRED",
+                tonic::Code::FailedPrecondition,
+                "Lease expired",
+            ),
+            (
+                WorkerOpOutcome::LeaseMismatch,
+                "LEASE_EXPIRED",
+                tonic::Code::FailedPrecondition,
+                LEASE_MISMATCH_MESSAGE,
+            ),
+            (
+                WorkerOpOutcome::AlreadyFinished("completed".to_string()),
+                "CONFLICT",
+                tonic::Code::FailedPrecondition,
+                "Job is already completed",
+            ),
+            (
+                WorkerOpOutcome::NotOwned,
+                "NOT_FOUND",
+                tonic::Code::NotFound,
+                "Job not found or not authorized",
+            ),
+        ] {
+            assert_eq!(worker_miss(outcome.clone()), (code, text.to_string()));
+            let status = worker_miss_status(outcome);
+            assert_eq!((status.code(), status.message()), (grpc, text));
+        }
     }
 
     #[test]

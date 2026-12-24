@@ -24,6 +24,15 @@ A fix for a way to stall the server, and library updates. No migration.
   address sent to another one, forged replies before STARTTLS, crashes and unbounded memory on hostile server replies); `serde_json` 1.0.151 to 1.0.157 (untrusted input could overflow the stack);
   `url` 2.5.8 to 2.5.9 (the same for nested `blob:` addresses); `jsonwebtoken` 11 to 12, which brings `curve25519-dalek` 5.1.0. An empty `JWT_SECRET` stops the server at start; it used to be accepted outside production.
 
+### Fixed
+
+- **A worker that lost its lease is always told so.** `complete`, `fail` and `heartbeat` answered `409 LEASE_EXPIRED` only until the lease sweep ran (at most 10 seconds after the lease ended). As soon as the
+  job was back in the queue, claimed by another worker or dead-lettered, the answer was `404`, on which the Node, Python and Go workers do not stop the handler: it ran on beside the new one. They now answer
+  `409 LEASE_EXPIRED` whenever the `lease_id` is not the job's current one, and gRPC `FAILED_PRECONDITION` (`LEASE_EXPIRED` in `ProcessJobs`). A job that does not exist stays a `404`.
+- **A gRPC lease renewal without a length keeps the granted one.** `RenewLease` with `extension_secs` 0, which is what a client sends when it leaves the field out, renewed for 300 seconds and so cut a longer lease
+  short. The job now keeps the length of its lease, as over REST. A claim without a length still gets 300 seconds.
+- **A gRPC lease renewal counts as a sign of life of its worker**, as a REST heartbeat does. A worker busy in one long job was marked offline when it sent nothing else.
+
 ---
 
 ## [0.1.131] - 2026-11-16

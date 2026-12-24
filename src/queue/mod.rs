@@ -10,32 +10,34 @@ use sqlx::PgPool;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
+pub mod settle;
+
+use self::settle::{HeldLease, Settled};
 use crate::cache::RedisCache;
 use crate::models::Job;
 
 /// Outcome of a worker-scoped job operation (complete / fail / heartbeat).
 ///
-/// This lets callers distinguish "lease already expired" (client should stop
+/// This lets callers distinguish "the lease is lost" (client should stop
 /// working — HTTP 409 LEASE_EXPIRED / gRPC FAILED_PRECONDITION) from "job
-/// missing or not owned by this worker" (HTTP 404 NOT_FOUND / gRPC NOT_FOUND),
-/// which was previously collapsed into a single failure path.
+/// missing" (HTTP 404 NOT_FOUND / gRPC NOT_FOUND).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerOpOutcome {
     /// The row was updated successfully.
     Ok,
-    /// A row exists for this (job, org, worker) but its `lease_expires_at`
-    /// is null or already in the past, or the job was requeued after the lease
-    /// ran out.
+    /// The caller's lease ran out, or the job has moved on since: requeued,
+    /// dead-lettered, or finished by the worker that claimed it next.
     LeaseExpired,
     /// The lease is still live, but the caller's `lease_id` is not the job's
     /// current lease — it was superseded by a newer claim, or is simply wrong.
     /// Reported with the same `LEASE_EXPIRED` code (the worker no longer holds
     /// the job) but a message that does not claim a timeout.
     LeaseMismatch,
-    /// The job belongs to this worker but already reached a terminal status
-    /// (e.g. a second `complete`). Carries that status.
+    /// The lease is this worker's, but the job already reached a terminal
+    /// status (a second `complete`). Carries that status.
     AlreadyFinished(String),
-    /// No row matched the (job, org, worker, status = 'processing') filter.
+    /// No such job in the organization and the key's queues, or the lease is
+    /// presented with another worker's id.
     NotOwned,
 }
 
@@ -168,6 +170,36 @@ pub async fn record_job_history(
             "Failed to record job history - continuing with main operation"
         );
     }
+}
+
+/// The history row of a reported failure: `retry_scheduled` for a retry, else
+/// `deadlettered`. `source` names the protocol when it is not REST.
+pub async fn record_failure(
+    pool: &PgPool,
+    job_id: &str,
+    failed: &settle::FailedJob,
+    error: &str,
+    source: Option<&str>,
+) {
+    let (event, mut details) = if failed.will_retry() {
+        (
+            "retry_scheduled",
+            serde_json::json!({
+                "error": error,
+                "retry_count": failed.retry_count,
+                "next_run": failed.scheduled_at.map(|at| at.to_rfc3339()),
+            }),
+        )
+    } else {
+        (
+            "deadlettered",
+            serde_json::json!({"error": error, "total_retries": failed.retry_count}),
+        )
+    };
+    if let Some(source) = source {
+        details["source"] = source.into();
+    }
+    record_job_history(pool, job_id, event, details).await;
 }
 
 /// Release jobs whose worker is deregistering, and return how many moved.
@@ -780,28 +812,28 @@ impl QueueManager {
         Ok(())
     }
 
-    /// Complete a job on behalf of an authenticated worker, distinguishing
-    /// between "not owned" and "lease expired".
-    ///
-    /// This is the preferred entry point for REST/gRPC handlers that must
-    /// return `404 NOT_FOUND` vs `409 LEASE_EXPIRED` per OpenAPI. When the
-    /// UPDATE affects zero rows the method performs a follow-up SELECT to
-    /// determine which case applies:
-    ///
-    /// * matching row exists with `lease_expires_at` null/past → `LeaseExpired`
-    /// * matching row exists, `status != 'processing'` → `NotOwned`
-    /// * no row → `NotOwned`
-    ///
-    /// On `Ok` this also unblocks child jobs whose only remaining parent is
-    /// this one (same transaction as [`Self::complete_with_worker_and_org`]).
-    /// `lease_id` is the fencing token returned by the claim. It is required
-    /// for leased jobs so stale work from a superseded lease cannot settle a
-    /// replacement execution owned by the same stable worker id.
+    /// Complete a job for the worker that holds `lease`, in one transaction with
+    /// the release of its dependents. The preferred entry point for handlers:
+    /// see [`settle::complete`] for what comes back.
     #[instrument(
-        name = "queue.complete_by_worker",
-        skip(self, result),
-        fields(job_id = %job_id, worker_id = %worker_id, org_id = %org_id)
+        name = "queue.complete_leased",
+        skip(self, lease, result),
+        fields(job_id = %lease.job_id, worker_id = %lease.worker_id, org_id = %lease.org_id)
     )]
+    pub async fn complete_leased(
+        &self,
+        lease: HeldLease<'_>,
+        result: Option<&serde_json::Value>,
+    ) -> Result<Settled<settle::CompletedJob>, sqlx::Error> {
+        let result = result.map(|r| r.to_string());
+        let settled = settle::complete_in(&self.db, lease, result.as_deref()).await?;
+        if let Settled::Done(_) = settled {
+            info!(job_id = %lease.job_id, "Job completed by worker");
+        }
+        Ok(settled)
+    }
+
+    /// [`Self::complete_leased`], reduced to its outcome.
     pub async fn complete_by_worker(
         &self,
         job_id: &str,
@@ -811,169 +843,46 @@ impl QueueManager {
         allowed_queues: Option<&[String]>,
         result: Option<serde_json::Value>,
     ) -> Result<WorkerOpOutcome> {
-        let mut tx = self.db.begin().await?;
-        let result_json = result.clone().and_then(|r| serde_json::to_string(&r).ok());
+        let lease = HeldLease {
+            job_id,
+            worker_id,
+            org_id,
+            lease_id,
+            queues: allowed_queues,
+        };
+        Ok(self
+            .complete_leased(lease, result.as_ref())
+            .await?
+            .outcome())
+    }
 
-        let query_result = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET
-                status = 'completed',
-                result = $1::JSONB,
-                completed_at = NOW(),
-                updated_at = NOW()
-            WHERE id = $2
-              AND assigned_worker_id = $3
-              AND organization_id = $4
-              AND status = 'processing'
-              AND lease_expires_at IS NOT NULL
-              AND lease_expires_at > NOW()
-              AND lease_id = $5
-              AND queue_in_key_scope(queue_name, $6::TEXT[])
-            "#,
-        )
-        .bind(&result_json)
-        .bind(job_id)
-        .bind(worker_id)
-        .bind(org_id)
-        .bind(lease_id)
-        .bind(allowed_queues)
-        .execute(&mut *tx)
-        .await?;
-
-        if query_result.rows_affected() == 0 {
-            tx.rollback().await?;
-            return self
-                .classify_worker_miss(job_id, worker_id, org_id, lease_id, allowed_queues)
-                .await;
-        }
-
-        // Same recompute as `complete_with_worker_and_org`: do not force TRUE
-        // from `parent_job_id` when other `job_dependencies` are still unmet.
-        let update_result = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET
-                dependencies_met = recomputed.met,
-                updated_at = NOW()
-            FROM (
-                SELECT id, check_job_dependencies_met(id) AS met
-                FROM jobs
-                WHERE parent_job_id = $1
-                  AND organization_id = $2
-                  AND status IN ('pending', 'scheduled')
-            ) recomputed
-            WHERE jobs.id = recomputed.id
-              AND jobs.parent_job_id = $1
-              AND jobs.organization_id = $2
-              AND jobs.status IN ('pending', 'scheduled')
-              AND jobs.dependencies_met IS DISTINCT FROM recomputed.met
-              AND NOT EXISTS (
-                  SELECT 1 FROM jobs parent
-                  WHERE parent.id = jobs.parent_job_id
-                    AND parent.organization_id = $2
-                    AND parent.status NOT IN ('completed')
-              )
-            "#,
-        )
-        .bind(job_id)
-        .bind(org_id)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-
-        if update_result.rows_affected() > 0 {
-            info!(
-                parent_job_id = %job_id,
-                unblocked_children = update_result.rows_affected(),
-                "Unblocked child jobs after parent completion"
+    /// Fail a job for the worker that holds `lease`: rescheduled with a backoff,
+    /// or moved to the dead-letter queue (see [`settle::fail`]).
+    #[instrument(
+        name = "queue.fail_leased",
+        skip(self, lease, error),
+        fields(job_id = %lease.job_id, worker_id = %lease.worker_id, org_id = %lease.org_id)
+    )]
+    pub async fn fail_leased(
+        &self,
+        lease: HeldLease<'_>,
+        error: &str,
+    ) -> Result<Settled<settle::FailedJob>, sqlx::Error> {
+        let settled = settle::fail_in(&self.db, lease, error, true).await?;
+        if let Settled::Done(failed) = &settled {
+            record_failure(&self.db, lease.job_id, failed, error, None).await;
+            warn!(
+                job_id = %lease.job_id,
+                organization_id = %lease.org_id,
+                retry_count = failed.retry_count,
+                status = %failed.status,
+                "Job failed by worker"
             );
         }
-
-        self.record_history(job_id, "completed", serde_json::json!({}))
-            .await?;
-        info!(job_id = %job_id, "Job completed by worker");
-        Ok(WorkerOpOutcome::Ok)
+        Ok(settled)
     }
 
-    /// Classify why a worker-scoped UPDATE affected zero rows.
-    ///
-    /// Called after complete/fail/renew_lease when `rows_affected == 0`,
-    /// so handlers can return `LEASE_EXPIRED` (409) vs `NOT_FOUND` (404).
-    /// When the caller presented a `lease_id` fencing token that no longer
-    /// matches the job's current lease, the caller's lease was superseded —
-    /// that is `LeaseExpired`, not `NotOwned`.
-    async fn classify_worker_miss(
-        &self,
-        job_id: &str,
-        worker_id: &str,
-        org_id: &str,
-        lease_id: Option<&str>,
-        allowed_queues: Option<&[String]>,
-    ) -> Result<WorkerOpOutcome> {
-        let row: Option<(String, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
-            r#"
-            SELECT status, lease_expires_at, lease_id
-            FROM jobs
-            WHERE id = $1
-              AND organization_id = $2
-              AND assigned_worker_id = $3
-              AND queue_in_key_scope(queue_name, $4::TEXT[])
-            "#,
-        )
-        .bind(job_id)
-        .bind(org_id)
-        .bind(worker_id)
-        .bind(allowed_queues)
-        .fetch_optional(&*self.db)
-        .await?;
-
-        match row {
-            Some((status, lease, current_lease_id)) if status == "processing" => {
-                let expired = lease.map(|t| t <= Utc::now()).unwrap_or(true);
-                let fenced_out = current_lease_id.as_deref() != lease_id;
-                if expired {
-                    Ok(WorkerOpOutcome::LeaseExpired)
-                } else if fenced_out {
-                    Ok(WorkerOpOutcome::LeaseMismatch)
-                } else {
-                    // Row exists, is processing, lease still valid — but the
-                    // UPDATE missed. This is only reachable via a benign race
-                    // (row updated between UPDATE and SELECT). Treat as
-                    // NotOwned so the caller retries or gives up gracefully.
-                    Ok(WorkerOpOutcome::NotOwned)
-                }
-            }
-            // Requeued after its lease ran out: the worker lost the job.
-            Some((status, _, _)) if status == "pending" || status == "scheduled" => {
-                Ok(WorkerOpOutcome::LeaseExpired)
-            }
-            // Already completed, failed, dead-lettered or cancelled — e.g. a
-            // duplicate `complete`. Say so instead of pretending the job is gone.
-            Some((status, _, _)) => Ok(WorkerOpOutcome::AlreadyFinished(status)),
-            None => Ok(WorkerOpOutcome::NotOwned),
-        }
-    }
-
-    /// Fail a job on behalf of an authenticated worker, distinguishing
-    /// "not owned" from "lease expired".
-    ///
-    /// This is the preferred entry point for REST/gRPC handlers. It folds
-    /// the previous REST TOCTOU pre-check into a single atomic UPDATE that
-    /// requires `assigned_worker_id = $worker AND lease_expires_at > NOW()`,
-    /// then classifies zero-row updates via
-    /// [`Self::classify_worker_miss`].
-    ///
-    /// When the update succeeds the job is either rescheduled with
-    /// exponential backoff + jitter (seconds, capped at 60s) or moved to
-    /// dead-letter along with a DLQ row. Returns the resulting status and a
-    /// `will_retry` flag so callers can emit the correct realtime event.
-    #[instrument(
-        name = "queue.fail_by_worker",
-        skip(self),
-        fields(job_id = %job_id, worker_id = %worker_id, org_id = %org_id)
-    )]
+    /// [`Self::fail_leased`], reduced to its outcome.
     pub async fn fail_by_worker(
         &self,
         job_id: &str,
@@ -983,216 +892,23 @@ impl QueueManager {
         allowed_queues: Option<&[String]>,
         error: &str,
     ) -> Result<FailByWorkerOutcome> {
-        // Load current retry_count under (worker, org, processing, lease>now).
-        // This is a snapshot for the reschedule/DLQ decision; the follow-up
-        // UPDATE below repeats the same predicate so no state can change
-        // between check and write without one of them failing atomically.
-        let row: Option<(i32, i32)> = sqlx::query_as(
-            r#"
-            SELECT retry_count, max_retries
-            FROM jobs
-            WHERE id = $1
-              AND organization_id = $2
-              AND assigned_worker_id = $3
-              AND status = 'processing'
-              AND lease_expires_at IS NOT NULL
-              AND lease_expires_at > NOW()
-              AND lease_id = $4
-              AND queue_in_key_scope(queue_name, $5::TEXT[])
-            "#,
-        )
-        .bind(job_id)
-        .bind(org_id)
-        .bind(worker_id)
-        .bind(lease_id)
-        .bind(allowed_queues)
-        .fetch_optional(&*self.db)
-        .await?;
-
-        let Some((retry_count, max_retries)) = row else {
-            return Ok(FailByWorkerOutcome {
-                outcome: self
-                    .classify_worker_miss(job_id, worker_id, org_id, lease_id, allowed_queues)
-                    .await?,
-                will_retry: false,
-                new_status: None,
-            });
+        let lease = HeldLease {
+            job_id,
+            worker_id,
+            org_id,
+            lease_id,
+            queues: allowed_queues,
         };
-
-        if retry_count < max_retries {
-            // Same seconds-with-jitter backoff as `Self::fail`, but wrapped
-            // into the atomic UPDATE (folds the REST pre-check TOCTOU).
-            let backoff_exp = retry_count.clamp(0, 6) as u32;
-            let base_backoff_seconds = 2_i64.pow(backoff_exp).min(60);
-            let jitter_ms: i64 = (rand::random::<u16>() % 500) as i64;
-            let next_run = Utc::now()
-                + Duration::seconds(base_backoff_seconds)
-                + Duration::milliseconds(jitter_ms);
-
-            let updated = sqlx::query(
-                r#"
-                UPDATE jobs
-                SET
-                    -- A future scheduled_at is `scheduled`, same as create.
-                    -- `pending` made list and stats skip the retry until the
-                    -- backoff elapsed, while claim already waited on scheduled_at.
-                    status = 'scheduled',
-                    retry_count = $1,
-                    scheduled_at = $2,
-                    last_error = $3,
-                    assigned_worker_id = NULL,
-                    lease_id = NULL,
-                    lease_expires_at = NULL,
-                    updated_at = NOW()
-                WHERE id = $4
-                  AND organization_id = $5
-                  AND assigned_worker_id = $6
-                  AND status = 'processing'
-                  AND lease_expires_at IS NOT NULL
-                  AND lease_expires_at > NOW()
-                  AND lease_id = $7
-                  AND queue_in_key_scope(queue_name, $8::TEXT[])
-                "#,
-            )
-            .bind(retry_count + 1)
-            .bind(next_run)
-            .bind(error)
-            .bind(job_id)
-            .bind(org_id)
-            .bind(worker_id)
-            .bind(lease_id)
-            .bind(allowed_queues)
-            .execute(&*self.db)
-            .await?;
-
-            if updated.rows_affected() == 0 {
-                return Ok(FailByWorkerOutcome {
-                    outcome: self
-                        .classify_worker_miss(job_id, worker_id, org_id, lease_id, allowed_queues)
-                        .await?,
-                    will_retry: false,
-                    new_status: None,
-                });
-            }
-
-            self.record_history(
-                job_id,
-                "retry_scheduled",
-                serde_json::json!({
-                    "error": error,
-                    "retry_count": retry_count + 1,
-                    "next_run": next_run.to_rfc3339(),
-                    "organization_id": org_id
-                }),
-            )
-            .await?;
-
-            warn!(
-                job_id = %job_id,
-                organization_id = %org_id,
-                attempt = retry_count + 1,
-                next_run = %next_run,
-                "Job will retry"
-            );
-
-            Ok(FailByWorkerOutcome {
-                outcome: WorkerOpOutcome::Ok,
-                will_retry: true,
-                new_status: Some("scheduled".to_string()),
-            })
-        } else {
-            // Status change and audit row are ONE statement: a crash between two
-            // separate statements used to leave the job `deadletter` with no
-            // `dead_letter_queue` row, and that table is the only place holding
-            // `original_payload`/`error_details` after retention deletes the job.
-            // The data-modifying CTE makes the pair atomic without a transaction.
-            let updated = sqlx::query(
-                r#"
-                WITH deadlettered AS (
-                    UPDATE jobs
-                    SET
-                        status = 'deadletter',
-                        last_error = $1,
-                        assigned_worker_id = NULL,
-                        lease_id = NULL,
-                        -- Terminal rows carry no lease. Leaving a stale
-                        -- `lease_expires_at` behind made the column mean
-                        -- something different for dead-lettered jobs than for
-                        -- every other status.
-                        lease_expires_at = NULL,
-                        updated_at = NOW()
-                    WHERE id = $2
-                      AND organization_id = $3
-                      AND assigned_worker_id = $4
-                      AND status = 'processing'
-                      AND lease_expires_at IS NOT NULL
-                      AND lease_expires_at > NOW()
-                      AND lease_id = $5
-                      AND queue_in_key_scope(queue_name, $6::TEXT[])
-                    RETURNING id, organization_id, queue_name, payload
-                )
-                INSERT INTO dead_letter_queue (
-                    id, job_id, organization_id, queue_name, reason,
-                    original_payload, error_details, created_at
-                )
-                SELECT
-                    gen_random_uuid()::TEXT,
-                    d.id,
-                    d.organization_id,
-                    d.queue_name,
-                    $1,
-                    d.payload,
-                    $7::JSONB,
-                    NOW()
-                FROM deadlettered d
-                "#,
-            )
-            .bind(error)
-            .bind(job_id)
-            .bind(org_id)
-            .bind(worker_id)
-            .bind(lease_id)
-            .bind(allowed_queues)
-            .bind(serde_json::json!({"final_error": error, "total_retries": retry_count}))
-            .execute(&*self.db)
-            .await?;
-
-            // rows_affected is the INSERT's row count, which equals the number of
-            // rows the inner UPDATE matched — zero means the job was not ours.
-            if updated.rows_affected() == 0 {
-                return Ok(FailByWorkerOutcome {
-                    outcome: self
-                        .classify_worker_miss(job_id, worker_id, org_id, lease_id, allowed_queues)
-                        .await?,
-                    will_retry: false,
-                    new_status: None,
-                });
-            }
-
-            self.record_history(
-                job_id,
-                "deadlettered",
-                serde_json::json!({
-                    "error": error,
-                    "total_retries": retry_count,
-                    "organization_id": org_id
-                }),
-            )
-            .await?;
-
-            warn!(
-                job_id = %job_id,
-                organization_id = %org_id,
-                total_retries = retry_count,
-                "Job moved to dead-letter queue"
-            );
-
-            Ok(FailByWorkerOutcome {
-                outcome: WorkerOpOutcome::Ok,
-                will_retry: false,
-                new_status: Some("deadletter".to_string()),
-            })
-        }
+        let settled = self.fail_leased(lease, error).await?;
+        let failed = match &settled {
+            Settled::Done(failed) => Some(failed),
+            Settled::Missed(_) => None,
+        };
+        Ok(FailByWorkerOutcome {
+            outcome: settled.outcome(),
+            will_retry: failed.is_some_and(|f| f.will_retry()),
+            new_status: failed.map(|f| f.status.clone()),
+        })
     }
 
     /// Mark a job as failed with retry logic
@@ -1362,7 +1078,7 @@ impl QueueManager {
         lease_id: Option<&str>,
         allowed_queues: Option<&[String]>,
         lease_duration_secs: i64,
-    ) -> Result<WorkerOpOutcome> {
+    ) -> Result<WorkerOpOutcome, sqlx::Error> {
         self.renew_lease_for(
             job_id,
             worker_id,
@@ -1392,59 +1108,20 @@ impl QueueManager {
         allowed_queues: Option<&[String]>,
         requested: Option<i64>,
         default_secs: i64,
-    ) -> Result<WorkerOpOutcome> {
+    ) -> Result<WorkerOpOutcome, sqlx::Error> {
         let requested = requested.map(|secs| secs.clamp(1, i32::MAX as i64) as i32);
         let default_secs = default_secs.clamp(1, i32::MAX as i64) as i32;
 
-        let result = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET lease_expires_at = NOW() + make_interval(
-                    secs => COALESCE($1::INT, lease_duration_secs, $7::INT)
-                ),
-                lease_duration_secs = COALESCE($1::INT, lease_duration_secs),
-                updated_at = NOW()
-            WHERE id = $2
-              AND assigned_worker_id = $3
-              AND organization_id = $4
-              AND status = 'processing'
-              AND lease_expires_at IS NOT NULL
-              AND lease_expires_at > NOW()
-              AND lease_id = $5
-              AND queue_in_key_scope(queue_name, $6::TEXT[])
-            "#,
-        )
-        .bind(requested)
-        .bind(job_id)
-        .bind(worker_id)
-        .bind(organization_id)
-        .bind(lease_id)
-        .bind(allowed_queues)
-        .bind(default_secs)
-        .execute(&*self.db)
-        .await?;
-
-        if result.rows_affected() > 0 {
-            // A job heartbeat proves the worker is alive too. Without this a
-            // worker busy in one long job (and not sending worker heartbeats)
-            // was marked offline by the stale-worker sweep. Best effort: the
-            // lease renewal above is what matters.
-            if let Err(e) = sqlx::query(
-                "UPDATE workers SET last_heartbeat = NOW() \
-                 WHERE id = $1 AND organization_id = $2 AND status IN ('healthy', 'degraded')",
-            )
-            .bind(worker_id)
-            .bind(organization_id)
-            .execute(&*self.db)
-            .await
-            {
-                tracing::debug!(error = %e, worker_id, "Could not refresh worker heartbeat");
-            }
-            Ok(WorkerOpOutcome::Ok)
-        } else {
-            self.classify_worker_miss(job_id, worker_id, organization_id, lease_id, allowed_queues)
-                .await
-        }
+        let lease = HeldLease {
+            job_id,
+            worker_id,
+            org_id: organization_id,
+            lease_id,
+            queues: allowed_queues,
+        };
+        Ok(settle::renew_in(&self.db, lease, requested, default_secs)
+            .await?
+            .outcome())
     }
 
     /// Recover expired leases (run periodically)

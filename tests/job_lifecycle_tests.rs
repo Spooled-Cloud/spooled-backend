@@ -1,0 +1,733 @@
+#![cfg(feature = "docker-tests")]
+//! The life of one job over REST and gRPC: lease, settle, retry, expiry, the
+//! caps on the way back into the queue, and the clock that decides about them.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use prost::Message;
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use tonic::{Code, Streaming};
+use tower::ServiceExt;
+
+use spooled_backend::api::{router, AppState};
+use spooled_backend::config::Settings;
+use spooled_backend::db::Database;
+use spooled_backend::grpc::proto::process_request::Request as Op;
+use spooled_backend::grpc::proto::process_response::Response as Answer;
+use spooled_backend::grpc::proto::queue_service_server::QueueService;
+use spooled_backend::grpc::proto::{
+    CompleteRequest, DequeueRequest, EnqueueRequest, FailRequest, ProcessRequest, ProcessResponse,
+    RenewLeaseRequest, StreamJobsRequest,
+};
+use spooled_backend::grpc::services::QueueServiceImpl;
+use spooled_backend::observability::Metrics;
+use spooled_backend::outgoing_webhooks::service::OutgoingWebhookService;
+use spooled_backend::scheduler::Scheduler;
+
+use common::TestDatabase;
+
+const WORKER: &str = "worker-a";
+const LEASE: &str = "lease-a";
+
+struct Tenant {
+    org_id: String,
+    key: String,
+}
+
+async fn seed_tenant(pool: &PgPool, limits: Value) -> Tenant {
+    let org_id = uuid::Uuid::new_v4().to_string();
+    let slug = format!("life-{}", &org_id[..8]);
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug, plan_tier, billing_email, billing_email_verified_at, settings, custom_limits, created_at, updated_at) \
+         VALUES ($1, $2, $2, 'starter', $3, NOW(), '{\"webhook_token\": \"hook-token\"}'::JSONB, $4, NOW(), NOW())",
+    )
+    .bind(&org_id)
+    .bind(&slug)
+    .bind(format!("{slug}@example.com"))
+    .bind(limits)
+    .execute(pool)
+    .await
+    .expect("seed org");
+    let key = seed_key(pool, &org_id, &[]).await;
+    Tenant { org_id, key }
+}
+
+async fn seed_key(pool: &PgPool, org_id: &str, queues: &[&str]) -> String {
+    let key = format!("sp_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO api_keys (id, organization_id, key_hash, key_prefix, lookup_hash, name, queues, is_active, created_at) \
+         VALUES ($1, $2, $3, $4, $5, 'life', $6, TRUE, NOW())",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(org_id)
+    .bind(bcrypt::hash(&key, 4).expect("hash key"))
+    .bind(key.chars().take(8).collect::<String>())
+    .bind(spooled_backend::models::api_key_lookup_hash(&key))
+    .bind(queues.iter().map(|q| q.to_string()).collect::<Vec<_>>())
+    .execute(pool)
+    .await
+    .expect("seed key");
+    key
+}
+
+fn app_on(pool: Arc<PgPool>) -> Router {
+    router(AppState::new(
+        Database::from_pool(pool),
+        None,
+        Metrics::new(),
+        Settings::load_for_testing(),
+    ))
+}
+
+fn app(db: &TestDatabase) -> Router {
+    app_on(Arc::clone(&db.pool))
+}
+
+fn scheduler(db: &TestDatabase) -> Scheduler {
+    Scheduler::new(
+        Arc::clone(&db.pool),
+        None,
+        Arc::new(Metrics::new()),
+        Arc::new(OutgoingWebhookService::new((*db.pool).clone(), 1, 4)),
+    )
+}
+
+/// More connections than the shared test pool has, with session `options`.
+async fn own_pool(db: &TestDatabase, connections: u32, options: &[(&str, &str)]) -> Arc<PgPool> {
+    let connect = (*db.pool.connect_options())
+        .clone()
+        .options(options.iter().copied());
+    Arc::new(
+        PgPoolOptions::new()
+            .max_connections(connections)
+            .acquire_timeout(Duration::from_secs(60))
+            .connect_with(connect)
+            .await
+            .expect("own pool"),
+    )
+}
+
+/// The database clock moved by `offset`, for the sessions of the pool only.
+async fn shifted_clock(db: &TestDatabase, offset: &str) -> Arc<PgPool> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA shifted; \
+         CREATE FUNCTION shifted.now() RETURNS TIMESTAMPTZ LANGUAGE sql STABLE \
+         AS $$ SELECT pg_catalog.now() + INTERVAL '{offset}' $$;"
+    )))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    own_pool(db, 5, &[("search_path", "shifted,pg_catalog,public")]).await
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let req = match body {
+        Some(b) => req
+            .header("Content-Type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap(),
+        None => req.body(Body::empty()).unwrap(),
+    };
+    let res = app.clone().oneshot(req).await.expect("request");
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
+    };
+    (status, json)
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let auth = format!("Bearer {key}");
+    send(app, method, uri, &[("Authorization", &auth)], body).await
+}
+
+async fn post(app: &Router, uri: &str, key: &str, body: Value) -> (StatusCode, Value) {
+    call(app, "POST", uri, key, Some(body)).await
+}
+
+/// A job row; a `processing` one is held by `worker-a` under `lease-a`.
+async fn insert_job(pool: &PgPool, org_id: &str, queue: &str, status: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    insert_job_as(pool, org_id, &id, queue, status, None).await;
+    id
+}
+
+async fn insert_job_as(
+    pool: &PgPool,
+    org_id: &str,
+    id: &str,
+    queue: &str,
+    status: &str,
+    workflow: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO jobs (id, organization_id, queue_name, payload, status, workflow_id, max_retries, \
+                           assigned_worker_id, lease_id, lease_expires_at, lease_duration_secs, started_at, \
+                           last_error, created_at, updated_at) \
+         VALUES ($1, $2, $3, '{}'::JSONB, $4, $5, 3, \
+                 CASE WHEN $4 = 'processing' THEN $6 END, \
+                 CASE WHEN $4 = 'processing' THEN $7 END, \
+                 CASE WHEN $4 = 'processing' THEN NOW() + INTERVAL '10 minutes' END, \
+                 CASE WHEN $4 = 'processing' THEN 600 END, \
+                 CASE WHEN $4 IN ('processing', 'deadletter') THEN NOW() - INTERVAL '1 minute' END, \
+                 CASE WHEN $4 = 'deadletter' THEN 'boom' END, \
+                 NOW() - INTERVAL '2 minutes', NOW())",
+    )
+    .bind(id)
+    .bind(org_id)
+    .bind(queue)
+    .bind(status)
+    .bind(workflow)
+    .bind(WORKER)
+    .bind(LEASE)
+    .execute(pool)
+    .await
+    .expect("seed job");
+}
+
+async fn insert_workflow(pool: &PgPool, org_id: &str, status: &str, total: i32) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO workflows (id, organization_id, name, status, total_jobs, created_at, started_at) \
+         VALUES ($1, $2, 'flow', $3, $4, NOW(), NOW())",
+    )
+    .bind(&id)
+    .bind(org_id)
+    .bind(status)
+    .bind(total)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// `child` waits for `parent`.
+async fn depend(pool: &PgPool, child: &str, parent: &str) {
+    sqlx::query("INSERT INTO job_dependencies (job_id, depends_on_job_id) VALUES ($1, $2)")
+        .bind(child)
+        .bind(parent)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET dependencies_met = FALSE WHERE id = $1")
+        .bind(child)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn exec(pool: &PgPool, sql: &'static str, id: &str) {
+    sqlx::query(sql).bind(id).execute(pool).await.expect(sql);
+}
+
+async fn status_of(pool: &PgPool, id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT status FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+async fn text_of(pool: &PgPool, sql: &'static str, id: &str) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
+}
+
+async fn count(pool: &PgPool, sql: &'static str, id: &str) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+const ACTIVE: &str = "SELECT COUNT(*) FROM jobs WHERE organization_id = $1 \
+                      AND status IN ('pending', 'scheduled', 'processing')";
+
+async fn events_of(pool: &PgPool, job_id: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT event_type FROM job_history WHERE job_id = $1 ORDER BY created_at")
+        .bind(job_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Wait until a session of this test database waits for a lock, or `task` ended.
+async fn blocked_or_done<T>(pool: &PgPool, task: &tokio::task::JoinHandle<T>) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 || task.is_finished() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the request neither waited for the lock nor finished");
+}
+
+// ---- gRPC ----
+
+fn grpc_on(pool: Arc<PgPool>) -> QueueServiceImpl {
+    QueueServiceImpl::new(
+        Arc::clone(&pool),
+        Arc::new(Metrics::new()),
+        None,
+        Arc::new(OutgoingWebhookService::new((*pool).clone(), 1, 4)),
+        spooled_backend::config::QueueSettings {
+            default_max_retries: 3,
+            default_timeout_secs: 300,
+            max_payload_size_bytes: 1024 * 1024,
+        },
+        false,
+        spooled_backend::config::WorkerSettings {
+            heartbeat_interval_secs: 10,
+            lease_duration_secs: 30,
+            grpc_default_lease_duration_secs: 300,
+            max_concurrency: 10,
+            fallback_poll_interval_secs: 5,
+        },
+    )
+}
+
+fn grpc<T>(key: &str, body: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(body);
+    request
+        .metadata_mut()
+        .insert("x-api-key", key.parse().unwrap());
+    request
+}
+
+/// One ProcessJobs operation and its answer.
+async fn process(service: &QueueServiceImpl, key: &str, op: Op) -> Answer {
+    let body = ProcessRequest { request: Some(op) }.encode_to_vec();
+    let mut bytes = vec![0u8];
+    bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&body);
+    let mut codec = tonic_prost::ProstCodec::<ProcessResponse, ProcessRequest>::default();
+    let streaming = Streaming::new_request(
+        tonic::codec::Codec::decoder(&mut codec),
+        Body::from(bytes),
+        None,
+        Some(4 * 1024 * 1024),
+    );
+    let stream = service
+        .process_jobs(grpc(key, streaming))
+        .await
+        .expect("process_jobs")
+        .into_inner();
+    let mut answers = tokio::time::timeout(Duration::from_secs(60), stream.collect::<Vec<_>>())
+        .await
+        .expect("the ProcessJobs stream ends");
+    assert_eq!(answers.len(), 1);
+    answers
+        .remove(0)
+        .expect("in-band answer")
+        .response
+        .expect("a response")
+}
+
+fn error_code(answer: Answer) -> String {
+    match answer {
+        Answer::Error(e) => e.code,
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+fn complete_req(job: &str, lease: &str) -> CompleteRequest {
+    CompleteRequest {
+        job_id: job.to_string(),
+        worker_id: WORKER.to_string(),
+        lease_id: lease.to_string(),
+        ..Default::default()
+    }
+}
+
+fn fail_req(job: &str, lease: &str, error: &str) -> FailRequest {
+    FailRequest {
+        job_id: job.to_string(),
+        worker_id: WORKER.to_string(),
+        lease_id: lease.to_string(),
+        error: error.to_string(),
+        ..Default::default()
+    }
+}
+
+fn renew_req(job: &str, lease: &str, secs: i32) -> RenewLeaseRequest {
+    RenewLeaseRequest {
+        job_id: job.to_string(),
+        worker_id: WORKER.to_string(),
+        lease_id: lease.to_string(),
+        extension_secs: secs,
+    }
+}
+
+fn dequeue_req(queue: &str, batch: i32) -> DequeueRequest {
+    DequeueRequest {
+        queue_name: queue.to_string(),
+        worker_id: WORKER.to_string(),
+        lease_duration_secs: 60,
+        batch_size: batch,
+    }
+}
+
+fn text_struct(key: &str, text: &str) -> prost_types::Struct {
+    prost_types::Struct {
+        fields: [(
+            key.to_string(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StringValue(text.to_string())),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    }
+}
+
+// ---- outgoing webhooks ----
+
+type Received = Arc<Mutex<Vec<Value>>>;
+
+/// A receiver, registered for `events` of the organization.
+async fn receive(pool: &PgPool, org_id: &str, events: &[&str]) -> Received {
+    let received = Received::default();
+    let shared = received.clone();
+    let app = Router::new().fallback(move |body: String| {
+        let shared = shared.clone();
+        async move {
+            shared
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&body).unwrap());
+            StatusCode::OK
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    sqlx::query(
+        "INSERT INTO outgoing_webhooks (organization_id, name, url, events) VALUES ($1, 'life', $2, $3)",
+    )
+    .bind(org_id)
+    .bind(url)
+    .bind(events.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+    .execute(pool)
+    .await
+    .unwrap();
+    received
+}
+
+/// The `data` of the first delivery, waiting for it.
+async fn delivered(received: &Received) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Some(body) = received.lock().unwrap().first() {
+            return body["data"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no webhook delivery arrived");
+}
+
+// ---- a lost lease ----
+
+/// What can have happened to a job after `worker-a` lost its lease.
+const AFTER_THE_LOSS: [&str; 4] = ["expired", "requeued", "claimed by another", "finished"];
+
+async fn lose_the_lease(db: &TestDatabase, org_id: &str, state: &str) -> String {
+    let id = insert_job(db.pool(), org_id, "lost", "processing").await;
+    exec(
+        db.pool(),
+        "UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
+        &id,
+    )
+    .await;
+    if state != "expired" {
+        scheduler(db).recover_expired_leases().await.unwrap();
+        assert_eq!(status_of(db.pool(), &id).await.unwrap(), "pending");
+    }
+    if state == "claimed by another" || state == "finished" {
+        exec(
+            db.pool(),
+            "UPDATE jobs SET status = 'processing', assigned_worker_id = 'worker-b', lease_id = 'lease-b', \
+                    lease_expires_at = NOW() + INTERVAL '10 minutes' WHERE id = $1",
+            &id,
+        )
+        .await;
+    }
+    if state == "finished" {
+        exec(
+            db.pool(),
+            "UPDATE jobs SET status = 'completed', completed_at = NOW() WHERE id = $1",
+            &id,
+        )
+        .await;
+    }
+    id
+}
+
+/// A worker that lost its job hears `409 LEASE_EXPIRED`, the only answer the
+/// installed clients stop a handler on, whatever became of the job since.
+#[tokio::test]
+async fn a_lost_lease_is_a_409_over_rest() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let app = app(&db);
+    for state in AFTER_THE_LOSS {
+        let id = lose_the_lease(&db, &t.org_id, state).await;
+        for (op, extra) in [
+            ("heartbeat", json!({})),
+            ("complete", json!({"result": {"ok": true}})),
+            ("fail", json!({"error": "late"})),
+        ] {
+            let mut body = json!({"worker_id": WORKER, "lease_id": LEASE});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let (status, answer) =
+                post(&app, &format!("/api/v1/jobs/{id}/{op}"), &t.key, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{state}, {op}: {answer}");
+            assert_eq!(answer["code"], "LEASE_EXPIRED", "{state}, {op}: {answer}");
+        }
+        let ran_late = count(
+            db.pool(),
+            "SELECT COUNT(*) FROM jobs WHERE id = $1 AND (last_error = 'late' OR result IS NOT NULL)",
+            &id,
+        )
+        .await;
+        assert_eq!(ran_late, 0, "{state}: a stale worker wrote to the job");
+    }
+}
+
+/// A job the last lease expiry dead-lettered answers the same way.
+#[tokio::test]
+async fn a_lease_lost_to_the_dead_letter_queue_is_a_409() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let id = insert_job(db.pool(), &t.org_id, "lost", "processing").await;
+    exec(
+        db.pool(),
+        "UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second', retry_count = 3 WHERE id = $1",
+        &id,
+    )
+    .await;
+    scheduler(&db).recover_expired_leases().await.unwrap();
+    assert_eq!(status_of(db.pool(), &id).await.unwrap(), "deadletter");
+    let (status, answer) = post(
+        &app(&db),
+        &format!("/api/v1/jobs/{id}/complete"),
+        &t.key,
+        json!({"worker_id": WORKER, "lease_id": LEASE}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["code"], "LEASE_EXPIRED", "{answer}");
+}
+
+/// What is not a lost lease keeps its own answer.
+#[tokio::test]
+async fn unknown_foreign_and_finished_jobs_keep_their_answers() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let other = seed_tenant(db.pool(), json!({})).await;
+    let scoped = seed_key(db.pool(), &t.org_id, &["elsewhere"]).await;
+    let app = app(&db);
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    let body = json!({"worker_id": WORKER, "lease_id": LEASE});
+    let complete = format!("/api/v1/jobs/{id}/complete");
+
+    let (status, answer) = post(&app, "/api/v1/jobs/nope/complete", &t.key, body.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    let (status, answer) = post(&app, &complete, &other.key, body.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "other tenant: {answer}");
+    let (status, answer) = post(&app, &complete, &scoped, body.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "other queue: {answer}");
+
+    let (status, answer) = post(&app, &complete, &t.key, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // The repeat of an ack whose answer was lost: the lease is still this one.
+    let (status, answer) = post(&app, &complete, &t.key, body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["code"], "CONFLICT", "{answer}");
+    assert_eq!(answer["message"], "Job is already completed", "{answer}");
+}
+
+#[tokio::test]
+async fn a_lost_lease_is_a_failed_precondition_over_grpc() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let svc = grpc_on(Arc::clone(&db.pool));
+    let known = [
+        "Lease expired",
+        "lease_id does not match the job's current lease; this worker no longer holds it",
+    ];
+    for state in AFTER_THE_LOSS {
+        let id = lose_the_lease(&db, &t.org_id, state).await;
+        let answers = [
+            (
+                "renew",
+                svc.renew_lease(grpc(&t.key, renew_req(&id, LEASE, 30)))
+                    .await
+                    .err(),
+            ),
+            (
+                "complete",
+                svc.complete(grpc(&t.key, complete_req(&id, LEASE)))
+                    .await
+                    .err(),
+            ),
+            (
+                "fail",
+                svc.fail(grpc(&t.key, fail_req(&id, LEASE, "late")))
+                    .await
+                    .err(),
+            ),
+        ];
+        for (op, status) in answers {
+            let status = status.expect("a stale lease is refused");
+            assert_eq!(
+                status.code(),
+                Code::FailedPrecondition,
+                "{state}, {op}: {status}"
+            );
+            // The clients recognise the loss by these exact texts.
+            assert!(known.contains(&status.message()), "{state}, {op}: {status}");
+        }
+        for (op, answer) in [
+            (
+                "renew",
+                process(&svc, &t.key, Op::RenewLease(renew_req(&id, LEASE, 30))).await,
+            ),
+            (
+                "complete",
+                process(&svc, &t.key, Op::Complete(complete_req(&id, LEASE))).await,
+            ),
+            (
+                "fail",
+                process(&svc, &t.key, Op::Fail(fail_req(&id, LEASE, "late"))).await,
+            ),
+        ] {
+            assert_eq!(
+                error_code(answer),
+                "LEASE_EXPIRED",
+                "{state}, {op} in ProcessJobs"
+            );
+        }
+    }
+    let status = svc
+        .complete(grpc(&t.key, complete_req("nope", LEASE)))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    let answer = process(&svc, &t.key, Op::Complete(complete_req("nope", LEASE))).await;
+    assert_eq!(error_code(answer), "NOT_FOUND");
+}
+
+const LEASE_LEFT: &str =
+    "SELECT ROUND(EXTRACT(EPOCH FROM (lease_expires_at - NOW())))::BIGINT FROM jobs WHERE id = $1";
+
+/// A renewal that names no length keeps the length of the lease.
+#[tokio::test]
+async fn a_grpc_renewal_without_a_length_keeps_the_granted_one() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let svc = grpc_on(Arc::clone(&db.pool));
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+
+    svc.renew_lease(grpc(&t.key, renew_req(&id, LEASE, 0)))
+        .await
+        .unwrap();
+    assert!(
+        count(db.pool(), LEASE_LEFT, &id).await > 590,
+        "600 s were granted"
+    );
+    let answer = process(&svc, &t.key, Op::RenewLease(renew_req(&id, LEASE, 0))).await;
+    assert!(matches!(answer, Answer::RenewLease(_)), "{answer:?}");
+    assert!(
+        count(db.pool(), LEASE_LEFT, &id).await > 590,
+        "600 s were granted"
+    );
+
+    svc.renew_lease(grpc(&t.key, renew_req(&id, LEASE, 60)))
+        .await
+        .unwrap();
+    let left = count(db.pool(), LEASE_LEFT, &id).await;
+    assert!(
+        (50..=60).contains(&left),
+        "an explicit length counts: {left}"
+    );
+    svc.renew_lease(grpc(&t.key, renew_req(&id, LEASE, 0)))
+        .await
+        .unwrap();
+    let left = count(db.pool(), LEASE_LEFT, &id).await;
+    assert!((50..=60).contains(&left), "and is the new length: {left}");
+}
+
+/// A worker busy in one long job proves over gRPC too that it is alive.
+#[tokio::test]
+async fn a_grpc_renewal_refreshes_the_worker() {
+    let db = TestDatabase::new().await;
+    let t = seed_tenant(db.pool(), json!({})).await;
+    let svc = grpc_on(Arc::clone(&db.pool));
+    let id = insert_job(db.pool(), &t.org_id, "q", "processing").await;
+    let silent = "UPDATE workers SET last_heartbeat = NOW() - INTERVAL '100 seconds' WHERE organization_id = $1";
+    let age = "SELECT EXTRACT(EPOCH FROM (NOW() - last_heartbeat))::BIGINT FROM workers WHERE organization_id = $1";
+    let (status, body) = post(
+        &app(&db),
+        "/api/v1/workers/register",
+        &t.key,
+        json!({"worker_id": WORKER, "queue_name": "q", "hostname": "h"}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+
+    exec(db.pool(), silent, &t.org_id).await;
+    svc.renew_lease(grpc(&t.key, renew_req(&id, LEASE, 0)))
+        .await
+        .unwrap();
+    assert!(count(db.pool(), age, &t.org_id).await < 50, "RenewLease");
+    exec(db.pool(), silent, &t.org_id).await;
+    process(&svc, &t.key, Op::RenewLease(renew_req(&id, LEASE, 0))).await;
+    assert!(count(db.pool(), age, &t.org_id).await < 50, "ProcessJobs");
+}
