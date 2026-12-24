@@ -9,6 +9,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+---
+
+## [0.1.132] - 2026-12-24
+
+Library updates only. No API change, no migration.
+
 ### Security
 
 - **Updated libraries with published security advisories.** `lettre` 0.11.23 to 0.11.26, the library that sends mail when `EMAIL_PROVIDER=smtp` (SMTP command and header injection, messages for a quoted
