@@ -9,6 +9,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.138] - 2026-12-25
+
+### Changed
+
+- **A first payment by bank debit that fails ends the purchase at once.** A customer who had a subscription before gets the plan before the debit arrives, and kept it after the debit had failed for as long as Stripe tried again. Now
+  the subscription is cancelled on `checkout.session.async_payment_failed`, and the organization is back on the free plan. One that is on another subscription, or on a plan an operator set, keeps that. Whoever has paid in another way
+  since keeps everything: Stripe is asked before anything is cancelled. Failed renewals are treated as before. The Stripe endpoint has to send that event; see "Billing Webhook Security" in the operations guide.
+
 ## [0.1.137] - 2026-12-25
 
 ### Changed

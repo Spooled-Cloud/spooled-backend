@@ -735,3 +735,236 @@ async fn a_debit_that_settles_late_replaces_only_an_older_purchase() {
         assert_eq!(stripe.canceled(), [canceled]);
     }
 }
+
+/// How the first invoice of a purchase by bank debit stands.
+fn debit(id: &str, status: &str, invoice: &str) -> Value {
+    let mut subscription = paid_subscription(id, PRO, 5000, now() - 4 * 86_400);
+    subscription["status"] = status.into();
+    subscription["latest_invoice"]["status"] = invoice.into();
+    subscription
+}
+
+fn debit_failed(org: &str, subscription: &str) -> Value {
+    let mut failed = checkout(org, CUSTOMER, subscription);
+    failed["type"] = "checkout.session.async_payment_failed".into();
+    failed["data"]["object"]["payment_status"] = "unpaid".into();
+    failed["data"]["object"]["invoice"] = format!("in_{subscription}").into();
+    failed
+}
+
+/// An organization that had a subscription before and is on none now.
+async fn returning(pool: &PgPool) -> String {
+    let org = organization(pool, "free", None).await;
+    sqlx::query("UPDATE organizations SET stripe_customer_id = $2 WHERE id = $1")
+        .bind(&org)
+        .bind(CUSTOMER)
+        .execute(pool)
+        .await
+        .unwrap();
+    org
+}
+
+/// What Stripe reports of the subscription, dated `ago` seconds back.
+fn reported(subscription: &Value, status: &str, ago: i64) -> Value {
+    let mut subscription = subscription.clone();
+    subscription["status"] = status.into();
+    subscription["latest_invoice"] = "in_1".into();
+    let mut report = event("customer.subscription.updated", subscription);
+    report["created"] = (now() - ago).into();
+    report
+}
+
+/// A returning customer has the plan before the debit arrives. When it fails, they
+/// lose the plan and the subscription, whichever event comes first.
+#[tokio::test]
+async fn a_failed_first_debit_ends_the_plan_and_the_subscription() {
+    for (status, failure_first) in [
+        ("past_due", false),
+        ("active", false),
+        ("past_due", true),
+        ("active", true),
+    ] {
+        let db = TestDatabase::new().await;
+        let app = app(&db);
+        let (server, stripe) = FakeStripe::start().await;
+        let org = returning(db.pool()).await;
+        let bought = debit("sub_debit", status, "open");
+        stripe.has(bought.clone());
+
+        let begun = reported(&bought, "active", 300);
+        let (code, body) = deliver(&app, &server, &begun).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(billing(db.pool(), &org).await, "pro|cus_1|sub_debit|");
+
+        let mut events = vec![
+            reported(&bought, "past_due", 30),
+            debit_failed(&org, "sub_debit"),
+        ];
+        if failure_first {
+            events.reverse();
+        }
+        for event in &events {
+            let (code, body) = deliver(&app, &server, event).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+        }
+        assert_eq!(
+            billing(db.pool(), &org).await,
+            "free|cus_1|-|",
+            "{status}, failure first: {failure_first}"
+        );
+        assert_eq!(stripe.canceled(), ["sub_debit"]);
+        assert!(stripe.credited().is_empty(), "nothing was paid");
+
+        // Nothing from before the end brings the plan back, and the customer can buy again.
+        deliver(&app, &server, &reported(&bought, "past_due", 0)).await;
+        assert_eq!(billing(db.pool(), &org).await, "free|cus_1|-|");
+        stripe.has(paid_subscription("sub_card", PRO, 5000, now()));
+        let (code, body) = deliver(&app, &server, &checkout(&org, CUSTOMER, "sub_card")).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(billing(db.pool(), &org).await, "pro|cus_1|sub_card|");
+    }
+}
+
+/// The failure is reported before anything else of the subscription.
+#[tokio::test]
+async fn a_failed_first_debit_that_is_reported_first_gives_no_plan() {
+    let db = TestDatabase::new().await;
+    let app = app(&db);
+    let (server, stripe) = FakeStripe::start().await;
+    let org = returning(db.pool()).await;
+    let bought = debit("sub_debit", "past_due", "open");
+    stripe.has(bought.clone());
+    for event in [
+        debit_failed(&org, "sub_debit"),
+        reported(&bought, "active", 300),
+        reported(&bought, "past_due", 30),
+    ] {
+        let (code, body) = deliver(&app, &server, &event).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(billing(db.pool(), &org).await, "free|cus_1|-|");
+    }
+    assert_eq!(stripe.canceled(), ["sub_debit"]);
+}
+
+/// The news of the failure can be old: whoever has paid since keeps everything.
+#[tokio::test]
+async fn a_failed_first_debit_that_was_paid_since_changes_nothing() {
+    let db = TestDatabase::new().await;
+    let app = app(&db);
+    for (status, invoice) in [("active", "paid"), ("past_due", "paid"), ("active", "void")] {
+        let (server, stripe) = FakeStripe::start().await;
+        let org = organization(db.pool(), "pro", Some("sub_debit")).await;
+        stripe.has(debit("sub_debit", status, invoice));
+        let (code, body) = deliver(&app, &server, &debit_failed(&org, "sub_debit")).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(billing(db.pool(), &org).await, "pro|cus_1|sub_debit|");
+        assert!(stripe.canceled().is_empty(), "{status}, {invoice}");
+
+        // Nor when another invoice than the first one is open.
+        stripe.has(debit("sub_debit", "past_due", "open"));
+        let mut failed = debit_failed(&org, "sub_debit");
+        failed["data"]["object"]["invoice"] = "in_first".into();
+        deliver(&app, &server, &failed).await;
+        assert_eq!(billing(db.pool(), &org).await, "pro|cus_1|sub_debit|");
+        assert!(stripe.canceled().is_empty());
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+}
+
+/// An organization on Starter tried to buy Pro by bank debit: it stays on Starter,
+/// and only the purchase that failed ends.
+#[tokio::test]
+async fn a_failed_first_debit_leaves_another_subscription_alone() {
+    let db = TestDatabase::new().await;
+    let app = app(&db);
+    let (server, stripe) = FakeStripe::start().await;
+    let org = organization(db.pool(), "starter", Some("sub_old")).await;
+    stripe.has(paid_subscription(
+        "sub_old",
+        STARTER,
+        1000,
+        now() - 15 * 86_400,
+    ));
+    stripe.has(debit("sub_debit", "past_due", "open"));
+    let (code, body) = deliver(&app, &server, &debit_failed(&org, "sub_debit")).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(billing(db.pool(), &org).await, "starter|cus_1|sub_old|");
+    assert_eq!(stripe.canceled(), ["sub_debit"]);
+
+    // Of an organization that is not here, nothing is touched: another install on the
+    // same Stripe account hears of it too.
+    stripe.has(debit("sub_foreign", "past_due", "open"));
+    let mut foreign = debit_failed("somebody-else", "sub_foreign");
+    foreign["data"]["object"]["customer"] = "cus_foreign".into();
+    let (code, body) = deliver(&app, &server, &foreign).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(stripe.canceled(), ["sub_debit"]);
+}
+
+/// Stripe cannot cancel right now: nothing changes here, and the repeated event does it.
+#[tokio::test]
+async fn a_failed_first_debit_is_repeated_until_the_subscription_has_ended() {
+    let db = TestDatabase::new().await;
+    let app = app(&db);
+    let (server, stripe) = FakeStripe::start().await;
+    let org = organization(db.pool(), "pro", Some("sub_debit")).await;
+    stripe.has(debit("sub_debit", "past_due", "open"));
+    let failed = debit_failed(&org, "sub_debit");
+    for request in ["GET /v1/subscriptions/", "DELETE /v1/subscriptions/"] {
+        stripe.0.lock().unwrap().broken = vec![(request.to_string(), 500)];
+        let (code, _) = deliver(&app, &server, &failed).await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{request}");
+        assert_eq!(billing(db.pool(), &org).await, "pro|cus_1|sub_debit|");
+    }
+    stripe.0.lock().unwrap().broken.clear();
+    let (code, body) = deliver(&app, &server, &failed).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(billing(db.pool(), &org).await, "free|cus_1|-|");
+    assert_eq!(stripe.canceled(), ["sub_debit"]);
+}
+
+/// A plan that an operator set stays when a debit fails.
+#[tokio::test]
+async fn a_failed_first_debit_keeps_the_plan_an_operator_set() {
+    let db = TestDatabase::new().await;
+    let app = app(&db);
+    let (server, stripe) = FakeStripe::start().await;
+    let org = organization(db.pool(), "pro", Some("sub_debit")).await;
+    stripe.has(debit("sub_debit", "active", "open"));
+    let (code, body) = as_admin(
+        &app,
+        &server,
+        "PATCH",
+        &org,
+        json!({"plan_tier": "enterprise"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, body) = deliver(&app, &server, &debit_failed(&org, "sub_debit")).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(billing(db.pool(), &org).await, "enterprise|cus_1|-|");
+    assert_eq!(stripe.canceled(), ["sub_debit"]);
+}
+
+/// An attempt that gave no plan takes none away, but its subscription ends as well.
+#[tokio::test]
+async fn a_failed_first_debit_of_an_unpaid_attempt_keeps_a_given_plan() {
+    let db = TestDatabase::new().await;
+    let app = app(&db);
+    let (server, stripe) = FakeStripe::start().await;
+    let org = organization(db.pool(), "pro", Some("sub_debit")).await;
+    sqlx::query("UPDATE organizations SET stripe_subscription_status = 'incomplete' WHERE id = $1")
+        .bind(&org)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    stripe.has(debit("sub_debit", "incomplete", "open"));
+    let (code, body) = deliver(&app, &server, &debit_failed(&org, "sub_debit")).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(billing(db.pool(), &org).await, "pro|cus_1|-|");
+    assert_eq!(stripe.canceled(), ["sub_debit"]);
+}

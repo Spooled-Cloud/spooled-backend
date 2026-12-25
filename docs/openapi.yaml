@@ -835,7 +835,8 @@ paths:
         - `checkout.session.completed`
         - `checkout.session.async_payment_succeeded` (links the organization once a delayed
           payment such as SEPA or ACH succeeds)
-        - `checkout.session.async_payment_failed` (logged, links nothing)
+        - `checkout.session.async_payment_failed` (ends a purchase whose first payment failed:
+          the subscription is canceled and gives no plan)
         - `customer.subscription.created`, `customer.subscription.updated`,
           `customer.subscription.deleted`
         - `invoice.paid`, `invoice.payment_failed`

@@ -144,4 +144,4 @@ configMapGenerator:
 
 images:
   - name: ghcr.io/spooled-cloud/spooled-backend
-    newTag: v0.1.137
+    newTag: v0.1.138

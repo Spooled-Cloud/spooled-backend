@@ -1705,6 +1705,15 @@ async fn fetch_subscription(
     state: &AppState,
     subscription_id: &str,
 ) -> AppResult<Option<serde_json::Value>> {
+    fetch_subscription_with(state, subscription_id, "").await
+}
+
+/// [`fetch_subscription`] with the parameters in `query`.
+async fn fetch_subscription_with(
+    state: &AppState,
+    subscription_id: &str,
+    query: &str,
+) -> AppResult<Option<serde_json::Value>> {
     let stripe_secret = state
         .stripe
         .secret_key
@@ -1713,8 +1722,7 @@ async fn fetch_subscription(
 
     let response = stripe_http_client()?
         .get(stripe_api_url(&format!(
-            "/v1/subscriptions/{}",
-            subscription_id
+            "/v1/subscriptions/{subscription_id}{query}"
         )))
         .header("Authorization", format!("Bearer {}", stripe_secret))
         .send()
@@ -2287,19 +2295,27 @@ async fn expire_open_checkouts(
 
 /// Drop an unpaid checkout's subscription when the delayed payment fails.
 ///
+/// The purchase of an organization here is ended ([`end_unpaid_purchase`]). What
+/// follows is for a subscription Stripe no longer knows, or no key to ask with.
+///
 /// `subscription.updated` (status=`incomplete`) can link the subscription
 /// before the money arrives. Clear it only while that link is still the
 /// incomplete subscription from this session, and leave `stripe_last_event_at`
 /// alone: checkout timestamps are a different stream from subscription events.
 async fn handle_async_payment_failed(state: &AppState, event: &StripeEvent) -> AppResult<()> {
     let session = &event.data.object;
-    let Some(subscription_id) = session["subscription"].as_str() else {
+    let Some(subscription_id) = non_empty_str(&session["subscription"]) else {
         info!(
             event_id = %event.id,
             "Checkout payment failed without a subscription; nothing to clear"
         );
         return Ok(());
     };
+    if state.stripe.secret_key.is_some()
+        && end_unpaid_purchase(state, event, subscription_id).await?
+    {
+        return Ok(());
+    }
 
     let mut tx = state.db.pool().begin().await?;
     let cleared: Vec<StoredBilling> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -2342,6 +2358,92 @@ async fn handle_async_payment_failed(state: &AppState, event: &StripeEvent) -> A
         );
     }
     Ok(())
+}
+
+/// End a subscription whose first payment, a bank debit, has failed.
+///
+/// The events of a customer who had a subscription before are applied before the
+/// money arrives, so the organization can have the plan already, and it would keep
+/// it as `past_due` for as long as Stripe tries again. An organization that is on
+/// another subscription stays on that one.
+///
+/// Returns whether Stripe has settled the matter; false leaves it to the caller.
+async fn end_unpaid_purchase(
+    state: &AppState,
+    event: &StripeEvent,
+    subscription_id: &str,
+) -> AppResult<bool> {
+    let session = &event.data.object;
+    // Other installs on the same Stripe account receive this event as well. Ours is
+    // what an organization here is on, or what the customer of the organization that
+    // the checkout names has bought.
+    let ours: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM organizations WHERE plan_tier <> 'deleted' \
+           AND (stripe_subscription_id = $1 OR (id = $2 AND stripe_customer_id = $3)))",
+    )
+    .bind(subscription_id)
+    .bind(non_empty_str(
+        &session["metadata"][CHECKOUT_ORG_METADATA_KEY],
+    ))
+    .bind(non_empty_str(&session["customer"]))
+    .fetch_one(state.db.pool())
+    .await?;
+    if !ours {
+        return Ok(false);
+    }
+
+    let latest_invoice = "?expand%5B%5D=latest_invoice";
+    let Some(subscription) =
+        fetch_subscription_with(state, subscription_id, latest_invoice).await?
+    else {
+        return Ok(false);
+    };
+    if !subscription_has_ended(subscription["status"].as_str().unwrap_or("")) {
+        if !first_payment_is_missing(&subscription, session) {
+            info!(event_id = %event.id, subscription_id = %subscription_id,
+                "A checkout payment failed, but nothing is owed for it any more; not changing anything");
+            return Ok(true);
+        }
+        // Before anything is written here: if it fails, the repeated event finds
+        // everything as it was.
+        cancel_stripe_subscription(state, subscription_id).await?;
+        warn!(event_id = %event.id, subscription_id = %subscription_id,
+            "The first payment of a subscription failed; canceled the subscription");
+    }
+
+    // An event from before the end can still be on its way, and must not bring the
+    // plan back.
+    let mut tx = state.db.pool().begin().await?;
+    remember_ended_subscription(&mut tx, subscription_id).await?;
+    tx.commit().await?;
+    let orgs: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM organizations \
+         WHERE stripe_subscription_id = $1 AND plan_tier <> 'deleted' ORDER BY id",
+    )
+    .bind(subscription_id)
+    .fetch_all(state.db.pool())
+    .await?;
+    for org_id in &orgs {
+        reconcile_org_from_subscription_id(state, org_id, subscription_id).await?;
+    }
+    Ok(true)
+}
+
+/// Whether the invoice of the checkout `session` is still to be paid. `subscription`
+/// has its latest invoice in full.
+///
+/// The event can arrive days late, when the customer has paid in another way. So
+/// Stripe's books decide, and anything unexpected in them speaks for the customer.
+fn first_payment_is_missing(subscription: &serde_json::Value, session: &serde_json::Value) -> bool {
+    let latest = &subscription["latest_invoice"];
+    let same_invoice = match (
+        non_empty_str(&session["invoice"]),
+        non_empty_str(&latest["id"]),
+    ) {
+        (Some(first), Some(latest)) => first == latest,
+        _ => true,
+    };
+    same_invoice && matches!(latest["status"].as_str(), Some("open" | "uncollectible"))
 }
 
 /// Handle subscription deleted event

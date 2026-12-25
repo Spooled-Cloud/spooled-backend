@@ -514,7 +514,15 @@ The billing endpoint `/api/v1/billing/webhook` must be subscribed to these Strip
 `checkout.session.async_payment_failed`, `customer.subscription.created`,
 `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid` and
 `invoice.payment_failed`. Without the two `async_payment_*` events a checkout paid by a delayed
-method (SEPA, ACH) is never linked to its organization.
+method (SEPA, ACH) is never linked to its organization, and a customer who had a subscription before
+keeps the plan of a debit that failed until Stripe stops trying.
+
+**A first bank debit that fails.** A customer who had a subscription before has the plan before the
+debit arrives. On `checkout.session.async_payment_failed` the server asks Stripe whether the invoice of
+that checkout is still open. If it is, the subscription is canceled and the organization goes back to the
+free plan, or stays on the subscription or the operator's plan it has. The customer can buy again. A
+failed renewal is not affected: Stripe tries again, and the plan stays meanwhile. For a customer who
+never had a subscription here nothing is canceled, and the log names the subscription.
 
 A paid plan is bought through `POST /api/v1/billing/checkout`, which creates a Checkout Session
 bound to the authenticated organization. Variables: `STRIPE_SECRET_KEY`, `STRIPE_STARTER_PRICE_ID`, `STRIPE_PRO_PRICE_ID` (checkout answers 503
