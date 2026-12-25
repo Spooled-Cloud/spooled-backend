@@ -64,6 +64,9 @@ const MAX_TRIES_PER_ADDRESS: i32 = 40;
 /// they bound guessing: 120 tries an hour at one code out of 10^6.
 const MAX_FIRST_TRIES_PER_ADDRESS: i32 = 120;
 const FIRST_TRIES: i32 = 2;
+/// Wrong codes per address and day from all networks that never signed in with it:
+/// the limits per hour alone would leave a patient guesser almost 3000 a day.
+const MAX_TRIES_PER_ADDRESS_AND_DAY: i32 = 300;
 /// Wrong tries of one login code. It ends then for networks that never signed in
 /// with the address, and whoever asks next gets a new one. Reached only together
 /// with the limit above, or by a code that is used across two of its hours.
@@ -81,6 +84,7 @@ const MAX_CONFIRMATION_TRIES_PER_ADDRESS: i32 = 50;
 
 const MINUTE: i64 = 60;
 const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
 
 /// Rate limit: max email checks per IP per minute
 const MAX_EMAIL_CHECKS_PER_MINUTE: i64 = 10;
@@ -838,9 +842,9 @@ struct LoginTries<'a> {
     counts: SignInCounts<'a>,
     own: Bucket,
     own_hour: Bucket,
-    /// The tries of all networks at this address; `None` for a network that has
-    /// signed in with it.
-    shared: Option<Bucket>,
+    /// The tries of all networks at this address, by hour and by day; `None` for a
+    /// network that has signed in with it.
+    shared: Option<[Bucket; 2]>,
     signed_in: Bucket,
 }
 
@@ -889,7 +893,16 @@ impl<'a> LoginTries<'a> {
                 "Too many attempts for this address. Please",
             )
             .await?;
-            Some(shared)
+            let shared_day = counts.bucket("try-address-day", &[email]);
+            spend_or_refuse(
+                &counts,
+                &shared_day,
+                MAX_TRIES_PER_ADDRESS_AND_DAY,
+                DAY,
+                "Too many attempts for this address. Please",
+            )
+            .await?;
+            Some([shared, shared_day])
         };
         Ok(Self {
             counts,
@@ -904,7 +917,7 @@ impl<'a> LoginTries<'a> {
     /// the reader of the mailbox.
     async fn succeeded(self) -> Result<(), EmailCodeError> {
         self.counts.clear(&[&self.own, &self.own_hour]).await?;
-        if let Some(shared) = &self.shared {
+        for shared in self.shared.iter().flatten() {
             self.counts.give_back(shared).await?;
         }
         self.counts.remember(&self.signed_in).await?;

@@ -9,6 +9,24 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.136] - 2026-12-24
+
+### Changed
+
+- **A database that takes no changes answers 503, not 500.** During a failover (read-only), when it is out of space or connections, or when no connection was free in time, the API answers `SERVICE_UNAVAILABLE` with
+  `Retry-After: 5`, and gRPC `UNAVAILABLE`. It answered 500, which a worker takes for a verdict on its job after a few tries: a finished job was then run again.
+- **Guessing a sign-in code is also limited per day:** 300 wrong codes for one address from networks that never signed in with it. There were only limits per hour, which left a patient guesser almost 3000 tries a day. A network
+  that has signed in with the address before is not affected.
+
+### Fixed
+
+- **A job is announced although its worker hung up.** When a worker closed the connection, or gave up waiting, just after its job was completed, failed or cancelled, the job kept that state but no webhook, event or cache heard of
+  it. Over REST and gRPC the call is now worked on to its end.
+- **"Run now" of a paused schedule and its "resume"** could wait for each other when nothing else was in the queue of the schedule. One of the two then answered 500.
+- **A bought plan replaces the one an operator set before the purchase** also when Stripe reports the subscription before the checkout. The customer paid for one plan and stayed on the other until an operator stepped in. A plan
+  that an operator sets after the purchase stays.
+- **The `completion_webhook` of a job is no longer called after its organization was deleted.** One that had failed before was still repeated for up to half an hour.
+
 ## [0.1.135] - 2026-12-24
 
 ### Added

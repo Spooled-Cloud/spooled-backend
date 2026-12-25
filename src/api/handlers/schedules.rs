@@ -870,6 +870,9 @@ pub async fn trigger(
     };
     let inserted: Result<(), Response> = async {
         let mut tx = state.db.pool().begin().await.map_err(failed)?;
+        // The schedule before its queue, in the order of resume, update and cron:
+        // the other way round the two end in a deadlock.
+        lock_schedule(&mut tx, &ctx.organization_id, &id, false).await?;
         enforce_schedule_queue(&mut tx, &ctx.organization_id, &schedule.queue_name).await?;
         sqlx::query(
             r#"

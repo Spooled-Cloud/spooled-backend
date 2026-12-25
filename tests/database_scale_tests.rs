@@ -506,6 +506,19 @@ where
             SELECT COALESCE(SUM(idx_tup_read), 0) \
             FROM pg_stat_user_indexes WHERE relname IN ('jobs', 'job_history') \
          )::BIGINT";
+    // What the sessions of the test read while they filled the tables counts from the
+    // moment they report it, up to ten seconds later. So they do it now.
+    let mut sessions = Vec::new();
+    while let Some(session) = db.pool().try_acquire() {
+        sessions.push(session);
+    }
+    for session in &mut sessions {
+        sqlx::raw_sql("SELECT pg_stat_force_next_flush()")
+            .execute(&mut **session)
+            .await
+            .unwrap();
+    }
+    drop(sessions);
     let before: i64 = sqlx::query_scalar(READ).fetch_one(db.pool()).await.unwrap();
     let name = format!("measured-{}", uuid::Uuid::new_v4().simple());
     let pool = PgPoolOptions::new()

@@ -117,6 +117,8 @@ pub struct ErrorResponse {
 
 /// `Retry-After` when Postgres rolled a transaction back because of others.
 const CONFLICT_RETRY_AFTER_SECS: u64 = 1;
+/// `Retry-After` when the database takes no changes for now.
+const NO_CHANGES_RETRY_AFTER_SECS: u64 = 5;
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
@@ -131,6 +133,14 @@ impl IntoResponse for AppError {
                 tracing::warn!(error = %e, "A transaction lost against concurrent ones");
                 return AppError::RateLimitExceededWithRetry(CONFLICT_RETRY_AFTER_SECS)
                     .into_response();
+            }
+            if crate::db::takes_no_changes(e) {
+                error!(error = %e, "The database takes no changes");
+                return AppError::Busy {
+                    message: crate::db::TAKES_NO_CHANGES.to_string(),
+                    retry_after_secs: NO_CHANGES_RETRY_AFTER_SECS,
+                }
+                .into_response();
             }
         }
 

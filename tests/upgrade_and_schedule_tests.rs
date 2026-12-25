@@ -709,6 +709,69 @@ async fn saving_or_resuming_a_schedule_keeps_a_run_that_is_due() {
     assert!(next_run(db.pool(), &id).await > Some(Utc::now()));
 }
 
+/// "Run now" took the queue before the schedule, and "resume" the other way round:
+/// one of the two ended in a deadlock and answered 500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_a_schedule_now_takes_the_schedule_before_its_queue() {
+    let db = TestDatabase::new().await;
+    let app = app(&db);
+    let t = tenant(db.pool(), "enterprise", json!({})).await;
+    let id = schedule(db.pool(), &t.org, YEARLY, 0).await;
+    // Nothing else is in its queue, so the queue counts as new while it is paused.
+    let pause = "UPDATE schedules SET is_active = FALSE WHERE id = $1";
+    exec(db.pool(), pause, &id).await;
+
+    let mut resume = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM schedules WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *resume)
+        .await
+        .unwrap();
+    let (uri, key, run_now) = (
+        format!("/api/v1/schedules/{id}/trigger"),
+        t.key.clone(),
+        app.clone(),
+    );
+    let task = tokio::spawn(async move { call(&run_now, "POST", &uri, &key, None).await });
+    blocked_or_done(db.pool(), &task).await;
+    sqlx::query("SET LOCAL lock_timeout = '3s'")
+        .execute(&mut *resume)
+        .await
+        .unwrap();
+    spooled_backend::api::middleware::limits::lock_resource(&mut resume, &t.org, "queues")
+        .await
+        .expect("the queues are free while the schedule is not");
+    resume.commit().await.unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A database that is read-only during a failover, or out of space, says nothing
+/// about the request. Workers took the 500 for a verdict on the result of a job.
+#[tokio::test]
+async fn a_database_that_takes_no_changes_answers_503() {
+    async fn refused(pool: &PgPool, sql: &'static str) -> axum::response::Response {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let e = sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap_err();
+        axum::response::IntoResponse::into_response(spooled_backend::error::AppError::from(e))
+    }
+    let db = TestDatabase::new().await;
+    for sql in [
+        "UPDATE jobs SET priority = 1",
+        "DO $$ BEGIN RAISE EXCEPTION 'could not extend file' USING ERRCODE = '53100'; END $$",
+    ] {
+        let answer = refused(db.pool(), sql).await;
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE, "{sql}");
+        assert_eq!(answer.headers()["retry-after"], "5");
+    }
+    let broken = refused(db.pool(), "SELECT no_such_column FROM jobs").await;
+    assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
 /// A fire that was refused stored its next run after it had given the schedule
 /// back, over whatever had been saved in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

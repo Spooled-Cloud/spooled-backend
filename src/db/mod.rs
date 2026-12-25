@@ -170,6 +170,21 @@ pub fn is_conflict(e: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "40P01" || code == "40001")
 }
 
+/// What a caller is told when [`takes_no_changes`].
+pub const TAKES_NO_CHANGES: &str = "The database takes no changes at the moment, please try again";
+
+/// Whether the database is there but takes no changes for now: it is read-only
+/// during a failover (25006), or out of disk, memory or connections (class 53),
+/// or no connection of the pool became free. Nothing was applied, and it says
+/// nothing about the request, so the answer is "come back later" and not a 500: a
+/// worker takes a 500 on a result for a verdict on that result.
+pub fn takes_no_changes(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::PoolTimedOut)
+        || e.as_database_error()
+            .and_then(|db| db.code())
+            .is_some_and(|code| code == "25006" || code.starts_with("53"))
+}
+
 /// An error that can say whether the transaction may simply run again.
 pub trait TransactionError: std::fmt::Display {
     /// See [`is_conflict`].

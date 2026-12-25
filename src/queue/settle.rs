@@ -5,8 +5,11 @@
 //! work on the caller's transaction and leave the commit to it; the `_in`
 //! variants bring their own.
 
+use std::future::Future;
+
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
+use tracing::Instrument;
 
 use super::{
     cancel_steps_of_cancelled_workflows, record_job_history, RequeuedJob, WorkerOpOutcome,
@@ -382,6 +385,24 @@ pub async fn release_in(
         record_job_history(pool, lease.job_id, event, details).await;
     }
     Ok(settled)
+}
+
+/// Run `work` to its end, even when its caller hangs up or runs into the request
+/// timeout: both drop the handler. A job that was settled just before would stay
+/// unannounced for ever, because a repeated call is only told that it is done.
+pub async fn to_the_end<F>(work: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match tokio::spawn(work.in_current_span()).await {
+        Ok(output) => output,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Only when the runtime shuts down, and this handler with it.
+            Err(_) => std::future::pending().await,
+        },
+    }
 }
 
 /// [`complete`] in a transaction of its own, with its history row.

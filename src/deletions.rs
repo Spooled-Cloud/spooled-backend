@@ -413,9 +413,10 @@ pub async fn retire_organization(
          WHERE organization_id = $1 AND is_active = TRUE",
         "UPDATE outgoing_webhooks SET enabled = FALSE, updated_at = NOW() \
          WHERE organization_id = $1 AND enabled = TRUE",
-        // A webhook named by a job has no row in outgoing_webhooks to switch off.
+        // A webhook named by a job has no row in outgoing_webhooks to switch off. One
+        // that waits for its next try is `failed`, not `pending`.
         "DELETE FROM outgoing_webhook_deliveries \
-         WHERE organization_id = $1 AND webhook_id IS NULL AND status = 'pending'",
+         WHERE organization_id = $1 AND webhook_id IS NULL",
         "UPDATE organizations \
          SET plan_tier = 'deleted', settings = settings - 'webhook_token', updated_at = NOW() \
          WHERE id = $1",

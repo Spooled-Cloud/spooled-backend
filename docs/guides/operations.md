@@ -95,15 +95,17 @@ Over a limit the answer is `429 RATE_LIMIT_EXCEEDED` with `Retry-After`.
 | 5 wrong codes, 5 more with each new mail, at most 10 an hour (`POST /auth/email/verify`) | client and address |
 | 20 mails an hour; after that asking keeps the mailed code valid and sends nothing | address |
 | 40 wrong codes an hour, 120 as long as a client is at its first two | address, over all clients that did not sign in with it in the last 90 days |
+| 300 wrong codes a day | address, over the same clients |
 | 120 wrong codes; asking again makes a new code then | code, over the same clients |
 | 5 billing-email codes an hour (`POST /organizations/billing-email/verification`) | organization |
 | 10 billing-email codes an hour | client |
 | 50 wrong billing-email codes an hour | address |
 
 One code is valid per address, and asking again mails the same one. So a stranger who asks for codes
-or types wrong ones for somebody else's address takes nothing away from its owner. Only the last limit
-on wrong codes can stop an owner, for up to an hour, and only when more than 40 networks guess at the
-address and the owner uses a network that never signed in with it before; an API key still works then.
+or types wrong ones for somebody else's address takes nothing away from its owner. Only the two limits
+on wrong codes per address can stop an owner, for up to an hour or a day, and only when more than 40
+networks guess at the address and the owner uses a network that never signed in with it before; an API
+key still works then.
 
 Authenticated REST responses that went through the organization or key limiter also carry
 `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (a Unix time in seconds) and

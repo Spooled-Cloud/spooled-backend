@@ -1133,47 +1133,50 @@ pub async fn complete(
     Path(id): Path<String>,
     ValidatedJson(request): ValidatedJson<CompleteJobRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let queue = QueueManager::new(state.db.pool_arc());
+    settle::to_the_end(async move {
+        let queue = QueueManager::new(state.db.pool_arc());
 
-    let lease = HeldLease {
-        job_id: &id,
-        worker_id: &request.worker_id,
-        org_id: &ctx.organization_id,
-        lease_id: Some(request.lease_id.as_str()),
-        queues: ctx.queue_scope_filter(),
-    };
-    let job = match queue
-        .complete_leased(lease, request.result.as_ref())
-        .await?
-    {
-        Settled::Done(job) => job,
-        Settled::Repeated(_) => return Ok(settled_response()),
-        Settled::Missed(outcome) => {
-            return Err(worker_miss_error(
-                outcome,
-                "Job lease expired before completion",
-            ));
+        let lease = HeldLease {
+            job_id: &id,
+            worker_id: &request.worker_id,
+            org_id: &ctx.organization_id,
+            lease_id: Some(request.lease_id.as_str()),
+            queues: ctx.queue_scope_filter(),
+        };
+        let job = match queue
+            .complete_leased(lease, request.result.as_ref())
+            .await?
+        {
+            Settled::Done(job) => job,
+            Settled::Repeated(_) => return Ok(settled_response()),
+            Settled::Missed(outcome) => {
+                return Err(worker_miss_error(
+                    outcome,
+                    "Job lease expired before completion",
+                ));
+            }
+        };
+
+        // Metrics: processing -> completed
+        state.metrics.jobs_processing.dec();
+        state.metrics.jobs_completed.inc();
+
+        // Processing time (claim -> completion). Was hard-coded to 0 before 0.1.114.
+        // Feeds spooled_job_duration_seconds (SlowJobProcessing alerts); skipped when
+        // the timing columns were unavailable rather than observing a fake 0.
+        if let Some(ms) = job.duration_ms {
+            state
+                .metrics
+                .job_duration
+                .observe(ms.max(0) as f64 / 1000.0);
         }
-    };
-
-    // Metrics: processing -> completed
-    state.metrics.jobs_processing.dec();
-    state.metrics.jobs_completed.inc();
-
-    // Processing time (claim -> completion). Was hard-coded to 0 before 0.1.114.
-    // Feeds spooled_job_duration_seconds (SlowJobProcessing alerts); skipped when
-    // the timing columns were unavailable rather than observing a fake 0.
-    if let Some(ms) = job.duration_ms {
         state
-            .metrics
-            .job_duration
-            .observe(ms.max(0) as f64 / 1000.0);
-    }
-    state
-        .announcer()
-        .job_completed(&ctx.organization_id, &id, job);
+            .announcer()
+            .job_completed(&ctx.organization_id, &id, job);
 
-    Ok(settled_response())
+        Ok(settled_response())
+    })
+    .await
 }
 
 /// Fail a job as the worker that leased it (triggers retry or DLQ)
@@ -1185,44 +1188,47 @@ pub async fn fail(
     Path(id): Path<String>,
     ValidatedJson(request): ValidatedJson<FailJobRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let queue = QueueManager::new(state.db.pool_arc());
-    let error = crate::models::normalize_failure_message(&request.error);
-    let lease = HeldLease {
-        job_id: &id,
-        worker_id: &request.worker_id,
-        org_id: &ctx.organization_id,
-        lease_id: Some(request.lease_id.as_str()),
-        queues: ctx.queue_scope_filter(),
-    };
-    // The row as this transition left it (`scheduled` for a retry, `deadletter`),
-    // not read back after the commit: by then the retry may be claimed again or
-    // the dead-lettered job retried, and job.failed would be skipped or carry
-    // the wrong status.
-    let job = match queue.fail_leased(lease, &error).await? {
-        Settled::Done(job) => job,
-        Settled::Repeated(_) => return Ok(settled_response()),
-        Settled::Missed(outcome) => {
-            return Err(worker_miss_error(
-                outcome,
-                "Job lease expired before failure was reported",
-            ));
+    settle::to_the_end(async move {
+        let queue = QueueManager::new(state.db.pool_arc());
+        let error = crate::models::normalize_failure_message(&request.error);
+        let lease = HeldLease {
+            job_id: &id,
+            worker_id: &request.worker_id,
+            org_id: &ctx.organization_id,
+            lease_id: Some(request.lease_id.as_str()),
+            queues: ctx.queue_scope_filter(),
+        };
+        // The row as this transition left it (`scheduled` for a retry, `deadletter`),
+        // not read back after the commit: by then the retry may be claimed again or
+        // the dead-lettered job retried, and job.failed would be skipped or carry
+        // the wrong status.
+        let job = match queue.fail_leased(lease, &error).await? {
+            Settled::Done(job) => job,
+            Settled::Repeated(_) => return Ok(settled_response()),
+            Settled::Missed(outcome) => {
+                return Err(worker_miss_error(
+                    outcome,
+                    "Job lease expired before failure was reported",
+                ));
+            }
+        };
+
+        // Metrics: processing -> pending (retry) OR processing -> deadletter. The gRPC
+        // fail path counts the same series; without this REST workers' failures never
+        // reached spooled_jobs_failed_total / spooled_jobs_deadlettered_total.
+        state.metrics.jobs_processing.dec();
+        state.metrics.jobs_failed.inc();
+        if job.is_dead_lettered() {
+            state.metrics.jobs_deadlettered.inc();
         }
-    };
 
-    // Metrics: processing -> pending (retry) OR processing -> deadletter. The gRPC
-    // fail path counts the same series; without this REST workers' failures never
-    // reached spooled_jobs_failed_total / spooled_jobs_deadlettered_total.
-    state.metrics.jobs_processing.dec();
-    state.metrics.jobs_failed.inc();
-    if job.is_dead_lettered() {
-        state.metrics.jobs_deadlettered.inc();
-    }
+        state
+            .announcer()
+            .job_failed(&ctx.organization_id, &id, "processing", job, &error);
 
-    state
-        .announcer()
-        .job_failed(&ctx.organization_id, &id, "processing", job, &error);
-
-    Ok(settled_response())
+        Ok(settled_response())
+    })
+    .await
 }
 
 /// Give a claimed job back, for a worker that stops before it has done it
@@ -1234,27 +1240,30 @@ pub async fn release(
     Path(id): Path<String>,
     ValidatedJson(request): ValidatedJson<ReleaseJobRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    let lease = HeldLease {
-        job_id: &id,
-        worker_id: &request.worker_id,
-        org_id: &ctx.organization_id,
-        lease_id: Some(request.lease_id.as_str()),
-        queues: ctx.queue_scope_filter(),
-    };
-    match settle::release_in(state.db.pool(), lease).await? {
-        Settled::Done(job) => {
-            state.metrics.jobs_processing.dec();
-            if job.status == "pending" {
-                state.metrics.jobs_pending.inc();
+    settle::to_the_end(async move {
+        let lease = HeldLease {
+            job_id: &id,
+            worker_id: &request.worker_id,
+            org_id: &ctx.organization_id,
+            lease_id: Some(request.lease_id.as_str()),
+            queues: ctx.queue_scope_filter(),
+        };
+        match settle::release_in(state.db.pool(), lease).await? {
+            Settled::Done(job) => {
+                state.metrics.jobs_processing.dec();
+                if job.status == "pending" {
+                    state.metrics.jobs_pending.inc();
+                }
+                state.announcer().job_released(&job);
+                Ok(settled_response())
             }
-            state.announcer().job_released(&job);
-            Ok(settled_response())
+            settled => Err(worker_miss_error(
+                settled.outcome(),
+                "Job lease expired before the job was given back",
+            )),
         }
-        settled => Err(worker_miss_error(
-            settled.outcome(),
-            "Job lease expired before the job was given back",
-        )),
-    }
+    })
+    .await
 }
 
 /// Extend a lease on an in-flight job (heartbeat)
@@ -1378,79 +1387,82 @@ pub async fn cancel(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
-    // Capture current status/queue for accurate realtime event, AND authoritatively
-    // enforce queue scope: a restricted key cannot cancel jobs in queues outside its
-    // scope (returns not-found so existence isn't revealed).
-    let before: Option<(String, String)> = sqlx::query_as(
-        "SELECT status, queue_name FROM jobs WHERE id = $1 AND organization_id = $2",
-    )
-    .bind(&id)
-    .bind(&ctx.organization_id)
-    .fetch_optional(state.db.pool())
-    .await?;
-    if let Some((_, ref queue_name)) = before {
-        if !ctx.can_access_queue(queue_name) {
-            return Err(AppError::NotFound("Job not found".to_string()));
+    settle::to_the_end(async move {
+        // Capture current status/queue for accurate realtime event, AND authoritatively
+        // enforce queue scope: a restricted key cannot cancel jobs in queues outside its
+        // scope (returns not-found so existence isn't revealed).
+        let before: Option<(String, String)> = sqlx::query_as(
+            "SELECT status, queue_name FROM jobs WHERE id = $1 AND organization_id = $2",
+        )
+        .bind(&id)
+        .bind(&ctx.organization_id)
+        .fetch_optional(state.db.pool())
+        .await?;
+        if let Some((_, ref queue_name)) = before {
+            if !ctx.can_access_queue(queue_name) {
+                return Err(AppError::NotFound("Job not found".to_string()));
+            }
         }
-    }
 
-    let result = sqlx::query(
-        r#"
+        let result = sqlx::query(
+            r#"
         UPDATE jobs
         SET status = 'cancelled', completed_at = NOW(), updated_at = NOW()
         WHERE id = $1 AND organization_id = $2 AND status IN ('pending', 'scheduled')
         "#,
-    )
-    .bind(&id)
-    .bind(&ctx.organization_id)
-    .execute(state.db.pool())
-    .await?;
+        )
+        .bind(&id)
+        .bind(&ctx.organization_id)
+        .execute(state.db.pool())
+        .await?;
 
-    if result.rows_affected() == 0 {
-        // Check if job exists and get its status (only within org)
-        let job_status: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM jobs WHERE id = $1 AND organization_id = $2")
-                .bind(&id)
-                .bind(&ctx.organization_id)
-                .fetch_optional(state.db.pool())
-                .await?;
+        if result.rows_affected() == 0 {
+            // Check if job exists and get its status (only within org)
+            let job_status: Option<(String,)> =
+                sqlx::query_as("SELECT status FROM jobs WHERE id = $1 AND organization_id = $2")
+                    .bind(&id)
+                    .bind(&ctx.organization_id)
+                    .fetch_optional(state.db.pool())
+                    .await?;
 
-        match job_status {
-            // Don't expose job ID in error
-            None => return Err(AppError::NotFound("Job not found".to_string())),
-            Some(_) => {
-                return Err(AppError::Conflict(
-                    "Job cannot be cancelled (not in pending or scheduled state)".to_string(),
-                ))
+            match job_status {
+                // Don't expose job ID in error
+                None => return Err(AppError::NotFound("Job not found".to_string())),
+                Some(_) => {
+                    return Err(AppError::Conflict(
+                        "Job cannot be cancelled (not in pending or scheduled state)".to_string(),
+                    ))
+                }
             }
         }
-    }
 
-    crate::queue::record_job_history(
-        state.db.pool(),
-        &id,
-        "cancelled",
-        serde_json::json!({ "source": "job_cancel" }),
-    )
-    .await;
+        crate::queue::record_job_history(
+            state.db.pool(),
+            &id,
+            "cancelled",
+            serde_json::json!({ "source": "job_cancel" }),
+        )
+        .await;
 
-    // Decrement jobs_pending only - the metric will be corrected by scheduler
-    // The cancelled job was either pending or scheduled, both contribute to "pending" queue depth
-    state.metrics.jobs_pending.dec();
+        // Decrement jobs_pending only - the metric will be corrected by scheduler
+        // The cancelled job was either pending or scheduled, both contribute to "pending" queue depth
+        state.metrics.jobs_pending.dec();
 
-    let (old_status, queue_name) =
-        before.unwrap_or_else(|| ("pending".to_string(), "unknown".to_string()));
-    let job = ChangedJob {
-        id,
-        queue_name,
-        old_status,
-        workflow_id: None,
-    };
-    state
-        .announcer()
-        .job_cancelled(&ctx.organization_id, &job, None);
+        let (old_status, queue_name) =
+            before.unwrap_or_else(|| ("pending".to_string(), "unknown".to_string()));
+        let job = ChangedJob {
+            id,
+            queue_name,
+            old_status,
+            workflow_id: None,
+        };
+        state
+            .announcer()
+            .job_cancelled(&ctx.organization_id, &job, None);
 
-    Ok(StatusCode::NO_CONTENT)
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Deepest dependency chain re-opened by one retry.

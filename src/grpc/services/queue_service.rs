@@ -1078,53 +1078,56 @@ impl QueueService for QueueServiceImpl {
             .enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
             .await?;
         let req = request.into_inner();
-
-        if req.job_id.is_empty() {
-            return Err(Status::invalid_argument("Job ID is required"));
-        }
-        validate_worker_id(&req.worker_id)?;
-
-        let lease_id = Self::require_lease_id(&req.lease_id)?;
-
-        // Omitted `result` is SQL NULL, matching REST. A present Struct,
-        // including `{}`, is stored as that JSON.
-        let result_json =
-            complete_result_text(req.result.as_ref()).map_err(Status::invalid_argument)?;
-
-        let lease = HeldLease {
-            job_id: &req.job_id,
-            worker_id: &req.worker_id,
-            org_id: &auth.organization_id,
-            lease_id: Some(lease_id),
-            queues: queue_scope_filter(&auth),
-        };
-        let settled = settle::complete_in(self.pool.as_ref(), lease, result_json.as_deref())
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to complete job");
-                internal_or_refused(&e, "Failed to complete job")
-            })?;
-        let job = match settled {
-            Settled::Done(job) => job,
-            Settled::Repeated(_) => {
-                return Ok(Response::new(CompleteResponse { success: true }));
+        let this = self.clone();
+        settle::to_the_end(async move {
+            if req.job_id.is_empty() {
+                return Err(Status::invalid_argument("Job ID is required"));
             }
-            Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
-        };
+            validate_worker_id(&req.worker_id)?;
 
-        self.metrics.jobs_completed.inc();
-        self.metrics.jobs_processing.dec();
-        self.settle_signals.settled(&req.job_id);
-        info!(job_id = %req.job_id, "Job completed via gRPC");
+            let lease_id = Self::require_lease_id(&req.lease_id)?;
 
-        // Same observation as REST complete (spooled_job_duration_seconds).
-        if let Some(ms) = job.duration_ms {
-            self.metrics.job_duration.observe(ms.max(0) as f64 / 1000.0);
-        }
-        self.announce
-            .job_completed(&auth.organization_id, &req.job_id, job);
+            // Omitted `result` is SQL NULL, matching REST. A present Struct,
+            // including `{}`, is stored as that JSON.
+            let result_json =
+                complete_result_text(req.result.as_ref()).map_err(Status::invalid_argument)?;
 
-        Ok(Response::new(CompleteResponse { success: true }))
+            let lease = HeldLease {
+                job_id: &req.job_id,
+                worker_id: &req.worker_id,
+                org_id: &auth.organization_id,
+                lease_id: Some(lease_id),
+                queues: queue_scope_filter(&auth),
+            };
+            let settled = settle::complete_in(this.pool.as_ref(), lease, result_json.as_deref())
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to complete job");
+                    internal_or_refused(&e, "Failed to complete job")
+                })?;
+            let job = match settled {
+                Settled::Done(job) => job,
+                Settled::Repeated(_) => {
+                    return Ok(Response::new(CompleteResponse { success: true }));
+                }
+                Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
+            };
+
+            this.metrics.jobs_completed.inc();
+            this.metrics.jobs_processing.dec();
+            this.settle_signals.settled(&req.job_id);
+            info!(job_id = %req.job_id, "Job completed via gRPC");
+
+            // Same observation as REST complete (spooled_job_duration_seconds).
+            if let Some(ms) = job.duration_ms {
+                this.metrics.job_duration.observe(ms.max(0) as f64 / 1000.0);
+            }
+            this.announce
+                .job_completed(&auth.organization_id, &req.job_id, job);
+
+            Ok(Response::new(CompleteResponse { success: true }))
+        })
+        .await
     }
 
     /// Fail a job (triggers retry or DLQ)
@@ -1136,60 +1139,63 @@ impl QueueService for QueueServiceImpl {
             .enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
             .await?;
         let req = request.into_inner();
+        let this = self.clone();
+        settle::to_the_end(async move {
+            if req.job_id.is_empty() {
+                return Err(Status::invalid_argument("Job ID is required"));
+            }
+            validate_worker_id(&req.worker_id)?;
 
-        if req.job_id.is_empty() {
-            return Err(Status::invalid_argument("Job ID is required"));
-        }
-        validate_worker_id(&req.worker_id)?;
+            let lease_id = Self::require_lease_id(&req.lease_id)?;
+            let error_message = truncate_error_message(&req.error);
+            let lease = HeldLease {
+                job_id: &req.job_id,
+                worker_id: &req.worker_id,
+                org_id: &auth.organization_id,
+                lease_id: Some(lease_id),
+                queues: queue_scope_filter(&auth),
+            };
+            // Omitted `retry` (proto3 optional) means "retry per max_retries", like
+            // REST; only an explicit false dead-letters immediately.
+            let may_retry = req.retry.unwrap_or(true);
+            let settled = settle::fail_in(this.pool.as_ref(), lease, &error_message, may_retry)
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to fail job");
+                    internal_or_refused(&e, "Failed to update job")
+                })?;
+            let job = match settled {
+                Settled::Done(job) => job,
+                Settled::Repeated(job) => return Ok(Response::new(repeated_failure(&job))),
+                Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
+            };
 
-        let lease_id = Self::require_lease_id(&req.lease_id)?;
-        let error_message = truncate_error_message(&req.error);
-        let lease = HeldLease {
-            job_id: &req.job_id,
-            worker_id: &req.worker_id,
-            org_id: &auth.organization_id,
-            lease_id: Some(lease_id),
-            queues: queue_scope_filter(&auth),
-        };
-        // Omitted `retry` (proto3 optional) means "retry per max_retries", like
-        // REST; only an explicit false dead-letters immediately.
-        let may_retry = req.retry.unwrap_or(true);
-        let settled = settle::fail_in(self.pool.as_ref(), lease, &error_message, may_retry)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to fail job");
-                internal_or_refused(&e, "Failed to update job")
-            })?;
-        let job = match settled {
-            Settled::Done(job) => job,
-            Settled::Repeated(job) => return Ok(Response::new(repeated_failure(&job))),
-            Settled::Missed(outcome) => return Err(worker_miss_status(outcome)),
-        };
+            this.settle_signals.settled(&req.job_id);
+            let (will_retry, retry_delay_secs) = (job.will_retry(), job.retry_delay_secs);
+            info!(
+                job_id = %req.job_id,
+                will_retry = will_retry,
+                new_status = %job.status,
+                "Job failed via gRPC"
+            );
+            announce_failure(
+                this.pool.as_ref(),
+                &this.metrics,
+                &this.announce,
+                &auth.organization_id,
+                &req.job_id,
+                &error_message,
+                job,
+            )
+            .await;
 
-        self.settle_signals.settled(&req.job_id);
-        let (will_retry, retry_delay_secs) = (job.will_retry(), job.retry_delay_secs);
-        info!(
-            job_id = %req.job_id,
-            will_retry = will_retry,
-            new_status = %job.status,
-            "Job failed via gRPC"
-        );
-        announce_failure(
-            self.pool.as_ref(),
-            &self.metrics,
-            &self.announce,
-            &auth.organization_id,
-            &req.job_id,
-            &error_message,
-            job,
-        )
-        .await;
-
-        Ok(Response::new(FailResponse {
-            success: true,
-            will_retry,
-            next_retry_delay_secs: retry_delay_secs.unwrap_or(0) as i32,
-        }))
+            Ok(Response::new(FailResponse {
+                success: true,
+                will_retry,
+                next_retry_delay_secs: retry_delay_secs.unwrap_or(0) as i32,
+            }))
+        })
+        .await
     }
 
     /// Renew job lease
@@ -1258,34 +1264,37 @@ impl QueueService for QueueServiceImpl {
             .enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
             .await?;
         let req = request.into_inner();
-
-        if req.job_id.is_empty() {
-            return Err(Status::invalid_argument("Job ID is required"));
-        }
-        validate_worker_id(&req.worker_id)?;
-        let lease = HeldLease {
-            job_id: &req.job_id,
-            worker_id: &req.worker_id,
-            org_id: &auth.organization_id,
-            lease_id: Some(Self::require_lease_id(&req.lease_id)?),
-            queues: queue_scope_filter(&auth),
-        };
-        let settled = settle::release_in(self.pool.as_ref(), lease)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "Failed to release job");
-                internal_or_refused(&e, "Failed to release job")
-            })?;
-        let Settled::Done(job) = settled else {
-            return Err(worker_miss_status(settled.outcome()));
-        };
-        self.metrics.jobs_processing.dec();
-        if job.status == "pending" {
-            self.metrics.jobs_pending.inc();
-        }
-        self.settle_signals.settled(&req.job_id);
-        self.announce.job_released(&job);
-        Ok(Response::new(ReleaseResponse { success: true }))
+        let this = self.clone();
+        settle::to_the_end(async move {
+            if req.job_id.is_empty() {
+                return Err(Status::invalid_argument("Job ID is required"));
+            }
+            validate_worker_id(&req.worker_id)?;
+            let lease = HeldLease {
+                job_id: &req.job_id,
+                worker_id: &req.worker_id,
+                org_id: &auth.organization_id,
+                lease_id: Some(Self::require_lease_id(&req.lease_id)?),
+                queues: queue_scope_filter(&auth),
+            };
+            let settled = settle::release_in(this.pool.as_ref(), lease)
+                .await
+                .map_err(|e| {
+                    error!(error = %e, "Failed to release job");
+                    internal_or_refused(&e, "Failed to release job")
+                })?;
+            let Settled::Done(job) = settled else {
+                return Err(worker_miss_status(settled.outcome()));
+            };
+            this.metrics.jobs_processing.dec();
+            if job.status == "pending" {
+                this.metrics.jobs_pending.inc();
+            }
+            this.settle_signals.settled(&req.job_id);
+            this.announce.job_released(&job);
+            Ok(Response::new(ReleaseResponse { success: true }))
+        })
+        .await
     }
 
     /// Get job by ID
@@ -1949,11 +1958,13 @@ fn going_away() -> Status {
     Status::unavailable("Server is shutting down; open a new stream")
 }
 
-/// INTERNAL with `message`, unless the database refused a NUL character: that is
-/// the caller's input, and repeating the call cannot help.
+/// INTERNAL with `message`, unless the database refused a NUL character (the
+/// caller's input, repeating the call cannot help) or takes no changes just now.
 fn internal_or_refused(e: &sqlx::Error, message: &str) -> Status {
     if crate::error::is_nul_refusal(e) {
         Status::invalid_argument(crate::models::NUL_REFUSED)
+    } else if crate::db::takes_no_changes(e) {
+        Status::unavailable(crate::db::TAKES_NO_CHANGES)
     } else {
         Status::internal(message)
     }

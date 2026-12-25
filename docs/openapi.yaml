@@ -30,6 +30,10 @@ info:
     during authentication answers `500 INTERNAL_ERROR` ("Authentication failed"). Database
     error text is never returned.
 
+    The same `503` with `Retry-After: 5` answers any request while the database takes no
+    changes: it is read-only during a failover, out of space or connections, or no
+    connection was free in time. Nothing was applied, so repeat the request.
+
     ## Security
 
     - **Multi-tenant isolation**: All operations are scoped to your organization

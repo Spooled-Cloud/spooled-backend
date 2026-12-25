@@ -1448,6 +1448,14 @@ async fn link_checkout(state: &AppState, checkout: CheckoutToLink<'_>) -> AppRes
     if !is_current {
         // The organization bought a plan: from here on it has what it pays for.
         forget_operator_plan(&mut tx, &org.id).await?;
+    } else {
+        // The event of the subscription came first and has linked it. A plan that an
+        // operator set after the purchase stays, also when this event is repeated.
+        sqlx::query("DELETE FROM operator_plans WHERE organization_id = $1 AND set_at < $2")
+            .bind(&org.id)
+            .bind(checkout.event_time)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(CheckoutLink::Linked)

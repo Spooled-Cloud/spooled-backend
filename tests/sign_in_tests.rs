@@ -472,6 +472,38 @@ async fn guessing_from_many_networks_ends() {
     assert_eq!(status, StatusCode::OK, "{answer}");
 }
 
+/// The limits per hour alone left a patient guesser almost 3000 tries a day.
+#[tokio::test]
+async fn guessing_for_a_day_ends() {
+    let db = TestDatabase::new().await;
+    let app = server(&db);
+    let owner = tenant(&db).await;
+    let ask = json!({"email": owner.email});
+    let mut compared = 0;
+    for _ in 0..4 {
+        let (status, answer) = from(&app, &network(), START, ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let code = newest_code(&db, &owner.email).await;
+        for _ in 0..61 {
+            let statuses = guess(&app, &network(), &owner.email, &code, 2).await;
+            compared += statuses
+                .iter()
+                .filter(|s| **s == StatusCode::UNAUTHORIZED)
+                .count();
+        }
+        // An hour later, with a new code.
+        sqlx::raw_sql(
+            "UPDATE sign_in_counts SET resets_at = resets_at - INTERVAL '61 minutes'; \
+             UPDATE email_login_codes SET expires_at = expires_at - INTERVAL '61 minutes', \
+                                          created_at = created_at - INTERVAL '61 minutes'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+    assert_eq!(compared, 300, "wrong codes that were compared in a day");
+}
+
 /// A code has a limited number of wrong tries of its own, also when it is asked
 /// for again and again. The next one can be used at once.
 #[tokio::test]

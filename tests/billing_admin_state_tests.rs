@@ -1081,6 +1081,53 @@ async fn a_bought_plan_replaces_a_free_one_set_by_an_operator() {
     assert_eq!(billing(db.pool(), &org.org_id).await, "pro|sub_buy|active");
 }
 
+/// The event of the subscription may come before the one of the checkout. The plan
+/// that an operator set before the purchase then stayed, and the customer paid for
+/// another one. A plan set after the purchase stays, also when the event is repeated.
+#[tokio::test]
+async fn a_bought_plan_replaces_the_operators_in_whatever_order_the_events_come() {
+    let db = TestDatabase::new().await;
+    let app = app(&db);
+    let stripe = MockServer::start().await;
+    let t = a_while_ago();
+    let org = seed_tenant(db.pool(), "free").await;
+    sqlx::query("UPDATE organizations SET stripe_customer_id = 'cus_back' WHERE id = $1")
+        .bind(&org.org_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let uri = format!("/{}", org.org_id);
+    let starter = Some(json!({"plan_tier": "starter"}));
+    as_admin(&app, &stripe, "PATCH", &uri, starter.clone()).await;
+    sqlx::query("UPDATE operator_plans SET set_at = to_timestamp($1)")
+        .bind(t as f64)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let bought = subscription("sub_back", "cus_back", PRO, "active", t + 5);
+    stripe_has(&stripe, &bought).await;
+    deliver(
+        &app,
+        &stripe,
+        "customer.subscription.created",
+        t + 5,
+        bought,
+    )
+    .await;
+    let paid = || paid_checkout("cs_back", &org.org_id, "cus_back", "sub_back");
+    let (status, body) = deliver(&app, &stripe, "checkout.session.completed", t + 6, paid()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(billing(db.pool(), &org.org_id).await, "pro|sub_back|active");
+
+    as_admin(&app, &stripe, "PATCH", &uri, starter).await;
+    deliver(&app, &stripe, "checkout.session.completed", t + 6, paid()).await;
+    assert_eq!(
+        billing(db.pool(), &org.org_id).await,
+        "starter|sub_back|active"
+    );
+}
+
 /// A Stripe event and an operator's change of something else must both stay.
 #[tokio::test]
 async fn an_admin_change_does_not_write_back_what_it_read_before() {

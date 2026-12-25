@@ -402,6 +402,113 @@ async fn the_webhook_of_a_job_is_repeated() {
     panic!("the row of the job's webhook is still there");
 }
 
+/// A worker that hangs up just after its job was settled had it settled without a
+/// word: its repeated call is only told that the job is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_is_announced_although_its_worker_hung_up() {
+    let db = TestDatabase::new().await;
+    let tenant = seed_tenant(db.pool()).await;
+    let service = service(&db);
+    let app = app_with(&db, &service);
+    let events = ["job.completed", "job.failed", "job.cancelled"];
+    let hook = insert_hook(db.pool(), &tenant.org_id, "http://127.0.0.1:9/").await;
+    sqlx::query("UPDATE outgoing_webhooks SET events = $2 WHERE id = $1")
+        .bind(&hook)
+        .bind(&events[..])
+        .execute(db.pool())
+        .await
+        .unwrap();
+    for event in events {
+        let job = json!({"queue_name": "q", "payload": {}, "max_retries": 0});
+        let (_, job) = call(&app, &tenant, "POST", "/jobs", Some(job)).await;
+        let id = job["id"].as_str().unwrap().to_string();
+        let mut request = ("DELETE", format!("/jobs/{id}"), None);
+        if event != "job.cancelled" {
+            let claim = json!({"queue_name": "q", "worker_id": "w1", "limit": 1});
+            let (_, body) = call(&app, &tenant, "POST", "/jobs/claim", Some(claim)).await;
+            let mut done = json!({"worker_id": "w1", "lease_id": body["jobs"][0]["lease_id"]});
+            let verb = if event == "job.failed" {
+                done["error"] = json!("no");
+                "fail"
+            } else {
+                "complete"
+            };
+            request = ("POST", format!("/jobs/{id}/{verb}"), Some(done));
+        }
+
+        // The history row waits, so the job is settled and the call is not answered.
+        let mut history = db.pool().begin().await.unwrap();
+        sqlx::query("LOCK TABLE job_history IN SHARE MODE")
+            .execute(&mut *history)
+            .await
+            .unwrap();
+        let (verb, path, body) = request;
+        let hung_up = call(&app, &tenant, verb, &path, body);
+        let answer = tokio::time::timeout(Duration::from_secs(2), hung_up).await;
+        assert!(answer.is_err(), "{event}: {answer:?}");
+        history.commit().await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let stored: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM outgoing_webhook_deliveries WHERE webhook_id = $1 AND event = $2",
+            )
+            .bind(&hook)
+            .bind(event)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            if stored == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{event} was never announced");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The webhook of a job that waits for its next try belongs to nothing that could
+/// be switched off with the organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_webhook_of_a_job_ends_with_its_organization() {
+    let db = TestDatabase::new().await;
+    let tenant = seed_tenant(db.pool()).await;
+    let receiver = Receiver::start(503, Duration::ZERO).await;
+    let service = service(&db);
+    let app = app_with(&db, &service);
+    let job = json!({"queue_name": "q", "payload": {}, "completion_webhook": receiver.url});
+    call(&app, &tenant, "POST", "/jobs", Some(job)).await;
+    let claim = json!({"queue_name": "q", "worker_id": "w1", "limit": 1});
+    let (_, body) = call(&app, &tenant, "POST", "/jobs/claim", Some(claim)).await;
+    let job = &body["jobs"][0];
+    let done = json!({"worker_id": "w1", "lease_id": job["lease_id"]});
+    let path = format!("/jobs/{}/complete", job["id"].as_str().unwrap());
+    call(&app, &tenant, "POST", &path, Some(done)).await;
+    receiver.wait_for(1, Duration::from_secs(10)).await;
+    let waiting = "SELECT COUNT(*) FROM outgoing_webhook_deliveries \
+                   WHERE status = 'failed' AND next_attempt_at IS NOT NULL";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sqlx::query_scalar::<_, i64>(waiting)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+        == 0
+    {
+        assert!(Instant::now() < deadline, "no second try is planned");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut conn = db.pool().acquire().await.unwrap();
+    spooled_backend::deletions::retire_organization(&mut conn, &tenant.org_id)
+        .await
+        .unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outgoing_webhook_deliveries")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "deliveries of a deleted organization");
+}
+
 /// Two servers look at the same table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_servers_send_each_attempt_once() {
