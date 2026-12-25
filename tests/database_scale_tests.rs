@@ -14,7 +14,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use sqlx::migrate::Migrate;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{ConnectOptions, Connection, PgPool};
+use sqlx::{ConnectOptions, Connection, PgPool, Row};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -551,7 +551,6 @@ fn grpc_on(pool: &Arc<PgPool>) -> QueueServiceImpl {
             lease_duration_secs: 30,
             grpc_default_lease_duration_secs: 300,
             max_concurrency: 10,
-            fallback_poll_interval_secs: 5,
         },
     )
 }
@@ -1173,6 +1172,16 @@ async fn servers_that_start_together_all_come_up() {
         !waiting.is_finished(),
         "it did not wait for the older server"
     );
+    // An index build waits for the end of every transaction that has a snapshot when
+    // it looks. One that stays open for the whole wait is caught by it sooner or later.
+    let long: Vec<String> = sqlx::query_scalar(
+        "SELECT query FROM pg_stat_activity WHERE datname = current_database() \
+         AND pid <> pg_backend_pid() AND xact_start < NOW() - INTERVAL '2 seconds'",
+    )
+    .fetch_all(&mut older)
+    .await
+    .unwrap();
+    assert_eq!(long, Vec::<String>::new(), "it waits in one transaction");
     older.unlock().await.unwrap();
     let waited = tokio::task::spawn_blocking(|| waiting.join().unwrap()).await;
     assert_eq!(waited.unwrap(), Ok(()));
@@ -1185,6 +1194,54 @@ async fn servers_that_start_together_all_come_up() {
     .unwrap();
     assert_eq!(held, 0, "a migration lock was left behind");
     older.close().await.unwrap();
+    drop_database(&db, &name).await;
+}
+
+/// 0.1.134 asks for the lock again and again in one transaction. Whether an index
+/// build meets one of the asks is chance; here the snapshot of the ask stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_server_of_the_version_before_does_not_hold_up_the_migrations() {
+    let db = TestDatabase::new().await;
+    let (name, options) = empty_database(&db).await;
+    let mut before = sqlx::PgConnection::connect_with(&options).await.unwrap();
+    let server = start_server(&options);
+    let held = "SELECT (l.classid::BIGINT << 32) | l.objid::BIGINT \
+                FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                WHERE l.locktype = 'advisory' AND d.datname = current_database()";
+    let mut key: Option<i64> = None;
+    while key.is_none() && !server.is_finished() {
+        key = sqlx::query_scalar(held)
+            .fetch_optional(&mut before)
+            .await
+            .unwrap();
+    }
+    let ask = format!(
+        "SELECT pg_try_advisory_xact_lock({})",
+        key.expect("the server holds the lock while it migrates")
+    );
+    sqlx::raw_sql("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut before)
+        .await
+        .unwrap();
+    let row = sqlx::raw_sql(sqlx::AssertSqlSafe(ask))
+        .fetch_one(&mut before)
+        .await
+        .unwrap();
+    assert!(!row.get::<bool, _>(0), "the migrations were already done");
+
+    for _ in 0..600 {
+        if server.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        server.is_finished(),
+        "the migrations wait for the older one"
+    );
+    assert_eq!(server.join().unwrap(), Ok(()));
+    let ended = sqlx::raw_sql("SELECT 1").execute(&mut before).await;
+    assert!(ended.is_err(), "the older server was not sent away");
     drop_database(&db, &name).await;
 }
 

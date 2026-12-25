@@ -42,7 +42,6 @@ data:
   WORKER_HEARTBEAT_INTERVAL_SECS: "10"
   WORKER_LEASE_DURATION_SECS: "30"
   WORKER_MAX_CONCURRENCY: "10"
-  WORKER_FALLBACK_POLL_INTERVAL_SECS: "5"
   
   # =============================================================================
   # Rate Limiting

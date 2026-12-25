@@ -15,6 +15,7 @@ pub mod error;
 /// gRPC module - provides worker-backend communication
 /// Now properly exposed (was inconsistently commented out)
 pub mod grpc;
+pub mod mailer;
 pub mod models;
 pub mod observability;
 pub mod outgoing_webhooks;
@@ -23,4 +24,3 @@ pub mod scheduler;
 /// Security module - URL validation, SSRF protection, etc.
 pub mod security;
 pub mod shutdown;
-pub mod webhook;

@@ -44,7 +44,7 @@ impl Default for TracingConfig {
             service_version: env!("CARGO_PKG_VERSION").to_string(),
             environment: env::var("ENVIRONMENT").unwrap_or_else(|_| "development".to_string()),
             log_level: Level::INFO,
-            json_logs: false,
+            json_logs: true,
             log_span_events: false,
             otlp_endpoint: None,
         }
@@ -59,7 +59,7 @@ impl TracingConfig {
             .and_then(|s| s.parse().ok())
             .unwrap_or(Level::INFO);
 
-        let json_logs = crate::config::env_flag("JSON_LOGS", false).unwrap_or(false);
+        let json_logs = crate::config::json_logs_from_env().unwrap_or(true);
 
         let environment = env::var("ENVIRONMENT").unwrap_or_else(|_| "development".to_string());
 
@@ -286,7 +286,7 @@ mod tests {
     fn test_tracing_config_default() {
         let config = TracingConfig::default();
         assert_eq!(config.service_name, "spooled-backend");
-        assert!(!config.json_logs);
+        assert!(config.json_logs);
         assert!(!config.log_span_events);
         assert!(config.otlp_endpoint.is_none());
         assert!(!config.has_otel());

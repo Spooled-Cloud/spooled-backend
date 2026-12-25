@@ -309,12 +309,13 @@ Response:
 Supplying `worker_id` makes registration an **upsert**: a worker that restarts reuses its
 existing row instead of creating another one. Re-registering an id you already own is not
 charged against your plan's worker limit. Healthy and degraded workers count toward the limit,
-and so do draining workers that still heartbeat (a draining worker silent for 2 minutes frees its
-slot). gRPC `Register` accepts the same optional `worker_id`.
+and so do draining workers, while they send heartbeats: a worker that stopped without signing off
+frees its slot after 90 seconds. The limit is about registrations: claims are not checked against it, so a
+worker that could not register, or never tried, can still claim jobs. gRPC `Register` accepts the same optional `worker_id`.
 
 Omit it and the server mints a fresh UUID, which is the older behaviour — but then every
-restart leaves the previous row behind, counting against your worker cap until the
-stale-worker reaper clears it about two minutes later. On a tight plan a crash-looping
+restart leaves the previous row behind, which counts against your worker cap for another
+90 seconds unless the worker deregistered. On a tight plan a crash-looping
 worker can therefore quota itself out of registering and start getting `429` responses.
 
 A `worker_id` belongs to your organization: `worker-1` works, whoever else uses it. For a
@@ -654,8 +655,8 @@ WORKER_ID = f"{hostname}-{pid}-{uuid.uuid4().hex[:8]}"  # new identity every res
 ```
 
 If you call `/workers/register`, a fresh id per restart registers a fresh worker row each
-time, and the old one keeps a slot in your plan's worker limit until the stale-worker
-reaper clears it about two minutes later. A worker in a crash loop can pile up enough of
+time, and the old one keeps a slot in your plan's worker limit until it has been silent
+for 90 seconds. A worker in a crash loop can pile up enough of
 those rows to hit the cap and get `429` on the very registration it needs. A stable id
 upserts one row instead, and re-registering an id you already own is free.
 

@@ -2,6 +2,8 @@
 //!
 //! CRUD operations for cron-based job schedules.
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
@@ -125,6 +127,69 @@ fn never_runs_response() -> Response {
         .into_response()
 }
 
+/// A schedule as it is read: with how its last run went.
+#[derive(Debug, serde::Serialize)]
+pub struct ScheduleView {
+    #[serde(flatten)]
+    schedule: Schedule,
+    /// `running` (its job has not ended), `success` or `failed` (its job was
+    /// dead-lettered or cancelled, or the run could make none). `None`: never ran,
+    /// or nobody knows any more, because the job was deleted.
+    last_run_status: Option<&'static str>,
+}
+
+/// What [`ScheduleView::last_run_status`] says about the newest run.
+fn last_run_status(run_status: &str, job_status: Option<&str>) -> Option<&'static str> {
+    match job_status {
+        Some("pending" | "scheduled" | "processing") => Some("running"),
+        Some("completed") => Some("success"),
+        Some(_) => Some("failed"),
+        // The stored status says only whether a job was made.
+        None => (run_status == "failed").then_some("failed"),
+    }
+}
+
+/// Add the outcome of the last run to schedules, with one statement for all of them:
+/// one probe of `idx_schedule_runs_schedule_started` and one of the jobs for each.
+async fn with_last_run(
+    pool: &sqlx::PgPool,
+    org_id: &str,
+    schedules: Vec<Schedule>,
+) -> Result<Vec<ScheduleView>, sqlx::Error> {
+    let ids: Vec<&str> = schedules.iter().map(|s| s.id.as_str()).collect();
+    let runs: Vec<(String, String, Option<String>)> = sqlx::query_as(LAST_RUNS_SQL)
+        .bind(&ids)
+        .bind(org_id)
+        .fetch_all(pool)
+        .await?;
+    let outcomes: HashMap<String, Option<&'static str>> = runs
+        .into_iter()
+        .map(|(id, run, job)| (id, last_run_status(&run, job.as_deref())))
+        .collect();
+    Ok(schedules
+        .into_iter()
+        .map(|schedule| ScheduleView {
+            last_run_status: outcomes.get(&schedule.id).copied().flatten(),
+            schedule,
+        })
+        .collect())
+}
+
+/// The newest run of each schedule in `$1` and the status of its job.
+#[doc(hidden)]
+pub const LAST_RUNS_SQL: &str = r#"
+    SELECT asked.id, run.status, j.status
+    FROM unnest($1::TEXT[]) AS asked(id)
+    CROSS JOIN LATERAL (
+        SELECT r.job_id, r.status
+        FROM schedule_runs r
+        WHERE r.schedule_id = asked.id
+        ORDER BY r.started_at DESC, r.id DESC
+        LIMIT 1
+    ) run
+    LEFT JOIN jobs j ON j.id = run.job_id AND j.organization_id = $2
+"#;
+
 /// List all schedules
 ///
 /// GET /api/v1/schedules
@@ -134,7 +199,7 @@ pub async fn list(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     Query(params): Query<ListSchedulesQuery>,
-) -> Result<Json<Vec<Schedule>>, (StatusCode, String)> {
+) -> Result<Json<Vec<ScheduleView>>, (StatusCode, String)> {
     // Use authenticated org context, ignore query param
     let org_id = &ctx.organization_id;
     let is_active = params.is_active_filter()?;
@@ -165,15 +230,20 @@ pub async fn list(
     .fetch_all(state.db.pool())
     .await
     // Don't leak database error details
-    .map_err(|e| {
-        error!(error = %e, "Failed to list schedules");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to list schedules".to_string(),
-        )
-    })?;
+    .map_err(list_failed)?;
 
-    Ok(Json(schedules))
+    with_last_run(state.db.pool(), org_id, schedules)
+        .await
+        .map(Json)
+        .map_err(list_failed)
+}
+
+fn list_failed(e: sqlx::Error) -> (StatusCode, String) {
+    error!(error = %e, "Failed to list schedules");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Failed to list schedules".to_string(),
+    )
 }
 
 /// Get a schedule by ID
@@ -185,8 +255,15 @@ pub async fn get(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
-) -> Result<Json<Schedule>, (StatusCode, String)> {
+) -> Result<Json<ScheduleView>, (StatusCode, String)> {
     require_schedule_access(&state, &ctx, &id).await?;
+    let failed = |e: sqlx::Error| {
+        error!(error = %e, "Failed to get schedule");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to get schedule".to_string(),
+        )
+    };
     let schedule: Option<Schedule> = sqlx::query_as(concat!(
         "SELECT ",
         columns!(schedules),
@@ -197,17 +274,18 @@ pub async fn get(
     .fetch_optional(state.db.pool())
     .await
     // Don't leak database error details
-    .map_err(|e| {
-        error!(error = %e, "Failed to get schedule");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to get schedule".to_string(),
-        )
-    })?;
+    .map_err(failed)?;
 
-    schedule
-        .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "Schedule not found".to_string()))
+    with_last_run(
+        state.db.pool(),
+        &ctx.organization_id,
+        schedule.into_iter().collect(),
+    )
+    .await
+    .map_err(failed)?
+    .pop()
+    .map(Json)
+    .ok_or((StatusCode::NOT_FOUND, "Schedule not found".to_string()))
 }
 
 /// Create a new schedule

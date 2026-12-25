@@ -56,7 +56,6 @@ fn app(db: &TestDatabase) -> Router {
 struct Tenant {
     org_id: String,
     key: String,
-    email: String,
 }
 
 async fn seed_tenant(pool: &sqlx::PgPool, plan: &str) -> Tenant {
@@ -75,7 +74,7 @@ async fn seed_tenant(pool: &sqlx::PgPool, plan: &str) -> Tenant {
     .await
     .expect("seed org");
     let key = seed_key(pool, &org_id, &[]).await;
-    Tenant { org_id, key, email }
+    Tenant { org_id, key }
 }
 
 async fn seed_key(pool: &sqlx::PgPool, org_id: &str, queues: &[&str]) -> String {
@@ -1080,37 +1079,6 @@ async fn a_bought_plan_replaces_a_free_one_set_by_an_operator() {
     let (status, body) = deliver(&app, &stripe, "checkout.session.completed", t + 2, paid).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(billing(db.pool(), &org.org_id).await, "pro|sub_buy|active");
-}
-
-#[tokio::test]
-async fn a_payment_link_does_not_replace_a_plan_set_by_an_operator() {
-    let db = TestDatabase::new().await;
-    let app = app(&db);
-    let stripe = MockServer::start().await;
-    let t = a_while_ago();
-    for (plan, expected) in [
-        ("enterprise", "enterprise|-|-"),
-        ("free", "starter|sub_free|active"),
-    ] {
-        let org = seed_tenant(db.pool(), plan).await;
-        let sub = format!("sub_{plan}");
-        stripe_has(
-            &stripe,
-            &subscription(&sub, "cus_link", STARTER, "active", t),
-        )
-        .await;
-        let session = json!({
-            "id": "cs_link",
-            "customer": "cus_link",
-            "subscription": sub,
-            "payment_status": "paid",
-            "client_reference_id": org.org_id,
-            "customer_details": { "email": org.email }
-        });
-        let (status, body) = deliver(&app, &stripe, "checkout.session.completed", t, session).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(billing(db.pool(), &org.org_id).await, expected);
-    }
 }
 
 /// A Stripe event and an operator's change of something else must both stay.

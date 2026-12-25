@@ -91,7 +91,9 @@ impl From<sqlx::Error> for NoJob {
 impl From<LimitCheckError> for NoJob {
     fn from(e: LimitCheckError) -> Self {
         match e {
-            LimitCheckError::Database(_) | LimitCheckError::Busy => NoJob::Failed(e.into()),
+            LimitCheckError::Database(_) | LimitCheckError::Busy | LimitCheckError::Conflict(_) => {
+                NoJob::Failed(e.into())
+            }
             refusal => NoJob::Refused(refusal.to_string()),
         }
     }

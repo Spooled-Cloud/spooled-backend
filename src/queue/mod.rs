@@ -427,20 +427,34 @@ impl QueueManager {
             .fetch_all(&*self.db)
             .await?;
 
-        // Record history for each claimed job (batch operation, don't fail on history errors)
-        for job in &jobs {
-            debug!(job_id = %job.id, worker_id = %worker_id, "Job dequeued in batch");
-            record_job_history(
-                &self.db,
-                &job.id,
-                "processing",
-                serde_json::json!({
-                    "worker_id": worker_id,
-                    "lease_id": format!("{}-{}", lease_id_prefix, job.id),
-                    "batch_claim": true
-                }),
+        // One statement for all of them. The claim stands if it fails.
+        let claimed: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+        if !claimed.is_empty() {
+            let recorded = sqlx::query(
+                r#"
+                INSERT INTO job_history (id, job_id, event_type, details, created_at)
+                SELECT
+                    gen_random_uuid()::TEXT,
+                    id,
+                    'processing',
+                    jsonb_build_object(
+                        'worker_id', $2::TEXT,
+                        'lease_id', $3::TEXT || '-' || id,
+                        'batch_claim', TRUE,
+                        'organization_id', organization_id
+                    ),
+                    NOW()
+                FROM jobs WHERE id = ANY($1)
+                "#,
             )
+            .bind(&claimed)
+            .bind(worker_id)
+            .bind(&lease_id_prefix)
+            .execute(&*self.db)
             .await;
+            if let Err(e) = recorded {
+                warn!(error = %e, "Failed to record the history of claimed jobs");
+            }
         }
 
         if !jobs.is_empty() {

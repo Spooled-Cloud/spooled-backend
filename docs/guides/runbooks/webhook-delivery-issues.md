@@ -20,7 +20,7 @@
   `"format": "slack"`, `"discord"` or `"teams"` (a Teams *Workflows* / Power Automate URL expects an
   Adaptive Card and rejects the `teams` MessageCard too). Check with
   `SELECT id, url, format FROM outgoing_webhooks WHERE id = '<webhook id>';`
-- A `workflow.completed` / `workflow.failed` that never arrived: a scheduler pass announces them (see the
+- A `workflow.completed` / `workflow.failed` / `workflow.cancelled` that never arrived: a scheduler pass announces them (see the
   [webhooks guide](../webhooks.md#when-workflow-outcomes-are-announced)). A scheduler that was down for
   over an hour, or a workflow retried within about 10 seconds of failing, loses the event, and nothing
   re-sends it. Read the state with `GET /api/v1/workflows/{id}` instead.

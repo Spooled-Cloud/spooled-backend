@@ -352,7 +352,8 @@ deliveries per webhook are returned in any case — export anything you need to 
 | `job.deadlettered` | Job moved to the dead-letter queue. Sent next to every `job.failed` whose `data.status` is `deadletter`, with the same `data` |
 | `job.retried` | A `failed`, `deadletter` or `cancelled` job put back to `pending` by `POST /api/v1/jobs/{id}/retry`, `POST /api/v1/jobs/dlq/retry` or `POST /api/v1/workflows/{id}/retry`; `data.old_status` is the status it left, `data.source` the endpoint (`job_retry`, `dlq_retry`, `workflow_retry`) |
 | `workflow.completed` | Workflow finished with no failed or dead-lettered job. See below |
-| `workflow.failed` | Workflow finished with at least one failed or dead-lettered job (a cancelled workflow sends neither). See below |
+| `workflow.failed` | Workflow finished with at least one failed or dead-lettered job. See below |
+| `workflow.cancelled` | Workflow cancelled: by a request, or because one of its jobs was cancelled and none failed. Its waiting jobs send `job.cancelled` too. See below |
 | `queue.paused` | Queue paused |
 | `queue.resumed` | Queue resumed |
 | `worker.registered` | New worker connected |
@@ -361,8 +362,8 @@ deliveries per webhook are returned in any case — export anything you need to 
 
 #### When workflow outcomes are announced
 
-`workflow.completed` and `workflow.failed` are not sent by the request that settles the workflow's last
-job. A scheduler pass, every 10 seconds, announces the workflows that ended since the last one, and stores
+`workflow.completed`, `workflow.failed` and `workflow.cancelled` are not sent by the request that cancels
+the workflow or settles its last job. A scheduler pass, every 10 seconds, announces the workflows that ended since the last one, and stores
 the deliveries together with the mark that the outcome was announced. So:
 
 - **Each outcome is announced once,** also with several Spooled instances and over a restart. Its
@@ -389,7 +390,7 @@ Every event uses the envelope below; only `data` differs.
 {"job_id": "job_xxx", "queue_name": "emails", "status": "pending", "old_status": "deadletter",
  "source": "dlq_retry", "workflow_id": "wf_xxx"}
 
-// workflow.completed / workflow.failed
+// workflow.completed / workflow.failed / workflow.cancelled
 {"workflow_id": "wf_xxx", "name": "nightly-export", "status": "failed", "total_jobs": 5,
  "completed_jobs": 3, "failed_jobs": 2, "created_at": "2026-10-12T00:00:00Z",
  "started_at": "2026-10-12T00:00:12Z", "completed_at": "2026-10-12T00:03:40Z",
@@ -403,7 +404,7 @@ Every event uses the envelope below; only `data` differs.
 - `job.retried`: `old_status` is `failed`, `deadletter` or `cancelled` (a dependent that comes back
   with the job it waits for; its `status` is `scheduled` when it is planned for later); `source` is `job_retry`, `dlq_retry` or `workflow_retry`; `workflow_id` is present
   only for a workflow job. One event per job, sent after the retry committed.
-- `workflow_id` in `workflow.completed` / `workflow.failed` is the id to pass to
+- `workflow_id` in the `workflow.*` events is the id to pass to
   `GET /api/v1/workflows/{id}`.
 
 ### Outgoing Webhook Format
@@ -505,7 +506,8 @@ the requests. Delivery order is not guaranteed — use the event `created_at` if
 **When at least 20 deliveries in a row have failed over at least 24 hours, Spooled disables the webhook.** An
 outage of minutes or hours does not. The webhook is then set to `enabled: false` with
 `last_status: "auto_disabled"`, and `disabled_reason` says since when it failed and with what error. It
-receives no events until you switch it on again.
+receives no events until you switch it on again. The confirmed billing email of the organization gets one
+mail about it, if the server has a mail provider.
 
 `last_status` is `success` or `failed` (the last attempt), or `auto_disabled`. Poll the webhook, or watch
 for `failure_count` climbing, to notice early:

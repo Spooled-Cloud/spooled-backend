@@ -527,7 +527,7 @@ curl -X POST http://localhost:8080/api/v1/outgoing-webhooks \
   }'
 ```
 
-`format` is `json` (the default: the signed event envelope), `slack`, `discord` or `teams`; a chat format sends one short message so the chat service's incoming-webhook URL works as it is. Events: `job.created`, `job.started`, `job.completed`, `job.failed`, `job.cancelled`, `job.deadlettered`, `job.retried`, `queue.paused`, `queue.resumed`, `worker.registered`, `worker.deregistered`, `schedule.triggered`, `workflow.completed` and `workflow.failed` (see [docs/guides/webhooks.md](docs/guides/webhooks.md)).
+`format` is `json` (the default: the signed event envelope), `slack`, `discord` or `teams`; a chat format sends one short message so the chat service's incoming-webhook URL works as it is. Events: `job.created`, `job.started`, `job.completed`, `job.failed`, `job.cancelled`, `job.deadlettered`, `job.retried`, `queue.paused`, `queue.resumed`, `worker.registered`, `worker.deregistered`, `schedule.triggered`, `workflow.completed`, `workflow.failed` and `workflow.cancelled` (see [docs/guides/webhooks.md](docs/guides/webhooks.md)).
 
 A delivery is stored before it is sent, survives a restart and is repeated up to five times over about half an hour (`OUTGOING_WEBHOOK_MAX_ATTEMPTS`): it arrives at least once, always with the same `id`. When at least 20 deliveries in a row have failed over at least 24 hours the webhook is disabled automatically (`enabled: false`, `last_status: "auto_disabled"`, the reason in `disabled_reason`) and receives no further events until you re-enable it with `PUT /api/v1/outgoing-webhooks/{id}` and `{"enabled": true}`. See [docs/guides/webhooks.md](docs/guides/webhooks.md).
 

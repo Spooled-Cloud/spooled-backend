@@ -29,7 +29,6 @@ const ORGANIZATIONS: &str = include_str!("../src/api/handlers/organizations.rs")
 const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 const WORKFLOW_HANDLERS: &str = include_str!("../src/api/handlers/workflows.rs");
 const SCHEDULER: &str = include_str!("../src/scheduler/mod.rs");
-const QUEUE: &str = include_str!("../src/queue/mod.rs");
 const JOBS_HANDLER: &str = include_str!("../src/api/handlers/jobs.rs");
 const INITIAL_SCHEMA: &str = include_str!("../migrations/20241209000001_initial_schema.sql");
 const PARTITIONED_JOBS: &str = include_str!("../migrations/20241209000009_partitioned_jobs.sql");
@@ -477,10 +476,6 @@ fn scale_costs_are_recorded_as_deferred() {
         SCHEDULER
             .contains("AND (child.dependencies_met = FALSE OR child.dependencies_met IS NULL)"),
         "the dependency sweep changed: update BEJOB-21 and dataflows/jobs-queue.md"
-    );
-    assert!(
-        QUEUE.contains("// Record history for each claimed job (batch operation"),
-        "dequeue_batch changed how it records history: update BEJOB-21"
     );
 
     assert_finding(

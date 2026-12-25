@@ -4,6 +4,7 @@
 
 pub mod tracing_config;
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -21,7 +22,7 @@ use prometheus::{
     Registry, TextEncoder,
 };
 use sqlx::PgPool;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
 use crate::outgoing_webhooks::service::OutgoingWebhookService;
 
@@ -29,14 +30,21 @@ use crate::outgoing_webhooks::service::OutgoingWebhookService;
 #[allow(unused_imports)]
 pub use tracing_config::{init_tracing as init_tracing_with_config, TracingConfig};
 
-/// Initialize tracing/logging with defaults
-pub fn init_tracing() {
+/// Start the log: JSON lines, or text to read.
+pub fn init_tracing(json: bool) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("spooled_backend=debug,tower_http=debug,sqlx=warn"));
 
+    let lines = tracing_subscriber::fmt::layer();
+    let lines = if json {
+        lines.json().boxed()
+    } else {
+        // Colours only for somebody who looks at a terminal.
+        lines.with_ansi(std::io::stdout().is_terminal()).boxed()
+    };
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().json())
+        .with(lines)
         .init();
 }
 

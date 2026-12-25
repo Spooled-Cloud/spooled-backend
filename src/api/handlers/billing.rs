@@ -97,12 +97,13 @@ fn stripe_http_client() -> AppResult<reqwest::Client> {
     Ok(CLIENT.get_or_init(|| client).clone())
 }
 
-/// Checkout Session metadata key naming the organization that started it.
+/// Checkout Session metadata key naming the organization a checkout is for.
 ///
-/// Only `POST /billing/checkout` sets it, with the Stripe secret key, for the
-/// authenticated organization. A Payment Link URL can set
-/// `client_reference_id` but not metadata, so this key is what makes a
-/// completed checkout trustworthy.
+/// `POST /billing/checkout` sets it, with the Stripe secret key, for the
+/// authenticated organization. On a Payment Link the operator can set it in Stripe,
+/// which copies it to the sessions of the link. The address of a link can carry a
+/// `client_reference_id` but no metadata, so this key is what makes a completed
+/// checkout trustworthy.
 const CHECKOUT_ORG_METADATA_KEY: &str = "spooled_org_id";
 
 /// Where Checkout sends the customer back to when `FRONTEND_URL` is not set.
@@ -197,14 +198,14 @@ pub async fn create_portal(
     State(state): State<AppState>,
     Extension(context): Extension<ApiKeyContext>,
     Json(request): Json<CreatePortalRequest>,
-) -> AppResult<Json<CreatePortalResponse>> {
+) -> Result<Json<CreatePortalResponse>, CheckoutError> {
     require_unrestricted_key(&context, "open the billing portal")?;
 
-    let stripe_secret = state
-        .stripe
-        .secret_key
-        .as_ref()
-        .ok_or_else(|| AppError::Internal("Stripe is not configured".to_string()))?;
+    let Some(stripe_secret) = state.stripe.secret_key.as_deref() else {
+        return Err(CheckoutError::Unavailable(
+            "Billing is not configured".to_string(),
+        ));
+    };
 
     // Reject open redirects: Stripe sends the user to return_url after the
     // portal. Without an origin allowlist any API-key holder can mint a portal
@@ -225,7 +226,8 @@ pub async fn create_portal(
     let Some((Some(customer_id),)) = customer_id else {
         return Err(AppError::BadRequest(
             "No billing account found. Please subscribe to a plan first.".to_string(),
-        ));
+        )
+        .into());
     };
 
     // Create billing portal session via Stripe API
@@ -247,26 +249,32 @@ pub async fn create_portal(
         form_params.push(("configuration", config_id));
     }
 
+    let unavailable = || {
+        CheckoutError::Unavailable(
+            "The billing portal is temporarily unavailable; try again".to_string(),
+        )
+    };
     let response = client
         .post(stripe_api_url("/v1/billing_portal/sessions"))
         .header("Authorization", format!("Bearer {}", stripe_secret))
         .form(&form_params)
         .send()
         .await
-        .map_err(|e| AppError::Internal(format!("Failed to create portal session: {}", e)))?;
+        .map_err(|e| {
+            error!(error = %e.without_url(), "Failed to create a Stripe portal session");
+            unavailable()
+        })?;
 
     if !response.status().is_success() {
         let error_text = response.text().await.unwrap_or_default();
         error!(error = %error_text, "Stripe portal session creation failed");
-        return Err(AppError::Internal(
-            "Failed to create billing portal session".to_string(),
-        ));
+        return Err(unavailable());
     }
 
-    let portal: StripePortalSession = response
-        .json()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to parse Stripe response: {}", e)))?;
+    let portal: StripePortalSession = response.json().await.map_err(|e| {
+        error!(error = %e.without_url(), "Stripe's portal session could not be read");
+        unavailable()
+    })?;
 
     info!(
         org_id = %context.organization_id,
@@ -303,7 +311,7 @@ struct StripeCheckoutSession {
     url: Option<String>,
 }
 
-/// Errors of `POST /billing/checkout`: the usual API errors, plus 503 for
+/// Errors of `POST /billing/checkout` and `/portal`: the usual API errors, plus 503 for
 /// "billing is not available", which `AppError` has no variant for.
 #[derive(Debug)]
 pub enum CheckoutError {
@@ -1189,47 +1197,20 @@ struct StripeEventData {
     object: serde_json::Value,
 }
 
-/// Which organization a completed checkout is for, and how far the session can
-/// be trusted to say so.
-#[derive(Debug, PartialEq, Eq)]
-enum CheckoutOrgRef<'a> {
-    /// Session created by `POST /billing/checkout`: only this server can have
-    /// set `metadata.spooled_org_id`, and it set it to the authenticated org.
-    Trusted(&'a str),
-    /// Legacy Payment Link: `client_reference_id` is a URL parameter anyone can
-    /// set to any organization id.
-    Unverified(&'a str),
-}
-
 fn non_empty_str(value: &serde_json::Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn checkout_org_ref(session: &serde_json::Value) -> Option<CheckoutOrgRef<'_>> {
-    if let Some(org_id) = non_empty_str(&session["metadata"][CHECKOUT_ORG_METADATA_KEY]) {
-        return Some(CheckoutOrgRef::Trusted(org_id));
-    }
-    non_empty_str(&session["client_reference_id"]).map(CheckoutOrgRef::Unverified)
-}
-
-/// The email the payer gave at checkout.
-fn checkout_customer_email(session: &serde_json::Value) -> Option<&str> {
-    non_empty_str(&session["customer_details"]["email"])
-        .or_else(|| non_empty_str(&session["customer_email"]))
-}
-
 /// Handle checkout.session.completed and checkout.session.async_payment_succeeded
 ///
-/// Links the paying Stripe customer and subscription to the organization the
-/// checkout was for. How far that is trusted depends on who created the
-/// session (see [`CheckoutOrgRef`]):
-/// - created by `POST /billing/checkout`: link the organization and cancel the
-///   subscription it replaces (an upgrade);
-/// - legacy Payment Link: link only an organization without a live
-///   subscription whose verified billing email is the email the payer gave,
-///   and never cancel anything. Otherwise anyone who learned an organization id
-///   could pay for a plan, take over its billing and have the backend cancel
-///   its real subscription.
+/// Links the paying Stripe customer and subscription to the organization that
+/// `metadata.spooled_org_id` names, and cancels the subscription this one replaces.
+/// The payer can change none of the metadata: `POST /billing/checkout` sets it for the
+/// authenticated organization, and on a Payment Link the operator does, in Stripe.
+///
+/// Nothing else names an organization. `client_reference_id` is a part of the link's
+/// address and the email is what the payer types, so with them a stranger could attach
+/// their subscription to an organization of somebody else.
 async fn handle_checkout_completed(state: &AppState, event: &StripeEvent) -> AppResult<()> {
     let session = &event.data.object;
 
@@ -1248,33 +1229,35 @@ async fn handle_checkout_completed(state: &AppState, event: &StripeEvent) -> App
         return Ok(());
     }
 
-    let Some(org_ref) = checkout_org_ref(session) else {
-        info!(event_id = %event.id, "Ignoring checkout session without an organization reference");
+    let customer_id = session["customer"].as_str();
+    let subscription_id = session["subscription"].as_str();
+    let Some(org_id) = non_empty_str(&session["metadata"][CHECKOUT_ORG_METADATA_KEY]) else {
+        // Of a Payment Link, or of another product on the same Stripe account.
+        warn!(
+            event_id = %event.id,
+            customer_id = customer_id,
+            subscription_id = subscription_id,
+            payment_link = session["payment_link"].as_str(),
+            "A checkout was paid that names no organization, so nothing was changed. If it was \
+             meant for one, link it with PATCH /api/v1/admin/organizations/{{id}} \
+             (stripe_customer_id and stripe_subscription_id), or cancel and refund it in Stripe"
+        );
         return Ok(());
     };
-    let Some(customer_id) = session["customer"].as_str() else {
+    let Some(customer_id) = customer_id else {
         warn!(event_id = %event.id, "Ignoring checkout session without a customer");
         return Ok(());
     };
-    let subscription_id = session["subscription"].as_str();
-
-    match org_ref {
-        CheckoutOrgRef::Trusted(org_id) => {
-            let session_id = session["id"].as_str().unwrap_or("");
-            link_own_checkout(
-                state,
-                event,
-                org_id,
-                session_id,
-                customer_id,
-                subscription_id,
-            )
-            .await
-        }
-        CheckoutOrgRef::Unverified(org_id) => {
-            link_payment_link_checkout(state, event, org_id, customer_id, subscription_id).await
-        }
-    }
+    let session_id = session["id"].as_str().unwrap_or("");
+    link_own_checkout(
+        state,
+        event,
+        org_id,
+        session_id,
+        customer_id,
+        subscription_id,
+    )
+    .await
 }
 
 /// What a paid checkout found when it came to link its subscription.
@@ -1291,7 +1274,7 @@ enum CheckoutLink {
     Outdated,
 }
 
-/// Link a paid checkout that `POST /billing/checkout` created.
+/// Link a paid checkout that names its organization in its metadata.
 ///
 /// The customer has paid, so every way out of here either gives the
 /// organization the subscription or stops it from charging again.
@@ -1529,95 +1512,22 @@ async fn stop_checkout_without_organization(
     Ok(())
 }
 
-/// Link a paid checkout of a legacy Payment Link, if the payer gave the
-/// organization's verified billing email.
-///
-/// Stripe does not check that address, and the organization is named by a URL
-/// parameter anyone can edit. So this never replaces anything: not a live or
-/// unpaid subscription, and not a paid plan an operator set.
-async fn link_payment_link_checkout(
-    state: &AppState,
-    event: &StripeEvent,
-    org_id: &str,
-    customer_id: &str,
-    subscription_id: Option<&str>,
-) -> AppResult<()> {
-    let linked = sqlx::query(
-        r#"
-        UPDATE organizations
-        SET stripe_customer_id = $1,
-            stripe_subscription_id = COALESCE($2, stripe_subscription_id),
-            stripe_subscription_status = CASE
-                WHEN stripe_subscription_id = COALESCE($2, stripe_subscription_id)
-                THEN stripe_subscription_status
-            END,
-            stripe_last_event_at = $3,
-            updated_at = NOW()
-        WHERE id = $4
-          AND plan_tier <> 'deleted'
-          AND (stripe_last_event_at IS NULL OR stripe_last_event_at <= $3)
-          -- The payer gave the organization's verified billing email ...
-          AND billing_email_verified_at IS NOT NULL
-          AND lower(btrim(billing_email)) = lower(btrim($5))
-          -- ... and the organization pays for nothing and was given nothing (a
-          -- retry of this same checkout is not a takeover).
-          AND (stripe_subscription_id = $2
-               OR ((stripe_subscription_id IS NULL
-                    OR COALESCE(stripe_subscription_status, '')
-                       IN ('canceled', 'cancelled', 'incomplete_expired'))
-                   AND plan_tier = 'free'
-                   AND NOT EXISTS (SELECT 1 FROM operator_plans
-                                   WHERE organization_id = organizations.id)))
-        "#,
-    )
-    .bind(customer_id)
-    .bind(subscription_id)
-    .bind(event_created_at(event))
-    .bind(org_id)
-    .bind(checkout_customer_email(&event.data.object))
-    .execute(state.db.pool())
-    .await?
-    .rows_affected()
-        > 0;
-
-    if !linked {
-        // Somebody pays for this and gets nothing: an operator has to look at it.
-        error!(
-            org_id = %org_id,
-            customer_id = %customer_id,
-            subscription_id = ?subscription_id,
-            event_id = %event.id,
-            "Not linking a Payment Link checkout: the payer's email is not the org's verified \
-             billing email, the org has a subscription or a plan set by an operator, the org is \
-             missing, or a newer billing event was applied. Link it by hand, or cancel and refund it \
-             in Stripe"
-        );
-        return Ok(());
-    }
-
-    info!(org_id = %org_id, customer_id = %customer_id, "Linked a Payment Link checkout to its organization");
-    match subscription_id {
-        Some(subscription_id) => {
-            reconcile_org_from_subscription_id(state, org_id, subscription_id).await
-        }
-        None => Ok(()),
-    }
-}
-
-/// Cancel the subscriptions that server-created checkouts replaced for this
-/// organization, forgetting each one once Stripe confirms.
+/// Cancel the subscriptions that checkouts replaced for this organization, forgetting
+/// each one once Stripe confirms. The one place where unused time is credited
+/// ([`cancel_replaced_subscription`]).
 ///
 /// Returns the first failure, so the webhook answers 5xx and Stripe redelivers
 /// the event; the redelivery tries the remaining cancels again.
 async fn cancel_superseded_subscriptions(state: &AppState, org_id: &str) -> AppResult<()> {
-    let row: Option<(Vec<String>, Option<String>)> = sqlx::query_as(
-        "SELECT stripe_superseded_subscription_ids, stripe_subscription_id \
+    let row: Option<(Vec<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT stripe_superseded_subscription_ids, stripe_subscription_id, \
+                CASE WHEN stripe_subscription_status = 'active' THEN stripe_customer_id END \
          FROM organizations WHERE id = $1",
     )
     .bind(org_id)
     .fetch_optional(state.db.pool())
     .await?;
-    let Some((superseded, current)) = row else {
+    let Some((superseded, current, paying_customer)) = row else {
         // The organization was deleted. Delete already canceled this list
         // (see `cancel_subscription_before_org_delete`), so a checkout retry
         // has nothing left to cancel and must ACK rather than retry for days.
@@ -1634,7 +1544,10 @@ async fn cancel_superseded_subscriptions(state: &AppState, org_id: &str) -> AppR
         } else {
             info!(org_id = %org_id, subscription_id = %subscription_id,
                 "Canceling the subscription a checkout replaced");
-            if let Err(e) = cancel_stripe_subscription(state, &subscription_id).await {
+            if let Err(e) =
+                cancel_replaced_subscription(state, &subscription_id, paying_customer.as_deref())
+                    .await
+            {
                 error!(org_id = %org_id, subscription_id = %subscription_id, error = %e,
                     "Failed to cancel a superseded subscription; Stripe will redeliver the event to retry");
                 failure.get_or_insert(e);
@@ -1898,11 +1811,226 @@ pub(crate) async fn reconcile_org_from_subscription_id(
     ))
 }
 
-/// Cancel a Stripe subscription immediately.
+/// How long finding out whether the unused time was paid may take. After it the
+/// subscription is canceled without a credit.
+const CREDIT_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The Stripe API version [`unused_time_was_paid`] reads its objects in, so that a
+/// change of the account's version cannot give a field another meaning.
+const CREDIT_CHECK_STRIPE_VERSION: &str = "2025-03-31.basil";
+
+/// Cancel a subscription that another one replaced, and let Stripe credit the rest of
+/// its period to the balance of the same customer, which pays for the next invoices.
+/// A balance is never paid out.
+///
+/// The credit is given only for a period that was certainly paid
+/// ([`unused_time_was_paid`]) and to `customer`, who pays for the new subscription. Any
+/// doubt, error or delay means a cancel without it: the change of the plan never waits
+/// for a credit. Stripe ends a subscription once, so repeated events, two servers or a
+/// restart between the calls cannot credit it twice (idempotency keys have no effect
+/// on a DELETE).
+async fn cancel_replaced_subscription(
+    state: &AppState,
+    subscription_id: &str,
+    customer: Option<&str>,
+) -> AppResult<()> {
+    let paid = tokio::time::timeout(
+        CREDIT_CHECK_TIMEOUT,
+        unused_time_was_paid(state, subscription_id, customer),
+    )
+    .await
+    .unwrap_or_else(|_| Err("Stripe did not answer in time".to_string()));
+    match paid {
+        Ok(()) => {
+            let credit = "?prorate=true&invoice_now=true";
+            match delete_stripe_subscription(state, subscription_id, credit).await {
+                Ok(()) => {
+                    info!(subscription_id = %subscription_id,
+                        "The unused time of a replaced subscription was credited");
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!(subscription_id = %subscription_id, error = %e,
+                        "Stripe did not cancel a replaced subscription with a credit; canceling it without");
+                }
+            }
+        }
+        Err(reason) => {
+            info!(subscription_id = %subscription_id, reason = %reason,
+                "Canceling a replaced subscription without a credit");
+        }
+    }
+    cancel_stripe_subscription(state, subscription_id).await
+}
+
+/// Whether `customer` paid in full, by card or bank, for the period the subscription is
+/// in, and the money is still here. `Err` says what speaks against it.
+async fn unused_time_was_paid(
+    state: &AppState,
+    subscription_id: &str,
+    customer: Option<&str>,
+) -> Result<(), String> {
+    let customer = customer.ok_or("the new subscription is not active")?;
+    let subscription = read_for_credit(
+        state,
+        &format!("/v1/subscriptions/{subscription_id}?expand%5B%5D=latest_invoice.payments"),
+    )
+    .await?;
+    let (payment_intent, amount) =
+        payment_of_running_period(&subscription, customer, Utc::now().timestamp())?;
+    let payment = read_for_credit(
+        state,
+        &format!("/v1/payment_intents/{payment_intent}?expand%5B%5D=latest_charge"),
+    )
+    .await?;
+    payment_still_stands(&payment, amount)?;
+    Ok(())
+}
+
+async fn read_for_credit(state: &AppState, path: &str) -> Result<serde_json::Value, String> {
+    let secret = state.stripe.secret_key.as_ref().ok_or("no Stripe key")?;
+    let client = stripe_http_client().map_err(|e| e.to_string())?;
+    let response = client
+        .get(stripe_api_url(path))
+        .header("Authorization", format!("Bearer {secret}"))
+        .header("Stripe-Version", CREDIT_CHECK_STRIPE_VERSION)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| e.without_url().to_string())?;
+    response
+        .json()
+        .await
+        .map_err(|e| e.without_url().to_string())
+}
+
+/// The only element of a Stripe list, if the list is there and has exactly one.
+fn only_one(list: &serde_json::Value) -> Option<&serde_json::Value> {
+    match list["data"].as_array()?.as_slice() {
+        [one] if list["has_more"] == false => Some(one),
+        _ => None,
+    }
+}
+
+/// The payment intent, and its amount, that paid for the period `subscription` is in.
+///
+/// Everything has to be there and as expected. What a customer paid from their balance,
+/// with a discount, by hand or for another price is not credited: the credit that
+/// Stripe works out could then be more than the money that came in.
+fn payment_of_running_period<'a>(
+    subscription: &'a serde_json::Value,
+    customer: &str,
+    now: i64,
+) -> Result<(&'a str, i64), &'static str> {
+    let ensure = |holds: bool, doubt| if holds { Ok(()) } else { Err(doubt) };
+    ensure(subscription["customer"] == customer, "another customer")?;
+    ensure(subscription["status"] == "active", "not active")?;
+    ensure(
+        subscription["pause_collection"].is_null(),
+        "its payments are paused",
+    )?;
+    ensure(
+        subscription["trial_end"]
+            .as_i64()
+            .is_none_or(|end| end <= now),
+        "in a trial",
+    )?;
+
+    let item = only_one(&subscription["items"]).ok_or("not exactly one item")?;
+    let price = &item["price"];
+    ensure(
+        price["billing_scheme"] == "per_unit" && price["recurring"]["usage_type"] == "licensed",
+        "not a fixed price",
+    )?;
+    let full_price = price["unit_amount"]
+        .as_i64()
+        .zip(item["quantity"].as_i64())
+        .and_then(|(amount, quantity)| amount.checked_mul(quantity))
+        .filter(|amount| *amount > 0)
+        .ok_or("no price")?;
+    let (start, end) = (
+        item["current_period_start"].as_i64().ok_or("no period")?,
+        item["current_period_end"].as_i64().ok_or("no period")?,
+    );
+    ensure(start <= now && now < end, "its period is over")?;
+
+    let invoice = &subscription["latest_invoice"];
+    ensure(
+        invoice["status"] == "paid",
+        "its last invoice is not a paid one",
+    )?;
+    ensure(
+        invoice["currency"].is_string() && invoice["currency"] == price["currency"],
+        "another currency",
+    )?;
+    let line = only_one(&invoice["lines"]).ok_or("its last invoice has not exactly one line")?;
+    ensure(
+        line["period"]["start"] == start && line["period"]["end"] == end,
+        "its last invoice is for another period",
+    )?;
+    ensure(line["amount"] == full_price, "another price was paid")?;
+    let amount = invoice["amount_paid"].as_i64().ok_or("no amount")?;
+    ensure(
+        amount >= full_price && invoice["total"] == amount,
+        "not paid in full",
+    )?;
+    ensure(
+        invoice["pre_payment_credit_notes_amount"] == 0
+            && invoice["post_payment_credit_notes_amount"] == 0,
+        "it has a credit note",
+    )?;
+
+    let payment = only_one(&invoice["payments"]).ok_or("not exactly one payment")?;
+    ensure(
+        payment["status"] == "paid" && payment["amount_paid"] == amount,
+        "the payment is not complete",
+    )?;
+    ensure(
+        payment["payment"]["type"] == "payment_intent",
+        "not paid through Stripe",
+    )?;
+    let intent = payment["payment"]["payment_intent"]
+        .as_str()
+        .ok_or("no payment intent")?;
+    Ok((intent, amount))
+}
+
+/// Whether the money arrived, and nobody took it back or tries to.
+fn payment_still_stands(payment: &serde_json::Value, amount: i64) -> Result<(), &'static str> {
+    let charge = &payment["latest_charge"];
+    if payment["status"] != "succeeded"
+        || payment["amount_received"]
+            .as_i64()
+            .is_none_or(|received| received < amount)
+        || charge["paid"] != true
+        || charge["status"] != "succeeded"
+    {
+        return Err("the money has not arrived");
+    }
+    if charge["refunded"] != false || charge["amount_refunded"] != 0 {
+        return Err("it was refunded");
+    }
+    if charge["disputed"] != false {
+        return Err("it is disputed");
+    }
+    Ok(())
+}
+
+/// Cancel a Stripe subscription immediately, without a credit.
 ///
 /// Used as the double-billing backstop: when a checkout supersedes an existing
 /// subscription, the old one must not keep charging the customer.
 async fn cancel_stripe_subscription(state: &AppState, subscription_id: &str) -> AppResult<()> {
+    delete_stripe_subscription(state, subscription_id, "").await
+}
+
+/// End a subscription now, with the parameters in `query`. One that has already ended
+/// is a success.
+async fn delete_stripe_subscription(
+    state: &AppState,
+    subscription_id: &str,
+    query: &str,
+) -> AppResult<()> {
     let stripe_secret = state
         .stripe
         .secret_key
@@ -1912,7 +2040,7 @@ async fn cancel_stripe_subscription(state: &AppState, subscription_id: &str) -> 
     // The shared client times out: a hung Stripe call must not hang the
     // request that triggered the cancel (an organization delete waits on it).
     let client = stripe_http_client()?;
-    let url = stripe_api_url(&format!("/v1/subscriptions/{}", subscription_id));
+    let url = stripe_api_url(&format!("/v1/subscriptions/{subscription_id}{query}"));
 
     let response = client
         .delete(url)
@@ -3021,53 +3149,6 @@ mod tests {
             None
         };
         assert_eq!(tier.as_deref(), Some("free"));
-    }
-
-    #[test]
-    fn test_checkout_org_ref_trusts_only_server_metadata() {
-        // Server-created session: metadata wins over client_reference_id.
-        let session = serde_json::json!({
-            "client_reference_id": "org-from-url",
-            "metadata": { "spooled_org_id": "org-from-server" }
-        });
-        assert_eq!(
-            checkout_org_ref(&session),
-            Some(CheckoutOrgRef::Trusted("org-from-server"))
-        );
-
-        // Payment Link: only the URL parameter, which anyone can edit.
-        let link = serde_json::json!({ "client_reference_id": "org-from-url", "metadata": {} });
-        assert_eq!(
-            checkout_org_ref(&link),
-            Some(CheckoutOrgRef::Unverified("org-from-url"))
-        );
-
-        // Blank values reference nothing.
-        let blank = serde_json::json!({
-            "client_reference_id": " ",
-            "metadata": { "spooled_org_id": "" }
-        });
-        assert_eq!(checkout_org_ref(&blank), None);
-        assert_eq!(checkout_org_ref(&serde_json::json!({})), None);
-    }
-
-    #[test]
-    fn test_checkout_customer_email_prefers_customer_details() {
-        let session = serde_json::json!({
-            "customer_details": { "email": "payer@example.com" },
-            "customer_email": "prefilled@example.com"
-        });
-        assert_eq!(checkout_customer_email(&session), Some("payer@example.com"));
-
-        let prefilled = serde_json::json!({
-            "customer_details": { "email": null },
-            "customer_email": "prefilled@example.com"
-        });
-        assert_eq!(
-            checkout_customer_email(&prefilled),
-            Some("prefilled@example.com")
-        );
-        assert_eq!(checkout_customer_email(&serde_json::json!({})), None);
     }
 
     #[test]

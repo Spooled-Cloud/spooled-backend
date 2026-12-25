@@ -92,6 +92,8 @@ pub(crate) async fn verify(token: &str, hash: &str) -> anyhow::Result<bool> {
     let token = token.to_owned();
     let hash = hash.to_owned();
     run_bounded(&VERIFY_PERMITS, move || {
+        #[cfg(feature = "test-hooks")]
+        test_hooks::VERIFIES.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         match bcrypt::verify(token, &hash) {
             Ok(matched) => {
@@ -345,6 +347,12 @@ pub mod test_hooks {
 
     pub(super) static SPEED_PINNED: AtomicBool = AtomicBool::new(false);
     pub(super) static WAIT_MARGIN_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    pub(super) static VERIFIES: AtomicU64 = AtomicU64::new(0);
+
+    /// How many verifies ran in this process.
+    pub fn verifies() -> u64 {
+        VERIFIES.load(Ordering::Relaxed)
+    }
 
     /// Fix the verify speed the turn wait is estimated from; measured verifies
     /// no longer move it.

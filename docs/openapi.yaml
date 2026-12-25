@@ -217,9 +217,10 @@ paths:
         `jobs.scheduled` counts jobs waiting out a retry backoff and is not part of
         `jobs.pending`. `workers.total` is every worker of the organization (offline ones
         included); `workers.healthy` are those with status `healthy` and a heartbeat in the last
-        two minutes, and `workers.unhealthy` is the difference. `queues` lists the queues in
-        `queue_config` (a paused queue with no jobs too) and the queues that have jobs, paused
-        ones first, then by name, at most 20.
+        two minutes, `workers.unhealthy` is the difference, and `workers.offline` are those that
+        signed off or sent none for two minutes. `queues` lists the queues in `queue_config` (a
+        paused queue with no jobs too) and the queues that have jobs, at most 20: paused ones
+        first, then those with the most pending and processing jobs, then by name.
       operationId: dashboardData
       security:
         - bearerAuth: []
@@ -723,11 +724,10 @@ paths:
         `<FRONTEND_URL>/account/billing?checkout=success` or `?checkout=cancel`
         (`FRONTEND_URL` defaults to `https://spooled.cloud`).
 
-        Replaces the public Stripe Payment Links, whose `client_reference_id` URL parameter
-        anyone can edit. A legacy Payment Link checkout is still accepted by the webhook, but
-        it links only an organization on the free plan, without a live or unpaid subscription
-        and without a plan set by an operator, whose verified billing email the payer used, and
-        it never cancels a subscription.
+        A paid checkout replaces the subscription the organization has: that one is cancelled at
+        once, and its unused time becomes a credit for the next invoices of the same customer if
+        the running period was paid in full. There is no refund, and no credit for a trial or for
+        a discounted, an unpaid or a refunded period.
 
         Deleting the organization closes its checkout pages that are still open. If one is paid
         all the same, its new subscription is cancelled.
@@ -813,6 +813,12 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '422':
           $ref: '#/components/responses/InvalidBody'
+        '503':
+          description: '`SERVICE_UNAVAILABLE`: Stripe is not configured, or the call to it failed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/v1/billing/webhook:
     post:
@@ -830,11 +836,10 @@ paths:
           `customer.subscription.deleted`
         - `invoice.paid`, `invoice.payment_failed`
 
-        A completed checkout is trusted only when it carries the organization in its metadata
-        (created by `POST /billing/checkout`). Any other checkout (a legacy Payment Link) links
-        only an organization on the free plan, without a live or unpaid subscription and without
-        a plan set by an operator, whose verified billing email the payer used, and never cancels
-        a subscription.
+        A completed checkout is linked to the organization that its metadata names in
+        `spooled_org_id`: `POST /billing/checkout` sets it, and an operator can set it on a
+        Payment Link in Stripe. Any other checkout is acknowledged and changes nothing; the log
+        names its ids, so that an operator can link it with `PATCH /admin/organizations/{id}`.
 
         Stripe delivers events in any order and dates them in whole seconds. An event older than
         the last one applied is acknowledged and changes nothing, a subscription that has ended
@@ -1177,7 +1182,8 @@ paths:
         Confirms the billing email with the code sent by
         `POST /api/v1/organizations/billing-email/verification`. Confirming a
         pending address makes it the confirmed `billing_email` and clears
-        `pending_billing_email`. A code is bound to the address it was sent to;
+        `pending_billing_email`; the former address gets a mail that says so. A
+        code is bound to the address it was sent to;
         changing the billing email again invalidates it. Five wrong attempts
         burn a code; ask for a new one then.
       operationId: verifyBillingEmail
@@ -2897,7 +2903,23 @@ paths:
     get:
       tags: [Workers]
       summary: List workers
+      description: |
+        The workers that serve only queues the key may use. Workers that sent a heartbeat in the
+        last two minutes come first, the newest registration on top, then the others by their last
+        heartbeat. The `X-Has-More` header says whether another page follows.
       operationId: listWorkers
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            maximum: 100
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
       responses:
         '200':
           description: List of workers
@@ -2918,9 +2940,10 @@ paths:
       summary: Register worker
       description: |
         Registers a worker, or updates it when `worker_id` names a worker this organization
-        already holds. The plan's `max_workers` limit counts healthy and degraded workers
-        plus draining workers that sent a heartbeat in the last 2 minutes; re-registering a
-        counted id does not take a second slot.
+        already holds. The plan's `max_workers` limit counts the healthy, degraded and draining
+        workers that sent a heartbeat in the last 90 seconds; re-registering a counted id does
+        not take a second slot. So a worker that stopped without deregistering gets in again at
+        once under the same `worker_id`, and under a new one after at most 90 seconds.
 
         `queue_name` follows the claim rules: 1-100 characters of letters, digits, `-`, `_` and
         `.`, not starting with `.` or `-` (`400 VALIDATION_ERROR` otherwise). A worker registered
@@ -2997,7 +3020,7 @@ paths:
       summary: Send heartbeat
       description: |
         Without `status` the worker keeps the one it has (`draining` included); an `offline` one
-        becomes `healthy`. A worker that was offline, or silent for two minutes, needs a free place
+        becomes `healthy`. A worker that was offline, or silent for 90 seconds, needs a free place
         under the plan's worker limit again. Without one it stays `offline`, with a `200`; it can
         still claim jobs.
       operationId: workerHeartbeat
@@ -4871,6 +4894,16 @@ components:
           nullable: true
           type: string
           format: date-time
+        last_run_status:
+          nullable: true
+          type: string
+          enum: [running, success, failed]
+          description: >-
+            How the last run went: `running` while its job has not ended, `success` when the job
+            completed, `failed` when the job was dead-lettered or cancelled or the run could not
+            create one. `null` when the schedule never ran, or when the job of the last run was
+            deleted since. Only in the answers of `GET /schedules` and `GET /schedules/{id}`,
+            since 0.1.135.
         next_run_at:
           nullable: true
           type: string
@@ -5388,6 +5421,10 @@ components:
           nullable: true
           type: string
           format: date-time
+        updated_at:
+          type: string
+          format: date-time
+          description: When the job last changed. Absent before 0.1.135.
 
     CreateJobRequest:
       type: object
@@ -5727,8 +5764,7 @@ components:
             Optional stable worker id. Supply the same value across restarts and
             registration upserts a single row, so a restarting worker reclaims
             its identity instead of leaving the old row to occupy the plan's
-            worker cap until the stale-worker reaper clears it (about two
-            minutes). Omit it and the server mints a UUID, which is the previous
+            worker cap until it has been silent for 90 seconds. Omit it and the server mints a UUID, which is the previous
             behaviour. An id belongs to its organization: another one may use
             the same. With a queue-scoped key, an id of a worker of this
             organization that serves a queue outside the key's scope is
@@ -6484,7 +6520,12 @@ components:
           description: Workers with status `healthy` and a heartbeat in the last two minutes.
         unhealthy:
           type: integer
-          description: '`total` minus `healthy`.'
+          description: '`total` minus `healthy`, so the offline workers too.'
+        offline:
+          type: integer
+          description: >-
+            Workers with status `offline`, or without a heartbeat in the last two minutes. Absent
+            before 0.1.135.
 
     RecentActivity:
       type: object
@@ -6656,6 +6697,7 @@ components:
               - job.retried
               - workflow.completed
               - workflow.failed
+              - workflow.cancelled
               - queue.paused
               - queue.resumed
               - worker.registered
@@ -6674,7 +6716,8 @@ components:
           description: >-
             Set to false automatically when at least 20 deliveries in a row have
             failed over at least 24 hours, together with last_status =
-            auto_disabled and a disabled_reason. Re-enable with
+            auto_disabled and a disabled_reason, and a mail to the confirmed
+            billing email of the organization. Re-enable with
             PUT /api/v1/outgoing-webhooks/{id} and {"enabled": true}; that is
             charged against the plan webhook cap and can return
             429 QUOTA_EXCEEDED.
@@ -6735,7 +6778,8 @@ components:
               `POST /api/v1/workflows/{id}/retry` (`data.old_status`, `data.source`), and the
               dependents that come back with it.
             - `workflow.completed` / `workflow.failed`: a workflow finished with no / at least
-              one failed or dead-lettered job (a cancelled workflow sends neither). Announced
+              one failed or dead-lettered job. `workflow.cancelled` (since 0.1.135): it was
+              cancelled, or a step of it was cancelled and none failed. Announced
               once per outcome by a scheduler pass every 10 s, which stores the deliveries with
               it. A failed workflow retried with `POST /api/v1/workflows/{id}/retry`
               before the next pass (within about 10 s) never announces that `workflow.failed`,
@@ -6746,7 +6790,7 @@ components:
             (`deadletter`) and `error`; `job.retried` has `job_id`, `queue_name`, `status`
             (`pending`), `old_status` (`failed`, `deadletter` or `cancelled`), `source`
             (`job_retry`, `dlq_retry` or `workflow_retry`) and, for a workflow job, `workflow_id`;
-            `workflow.completed` / `workflow.failed` have `workflow_id`, `name`, `status`,
+            `workflow.completed` / `workflow.failed` / `workflow.cancelled` have `workflow_id`, `name`, `status`,
             `total_jobs`, `completed_jobs`, `failed_jobs`, `created_at`, `started_at` (nullable),
             `completed_at` and `metadata` (nullable).
           items:
@@ -6761,6 +6805,7 @@ components:
               - job.retried
               - workflow.completed
               - workflow.failed
+              - workflow.cancelled
               - queue.paused
               - queue.resumed
               - worker.registered

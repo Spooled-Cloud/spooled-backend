@@ -9,6 +9,47 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.135] - 2026-12-24
+
+### Added
+
+- **The webhook event `workflow.cancelled`:** once for every workflow that was cancelled, by a request or because one of its steps was. Its data is that of `workflow.failed` with the status `cancelled`. Only `workflow.completed`
+  and `workflow.failed` existed, so whoever waited for the end of a workflow never heard of a cancelled one.
+- **`GET /workers` has pages:** `limit` (100 by default and at most), `offset` and the header `X-Has-More`, as `GET /queues` has them. Workers that report come first, in an order that stays the same between two pages. The
+  answer had the 100 workers with the newest heartbeats, and nothing said that there were more.
+- **`last_run_status` of a schedule** in `GET /schedules` and `GET /schedules/{id}`: `running`, `success`, `failed`, or `null` when it never ran or its last job was deleted.
+- **`updated_at` in the jobs of `GET /jobs`**, and `workers.offline` in `GET /dashboard`.
+- **Two mails about things nobody should miss.** The old address hears when the login address of an organization changes, and the login address hears when a webhook was switched off because its deliveries kept failing.
+  Neither is sent without a mail provider.
+
+### Changed
+
+- **Changing the plan through a checkout credits the unused time.** The old subscription was cancelled without anything for the rest of its month. Now that rest is credited to the balance of the same Stripe customer and pays
+  for the next invoices. Only a period that was paid in full through Stripe, and not refunded or disputed, is credited; there is no payout. See "Changing the plan through a checkout" in the operations guide.
+- **A Stripe Payment Link names its organization in its metadata** (`spooled_org_id`, set in Stripe) and then links like a checkout. A `client_reference_id` in the address of the link together with the email of the payer
+  is no longer enough: both are typed by the visitor. A payment that names no organization changes nothing, and the log says how to link it by hand.
+- **The queues on the dashboard** are the paused ones, then the ones with the most pending and processing jobs. After the paused ones they were sorted by name, and the list ends at 20, so a busy queue could be missing.
+- **A worker that vanished frees its place under the plan's worker limit after 90 seconds**, not two minutes. A restart under the same `worker_id` never had to wait.
+- **`JSON_LOGS=false` writes a log to read.** The setting was accepted and did nothing. Without it the log stays JSON.
+- **Prometheus 3.13.5 and Grafana 12.4.15** in the Compose files, from 2.48 and 10.2. Prometheus 3 reads the data of 2.48, but 2.48 cannot read it afterwards: back up the volume `prometheus_data` if you may want to go back.
+- **Less to write for every job:** two indexes that no statement needed are gone, a dead-lettered job is no longer copied into the table `dead_letter_queue`, which nothing read, and a claim of many jobs writes their history
+  in one statement. The table itself stays, empty.
+
+### Removed
+
+- `WORKER_FALLBACK_POLL_INTERVAL_SECS`, which did nothing. It may stay in a configuration.
+
+### Fixed
+
+- **Servers that started together could wait for each other for ten minutes.** One ran the migrations and the others asked for their turn, each in a transaction that stayed open. An index build that looked at the moment of such
+  an ask then waited for the end of that transaction, until the waiting server gave up. Every ask is now a transaction of its own, and a server of 0.1.134 that holds up a build this way is sent away: its start ends with an
+  error, and the next one waits or finds everything done.
+- **`POST /billing/portal` on a server without Stripe, or while Stripe does not answer,** is `503`, as for the checkout. It was `500`.
+- **Many requests with one API key at the moment its cache entry ended** each ran the slow check of the key. They share one.
+- **A stop of the server waited ten seconds for a client that watches the gRPC health.** The watch now ends after it has reported `NOT_SERVING`.
+- **A retry that lost a deadlock while it waited for the job limit** answered `500`. It runs again, and when it keeps losing the answer is `429` with `Retry-After`.
+- **A request with an old API key that had waited long behind another one** could run into the request timeout (`408`). It is answered `503` with `Retry-After`.
+
 ## [0.1.134] - 2026-12-24
 
 ### Added

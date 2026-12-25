@@ -347,10 +347,13 @@ const ACTIVE_JOBS_LOCK_WAIT: &str = "3s";
 pub const BUSY_RETRY_AFTER_SECS: u64 = 1;
 
 /// Error type for limit check failures (usable by HTTP, gRPC, etc.)
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum LimitCheckError {
     /// Database error during limit check
     Database(String),
+    /// Postgres rolled the transaction back because of a concurrent one (see
+    /// [`crate::db::is_conflict`]): it can run again.
+    Conflict(sqlx::Error),
     /// Job limit exceeded
     LimitExceeded(crate::config::LimitError),
     /// Too many requests of the org wait for the lock of a limit. Nothing was
@@ -370,7 +373,7 @@ impl std::fmt::Display for LimitCheckError {
         match self {
             LimitCheckError::Database(msg) => write!(f, "Database error: {}", msg),
             LimitCheckError::LimitExceeded(err) => write!(f, "{}", err),
-            LimitCheckError::Busy => write!(
+            LimitCheckError::Busy | LimitCheckError::Conflict(_) => write!(
                 f,
                 "Too many requests, please retry after {BUSY_RETRY_AFTER_SECS} seconds"
             ),
@@ -474,7 +477,10 @@ pub async fn lock_active_jobs(
     conn: &mut sqlx::PgConnection,
     org_id: &str,
 ) -> Result<Option<ActiveJobs>, LimitCheckError> {
-    let database = |e: sqlx::Error| LimitCheckError::Database(e.to_string());
+    let database = |e: sqlx::Error| match crate::db::is_conflict(&e) {
+        true => LimitCheckError::Conflict(e),
+        false => LimitCheckError::Database(e.to_string()),
+    };
     let (plan_tier, custom_limits): (String, Option<serde_json::Value>) =
         sqlx::query_as("SELECT plan_tier, custom_limits FROM organizations WHERE id = $1")
             .bind(org_id)
@@ -556,7 +562,7 @@ pub async fn check_active_jobs_added(
 pub fn limit_response(e: LimitCheckError) -> Response {
     match e {
         LimitCheckError::LimitExceeded(err) => LimitExceededResponse::from(err).into_response(),
-        LimitCheckError::Busy => {
+        LimitCheckError::Busy | LimitCheckError::Conflict(_) => {
             crate::error::AppError::RateLimitExceededWithRetry(BUSY_RETRY_AFTER_SECS)
                 .into_response()
         }
@@ -802,7 +808,9 @@ pub async fn check_payload_size(
                 tracing::error!(error = %msg, "Failed to get org plan tier");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
             }
-            LimitCheckError::LimitExceeded(_) | LimitCheckError::Busy => {
+            LimitCheckError::LimitExceeded(_)
+            | LimitCheckError::Busy
+            | LimitCheckError::Conflict(_) => {
                 // Not expected for payload checks; treat as internal mapping error
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
             }

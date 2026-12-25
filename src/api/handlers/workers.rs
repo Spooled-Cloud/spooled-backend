@@ -1,12 +1,15 @@
 //! Worker handlers
 
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
+    response::IntoResponse,
     Json,
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::api::handlers::jobs::{paged, split_page};
 use crate::api::middleware::limits::{
     check_resource_limit_conn, lock_resource, resource_room_conn,
 };
@@ -38,56 +41,63 @@ fn ensure_worker_in_scope(ctx: &ApiKeyContext, worker: &Worker) -> AppResult<()>
     }
 }
 
-/// List all workers
+#[derive(Debug, Default, Deserialize)]
+pub struct ListWorkersQuery {
+    /// At most, and by default, 100.
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// List the workers whose queues the key may use. The `X-Has-More` header says
+/// whether another page follows.
 ///
-/// Now filters by authenticated organization
-/// Now uses configurable limit constant
+/// Those that report come first, the newest registration before the others, then the
+/// silent ones by their last heartbeat. Ordered by the heartbeat alone, every worker
+/// changed its place all the time, and pages repeated some and left others out.
 pub async fn list(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
-) -> AppResult<Json<Vec<WorkerSummary>>> {
-    // Use constant instead of hardcoded value
-    let workers = if ctx.is_unrestricted() {
-        sqlx::query_as::<_, Worker>(concat!(
-            "SELECT ",
-            columns!(workers),
-            " FROM workers WHERE organization_id = $1 ORDER BY last_heartbeat DESC, id LIMIT $2"
-        ))
-        .bind(&ctx.organization_id)
-        .bind(MAX_WORKERS_PER_PAGE)
-        .fetch_all(state.db.pool())
-        .await?
-    } else {
-        // Every queue the worker serves (`queue_names`, else `queue_name`) must be
-        // in the key's scope, `prefix.*` entries included: the SQL form of
-        // `ensure_worker_in_scope`.
-        sqlx::query_as::<_, Worker>(concat!(
-            "SELECT ",
-            columns!(workers),
-            r#"
-            FROM workers
-            WHERE organization_id = $1
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM unnest(
-                      CASE WHEN COALESCE(cardinality(queue_names), 0) > 0
-                           THEN queue_names ELSE ARRAY[queue_name] END
-                  ) AS served(queue)
-                  WHERE NOT COALESCE(queue_in_key_scope(served.queue, $2::TEXT[]), FALSE)
-              )
-            ORDER BY last_heartbeat DESC, id
-            LIMIT $3
-            "#
-        ))
-        .bind(&ctx.organization_id)
-        .bind(&ctx.queues)
-        .bind(MAX_WORKERS_PER_PAGE)
-        .fetch_all(state.db.pool())
-        .await?
-    };
+    Query(query): Query<ListWorkersQuery>,
+) -> AppResult<impl IntoResponse> {
+    let limit = query
+        .limit
+        .unwrap_or(MAX_WORKERS_PER_PAGE)
+        .clamp(1, MAX_WORKERS_PER_PAGE);
+    // Every queue a worker serves (`queue_names`, else `queue_name`) must be in the
+    // key's scope, `prefix.*` entries included: the SQL form of
+    // `ensure_worker_in_scope`.
+    let workers: Vec<Worker> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(workers),
+        r#"
+        FROM workers
+        WHERE organization_id = $1
+          AND ($2::TEXT[] IS NULL OR NOT EXISTS (
+              SELECT 1
+              FROM unnest(
+                  CASE WHEN COALESCE(cardinality(queue_names), 0) > 0
+                       THEN queue_names ELSE ARRAY[queue_name] END
+              ) AS served(queue)
+              WHERE NOT COALESCE(queue_in_key_scope(served.queue, $2::TEXT[]), FALSE)
+          ))
+        ORDER BY
+            last_heartbeat > NOW() - INTERVAL '2 minutes' DESC,
+            CASE WHEN last_heartbeat > NOW() - INTERVAL '2 minutes'
+                 THEN created_at ELSE last_heartbeat END DESC,
+            id
+        LIMIT $3 OFFSET $4
+        "#
+    ))
+    .bind(&ctx.organization_id)
+    .bind(ctx.queue_scope_filter())
+    .bind(limit + 1)
+    .bind(query.offset.unwrap_or(0).max(0))
+    .fetch_all(state.db.pool())
+    .await?;
+    let (workers, has_more) = split_page(workers, limit);
 
     let summaries: Vec<WorkerSummary> = workers.into_iter().map(Into::into).collect();
-    Ok(Json(summaries))
+    Ok(paged(summaries, has_more))
 }
 
 /// The answer when a caller-supplied worker id names a worker the key cannot

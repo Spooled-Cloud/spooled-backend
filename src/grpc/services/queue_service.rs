@@ -632,7 +632,9 @@ impl QueueService for QueueServiceImpl {
                 }
                 // Not expected for payload checks, but map defensively
                 LimitCheckError::LimitExceeded(err) => Status::resource_exhausted(err.to_string()),
-                LimitCheckError::Busy => refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS),
+                LimitCheckError::Busy | LimitCheckError::Conflict(_) => {
+                    refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS)
+                }
             })?;
 
         // A replay is answered before the quota check. At a full daily cap the
@@ -675,7 +677,9 @@ impl QueueService for QueueServiceImpl {
                     Status::internal("Failed to check job limits")
                 }
                 LimitCheckError::LimitExceeded(err) => Status::resource_exhausted(err.to_string()),
-                LimitCheckError::Busy => refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS),
+                LimitCheckError::Busy | LimitCheckError::Conflict(_) => {
+                    refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS)
+                }
                 LimitCheckError::PayloadTooLarge { .. } => {
                     // Not expected for job count checks
                     Status::internal("Limit check error")
@@ -889,7 +893,9 @@ impl QueueService for QueueServiceImpl {
                     LimitCheckError::LimitExceeded(err) => {
                         Status::resource_exhausted(err.to_string())
                     }
-                    LimitCheckError::Busy => refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS),
+                    LimitCheckError::Busy | LimitCheckError::Conflict(_) => {
+                        refused_for(e.to_string(), BUSY_RETRY_AFTER_SECS)
+                    }
                     other => {
                         error!(error = %other, "Failed to check the active jobs limit");
                         Status::internal("Failed to check limits")
@@ -2086,35 +2092,18 @@ async fn dead_letter_oversized(
         }
         let moved = sqlx::query(
             r#"
-            WITH deadlettered AS (
-                UPDATE jobs
-                SET
-                    status = 'deadletter',
-                    last_error = $1,
-                    assigned_worker_id = NULL,
-                    lease_id = NULL,
-                    lease_expires_at = NULL,
-                    updated_at = NOW()
-                WHERE id = $2
-                  AND organization_id = $3
-                  AND lease_id = $4
-                  AND status = 'processing'
-                RETURNING id, organization_id, queue_name, payload, retry_count
-            )
-            INSERT INTO dead_letter_queue (
-                id, job_id, organization_id, queue_name, reason,
-                original_payload, error_details, created_at
-            )
-            SELECT
-                gen_random_uuid()::TEXT,
-                d.id,
-                d.organization_id,
-                d.queue_name,
-                $1,
-                d.payload,
-                jsonb_build_object('final_error', $1::TEXT, 'total_retries', d.retry_count),
-                NOW()
-            FROM deadlettered d
+            UPDATE jobs
+            SET
+                status = 'deadletter',
+                last_error = $1,
+                assigned_worker_id = NULL,
+                lease_id = NULL,
+                lease_expires_at = NULL,
+                updated_at = NOW()
+            WHERE id = $2
+              AND organization_id = $3
+              AND lease_id = $4
+              AND status = 'processing'
             "#,
         )
         .bind(&reason)

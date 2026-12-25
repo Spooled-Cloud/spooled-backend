@@ -121,6 +121,7 @@ fn title(event: &str) -> &str {
         "schedule.triggered" => "schedule triggered",
         "workflow.completed" => "workflow completed",
         "workflow.failed" => "workflow failed",
+        "workflow.cancelled" => "workflow cancelled",
         "webhook.test" => "test webhook",
         other => other,
     }

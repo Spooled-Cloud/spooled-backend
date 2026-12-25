@@ -187,8 +187,8 @@ pub struct RegisterWorkerRequest {
     /// Supply the same id across restarts and registration becomes an upsert of
     /// one row, matching the gRPC `RegisterWorker` contract. Omit it and the
     /// server mints a fresh UUID, which is the historical behaviour — but then
-    /// every restart leaks a row that stays `healthy` until the reaper's
-    /// two-minute window, and those rows count against the org's worker cap. A
+    /// every restart leaves a row that counts against the org's worker cap until
+    /// it has been silent for 90 seconds. A
     /// crash-looping worker on a tight plan can quota itself out of registering.
     #[validate(length(min = 1, max = 128, message = "Worker ID must be 1-128 characters"))]
     #[validate(custom(function = "validate_worker_id"))]

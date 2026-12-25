@@ -30,6 +30,7 @@ pub const VALID_WEBHOOK_EVENTS: &[&str] = &[
     "job.retried",
     "workflow.completed",
     "workflow.failed",
+    "workflow.cancelled",
 ];
 
 /// Body formats an outgoing webhook can be delivered as.
@@ -644,6 +645,7 @@ mod tests {
             "job.retried",
             "workflow.completed",
             "workflow.failed",
+            "workflow.cancelled",
         ] {
             assert!(VALID_WEBHOOK_EVENTS.contains(&event), "{event}");
         }

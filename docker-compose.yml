@@ -128,7 +128,7 @@ services:
   # Prometheus - Metrics Collection
   # ==========================================================================
   prometheus:
-    image: prom/prometheus:v2.48.0
+    image: prom/prometheus:v3.13.5
     container_name: spooled-prometheus
     restart: unless-stopped
     ports:
@@ -155,7 +155,7 @@ services:
   # Grafana - Visualization (Optional for development)
   # ==========================================================================
   grafana:
-    image: grafana/grafana:10.2.2
+    image: grafana/grafana:12.4.15
     container_name: spooled-grafana
     restart: unless-stopped
     ports:

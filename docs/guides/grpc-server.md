@@ -211,8 +211,8 @@ queue-scoped key, the id of a worker of your organization that serves a queue ou
 queues is `ALREADY_EXISTS` ("This worker_id cannot be used: register with a different worker_id, or
 omit it to get a generated one"). Registration is
 checked under the same lock as REST, so concurrent registrations cannot exceed the limit.
-Healthy, degraded and draining workers (draining only while they keep heartbeating, 2 minutes)
-count toward the limit. Limits: metadata 64 KB, `worker_type` and `version` 50 characters,
+Healthy, degraded and draining workers count toward the limit while their last heartbeat is at
+most 90 seconds old. Limits: metadata 64 KB, `worker_type` and `version` 50 characters,
 `max_concurrency` 1-100 (larger values are lowered, 0 means 5). `Heartbeat` without metadata
 keeps the stored metadata, and without a status keeps the stored status. A `Register` queue name is
 1-100 characters (counted as characters, not bytes) of letters, digits, `-`, `_` and `.` that does

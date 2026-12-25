@@ -198,7 +198,10 @@ pub struct QueueSummary {
 pub struct WorkerSummary {
     pub total: i64,
     pub healthy: i64,
+    /// `total` without `healthy`, so the offline ones too.
     pub unhealthy: i64,
+    /// Signed off, or silent for two minutes.
+    pub offline: i64,
 }
 
 /// Recent activity stats
@@ -337,48 +340,42 @@ pub async fn dashboard_data(
         jobs_failed_1h: numbers.failed_1h,
     };
 
-    // Get queue summary filtered by organization
-    // Now includes pause status from queue_config
-    // queue_config is the source, so a configured queue with no job rows
-    // (paused before the first job, or after retention) is still listed.
-    // Implicit queues (jobs and no config row) stay, as GET /queues does.
-    // Paused rows sort first so the 20-name cap does not hide them behind
-    // queues that still have jobs.
+    // The queues of `queue_config`, those without a job included, and the ones that
+    // only have jobs. 20 at most, so what needs a look comes first: the paused ones,
+    // then those with the most waiting and running jobs.
     let queues: Vec<QueueSummary> = sqlx::query_as(concat!(
         job_queues_cte!(),
         r#"
-        , listed AS (
-            SELECT name, enabled
-            FROM (
-                SELECT queue_name AS name, enabled
-                FROM queue_config
-                WHERE organization_id = $1
-                UNION ALL
-                SELECT queue_name, TRUE
-                FROM job_queues
-                WHERE queue_name IS NOT NULL
-                  AND NOT EXISTS (
-                      SELECT 1 FROM queue_config qc
-                      WHERE qc.organization_id = $1
-                        AND qc.queue_name = job_queues.queue_name
-                  )
-            ) queues
-            WHERE queue_in_key_scope(name, $2::TEXT[])
-            ORDER BY enabled ASC, name ASC
-            LIMIT 20
-        )
-        SELECT listed.name, active.pending, active.processing, listed.enabled
-        FROM listed
-        CROSS JOIN LATERAL (
+        , active AS (
             SELECT
+                queue_name,
                 COUNT(*) FILTER (WHERE status = 'pending') AS pending,
                 COUNT(*) FILTER (WHERE status = 'processing') AS processing
             FROM jobs
             WHERE organization_id = $1
-              AND queue_name = listed.name
               AND status IN ('pending', 'processing', 'scheduled')
-        ) active
-        ORDER BY listed.enabled ASC, listed.name ASC
+            GROUP BY queue_name
+        ),
+        listed AS (
+            SELECT queue_name, enabled FROM queue_config WHERE organization_id = $1
+            UNION ALL
+            SELECT queue_name, TRUE
+            FROM job_queues
+            WHERE queue_name IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM queue_config qc
+                  WHERE qc.organization_id = $1 AND qc.queue_name = job_queues.queue_name
+              )
+        )
+        SELECT l.queue_name, COALESCE(a.pending, 0), COALESCE(a.processing, 0), l.enabled
+        FROM listed l
+        LEFT JOIN active a ON a.queue_name = l.queue_name
+        WHERE queue_in_key_scope(l.queue_name, $2::TEXT[])
+        ORDER BY
+            l.enabled,
+            COALESCE(a.pending, 0) + COALESCE(a.processing, 0) DESC,
+            l.queue_name COLLATE "C"
+        LIMIT 20
         "#
     ))
     .bind(org_id)
@@ -396,55 +393,37 @@ pub async fn dashboard_data(
     )
     .collect();
 
-    // Get worker summary filtered by organization (+ queue scope: every queue a
-    // worker serves must be in the key's scope, as in the worker list)
-    let worker_stats: (i64, i64) = if let Some(allowed) = queue_scope {
-        sqlx::query_as(
-            r#"
-            SELECT 
-                COUNT(*) as total,
-                COUNT(*) FILTER (
-                    WHERE status = 'healthy'
-                      AND last_heartbeat > NOW() - INTERVAL '2 minutes'
-                ) as healthy
+    // Every queue a worker serves must be in the key's scope, as in the worker list.
+    let (total, healthy, offline): (i64, i64, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            COUNT(*),
+            COUNT(*) FILTER (WHERE reports AND status = 'healthy'),
+            COUNT(*) FILTER (WHERE status = 'offline' OR NOT reports)
+        FROM (
+            SELECT status, last_heartbeat > NOW() - INTERVAL '2 minutes' AS reports
             FROM workers
             WHERE organization_id = $1
-              AND NOT EXISTS (
+              AND ($2::TEXT[] IS NULL OR NOT EXISTS (
                   SELECT 1
                   FROM unnest(
                       CASE WHEN COALESCE(cardinality(queue_names), 0) > 0
                            THEN queue_names ELSE ARRAY[queue_name] END
                   ) AS served(queue)
                   WHERE NOT COALESCE(queue_in_key_scope(served.queue, $2::TEXT[]), FALSE)
-              )
-            "#,
-        )
-        .bind(org_id)
-        .bind(allowed)
-        .fetch_one(state.db.pool())
-        .await?
-    } else {
-        sqlx::query_as(
-            r#"
-            SELECT 
-                COUNT(*) as total,
-                COUNT(*) FILTER (
-                    WHERE status = 'healthy'
-                      AND last_heartbeat > NOW() - INTERVAL '2 minutes'
-                ) as healthy
-            FROM workers
-            WHERE organization_id = $1
-            "#,
-        )
-        .bind(org_id)
-        .fetch_one(state.db.pool())
-        .await?
-    };
-
+              ))
+        ) workers
+        "#,
+    )
+    .bind(org_id)
+    .bind(queue_scope)
+    .fetch_one(state.db.pool())
+    .await?;
     let workers = WorkerSummary {
-        total: worker_stats.0,
-        healthy: worker_stats.1,
-        unhealthy: worker_stats.0 - worker_stats.1,
+        total,
+        healthy,
+        unhealthy: total - healthy,
+        offline,
     };
 
     Ok(Json(DashboardData {

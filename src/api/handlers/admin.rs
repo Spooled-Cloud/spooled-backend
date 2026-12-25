@@ -651,6 +651,15 @@ pub async fn update_organization(
         }
     }
     tx.commit().await?;
+    if email_changed && old_plan != "deleted" {
+        if let Some(old_email) = &old_billing_email {
+            crate::api::handlers::email_login::tell_former_login_address(
+                &state,
+                old_email,
+                updated.billing_email.as_deref(),
+            );
+        }
+    }
     if let Some(cache) = state.cache.as_ref() {
         for hash in &revoked_hashes {
             crate::api::handlers::api_keys::invalidate_api_key_cache(cache, hash).await;

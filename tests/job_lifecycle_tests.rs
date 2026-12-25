@@ -327,7 +327,6 @@ fn grpc_on(pool: Arc<PgPool>) -> QueueServiceImpl {
             lease_duration_secs: 30,
             grpc_default_lease_duration_secs: 300,
             max_concurrency: 10,
-            fallback_poll_interval_secs: 5,
         },
     )
 }
@@ -1208,8 +1207,6 @@ async fn expiry_removes_only_jobs_that_never_started() {
             status_of(db.pool(), id).await.as_deref(),
             Some("deadletter")
         );
-        let rows = "SELECT COUNT(*) FROM dead_letter_queue WHERE job_id = $1";
-        assert_eq!(count(db.pool(), rows, id).await, 1);
         assert_eq!(events_of(db.pool(), id).await, ["deadlettered"]);
         let error = text_of(db.pool(), LAST_ERROR, id).await.unwrap();
         assert!(error.contains("expired"), "{error}");

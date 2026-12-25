@@ -253,6 +253,8 @@ services:
       GRPC_PORT: ${GRPC_PORT:-50051}
       RUST_ENV: ${RUST_ENV:-production}
       RUST_LOG: ${RUST_LOG:-info,tower_http=info}
+      # Log lines as JSON; false writes text that is easier to read.
+      JSON_LOGS: ${JSON_LOGS:-true}
       # Public base URL of the API (webhook URLs etc.). Blank = unset.
       EXTERNAL_URL: ${EXTERNAL_URL:-}
       # Comma-separated CORS origins. Blank keeps the built-in spooled.cloud list;
@@ -306,7 +308,6 @@ services:
       # Dequeue and RenewLease without a lease); 5-3600 s.
       GRPC_DEFAULT_LEASE_DURATION_SECS: ${GRPC_DEFAULT_LEASE_DURATION_SECS:-300}
       WORKER_MAX_CONCURRENCY: ${WORKER_MAX_CONCURRENCY:-5}
-      WORKER_FALLBACK_POLL_INTERVAL_SECS: ${WORKER_FALLBACK_POLL_INTERVAL_SECS:-5}
       
       # =====================
       # Registration / Auth
@@ -394,7 +395,7 @@ services:
   # bind-mount from the repo). A single downloaded compose file still works.
   # Richer local/dev rules live under docker/prometheus/ for `docker compose` (dev).
   prometheus:
-    image: prom/prometheus:v2.48.0
+    image: prom/prometheus:v3.13.5
     container_name: spooled_prometheus
     restart: unless-stopped
     entrypoint: ["/bin/sh", "-ec"]
@@ -456,7 +457,7 @@ services:
   # Self-bootstraps Prometheus datasource provisioning on start (no busybox init).
   # Optional richer dashboards for local/dev: docker/grafana/ under repo root.
   grafana:
-    image: grafana/grafana:10.2.2
+    image: grafana/grafana:12.4.15
     container_name: spooled_grafana
     restart: unless-stopped
     environment:

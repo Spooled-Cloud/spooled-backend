@@ -24,6 +24,7 @@ mod db;
 mod deletions;
 mod error;
 mod grpc;
+mod mailer;
 mod models;
 mod observability;
 mod outgoing_webhooks;
@@ -59,8 +60,9 @@ async fn run() -> Result<()> {
     // Load environment variables from .env file if present
     let _ = dotenvy::dotenv();
 
-    // Initialize tracing/logging
-    observability::init_tracing();
+    // Start the log. A JSON_LOGS that is neither yes nor no stops the start below,
+    // where the settings are read.
+    observability::init_tracing(config::json_logs_from_env().unwrap_or(true));
 
     info!("Starting Spooled Backend v{}", env!("CARGO_PKG_VERSION"));
 

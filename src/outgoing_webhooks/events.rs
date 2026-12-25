@@ -1,7 +1,7 @@
-//! Outgoing webhook events added in 0.1.122 (`job.deadlettered`,
-//! `job.retried`, `workflow.completed`, `workflow.failed`): their names, how
-//! each is derived or built, and the scheduler step that announces workflow
-//! outcomes.
+//! Outgoing webhook events that need more than a name (`job.deadlettered`,
+//! `job.retried`, `workflow.completed`, `workflow.failed`, `workflow.cancelled`):
+//! how each is derived or built, and the scheduler step that announces how
+//! workflows ended.
 //!
 //! Every event goes out in the same envelope as the others
 //! (`id`/`event`/`created_at`/`data`); only `data` differs.
@@ -19,6 +19,7 @@ pub const JOB_DEADLETTERED: &str = "job.deadlettered";
 pub const JOB_RETRIED: &str = "job.retried";
 pub const WORKFLOW_COMPLETED: &str = "workflow.completed";
 pub const WORKFLOW_FAILED: &str = "workflow.failed";
+pub const WORKFLOW_CANCELLED: &str = "workflow.cancelled";
 
 /// `source` of a `job.retried` sent by `POST /jobs/{id}/retry`.
 pub const RETRY_SOURCE_JOB: &str = "job_retry";
@@ -70,6 +71,7 @@ pub fn workflow_outcome_event(status: &str) -> Option<&'static str> {
     match status {
         "completed" => Some(WORKFLOW_COMPLETED),
         "failed" => Some(WORKFLOW_FAILED),
+        "cancelled" => Some(WORKFLOW_CANCELLED),
         _ => None,
     }
 }
@@ -91,7 +93,7 @@ pub struct WorkflowOutcome {
 }
 
 impl WorkflowOutcome {
-    /// `data` of the `workflow.completed` / `workflow.failed` event.
+    /// `data` of the `workflow.*` event.
     pub fn payload(&self) -> Value {
         json!({
             "workflow_id": self.id,
@@ -111,7 +113,7 @@ impl WorkflowOutcome {
 /// Workflow outcomes one announce pass sends at most.
 pub const WORKFLOW_OUTCOME_BATCH: i64 = 500;
 
-/// Claim the completed/failed workflows whose outcome has not been announced.
+/// Claim the workflows that ended and whose outcome has not been announced.
 ///
 /// A workflow is announced when its `completed_at` differs from
 /// `announced_completed_at`; the statement copies the one into the other for
@@ -121,8 +123,8 @@ pub const WORKFLOW_OUTCOME_BATCH: i64 = 500;
 /// next outcome is announced again. Only the last hour is looked at: older
 /// outcomes (from before 0.1.122, or missed while no scheduler ran) are not
 /// sent late. The predicate and order are those of the partial index
-/// `idx_workflows_unannounced_outcome` (migration 20261014100201): change the
-/// two together.
+/// `idx_workflows_unannounced_end` (migration 20261230100100): change the two
+/// together.
 ///
 /// The picked rows are updated by primary key (`id = ANY(ARRAY(...))`): a join
 /// against the pick let the planner hash-join it with a scan of every
@@ -135,7 +137,7 @@ pub const ANNOUNCE_WORKFLOW_OUTCOMES_SQL: &str = r#"
     WHERE w.id = ANY(ARRAY(
         SELECT id
         FROM workflows
-        WHERE status IN ('completed', 'failed')
+        WHERE status IN ('completed', 'failed', 'cancelled')
           AND announced_completed_at IS DISTINCT FROM completed_at
           AND completed_at > NOW() - INTERVAL '1 hour'
         ORDER BY completed_at
@@ -147,11 +149,11 @@ pub const ANNOUNCE_WORKFLOW_OUTCOMES_SQL: &str = r#"
               w.completed_at, w.metadata
 "#;
 
-/// Send `workflow.completed` / `workflow.failed` for every workflow that ended
-/// since the last pass, whichever path ended it: the progress trigger on jobs
-/// (run inside the transaction that finished the last job, where no webhook
-/// can be sent) or the scheduler's terminate sweep. Returns how many were
-/// announced.
+/// Send `workflow.completed` / `workflow.failed` / `workflow.cancelled` for every
+/// workflow that ended since the last pass, whichever path ended it: a cancel, the
+/// progress trigger on jobs (run inside the transaction that finished the last
+/// job, where no webhook can be sent) or the scheduler's terminate sweep. This is
+/// the only place that sends them. Returns how many were announced.
 ///
 /// The claim and the deliveries are stored in one transaction, so an outcome is
 /// announced once, whichever and however many instances run the pass, and no
@@ -177,7 +179,7 @@ pub async fn announce_workflow_outcomes(
         .await?;
     for outcome in &outcomes {
         let Some(event) = workflow_outcome_event(&outcome.status) else {
-            // Cannot happen (the statement selects completed/failed only).
+            // Cannot happen (the statement selects these three only).
             warn!(workflow_id = %outcome.id, status = %outcome.status, "Unexpected workflow outcome");
             continue;
         };
@@ -228,13 +230,17 @@ mod tests {
     }
 
     #[test]
-    fn only_completed_and_failed_workflows_are_announced() {
+    fn only_workflows_that_ended_are_announced() {
         assert_eq!(
             workflow_outcome_event("completed"),
             Some(WORKFLOW_COMPLETED)
         );
         assert_eq!(workflow_outcome_event("failed"), Some(WORKFLOW_FAILED));
-        for status in ["cancelled", "running", "pending", ""] {
+        assert_eq!(
+            workflow_outcome_event("cancelled"),
+            Some(WORKFLOW_CANCELLED)
+        );
+        for status in ["running", "pending", ""] {
             assert_eq!(workflow_outcome_event(status), None, "{status}");
         }
     }
@@ -246,6 +252,7 @@ mod tests {
             JOB_RETRIED,
             WORKFLOW_COMPLETED,
             WORKFLOW_FAILED,
+            WORKFLOW_CANCELLED,
         ] {
             assert!(crate::models::VALID_WEBHOOK_EVENTS.contains(&event));
         }

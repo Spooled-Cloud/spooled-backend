@@ -19,6 +19,7 @@ use jsonwebtoken::{decode, DecodingKey, Validation};
 use sqlx::{FromRow, PgPool};
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -579,68 +580,79 @@ enum Legacy {
 /// is a 503 like a busy turn; under the 30 s request timeout.
 const LEGACY_FLIGHT_MAX_WAIT: Duration = Duration::from_secs(20);
 
-/// Requests resolving one token on one lane at the same time: the first runs
-/// the scan, the rest wait for it and take its outcome (W3R-07). Before, each
-/// queued for the scan turn on its own, and those that got it re-scanned the
-/// candidate list the first had already settled.
-struct LegacyFlight {
-    /// Set by the request that scanned, for the others. Holding the lock is
+/// A request that has waited longer than this for the one before it does not begin a
+/// scan of its own, with another wait for the turn: together that passed the request
+/// timeout.
+const LEGACY_LEAD_AFTER_AT_MOST: Duration = Duration::from_secs(10);
+
+/// Requests that need the same answer at the same time: the first works it out,
+/// the rest wait for it and take its outcome.
+struct Flight<T> {
+    /// Set by the request that did the work, for the others. Holding the lock is
     /// leading the flight; a leader that leaves without an outcome (cancelled,
     /// over its budget, a database error) hands the lead to the next waiter.
-    outcome: tokio::sync::Mutex<Option<LegacyScan>>,
+    outcome: tokio::sync::Mutex<Option<T>>,
 }
 
-type FlightKey = (ScanLane, String);
+/// The open flights of one kind. An entry lives while a request is in its flight:
+/// every [`FlightTicket`] is created and dropped under this lock.
+type Flights<K, T> = LazyLock<Mutex<HashMap<K, Weak<Flight<T>>>>>;
 
-/// Open flights by lane and `lookup_hash`. An entry lives while a request is
-/// in its flight: every [`FlightTicket`] is created and dropped under this lock.
-static FLIGHTS: LazyLock<Mutex<HashMap<FlightKey, Weak<LegacyFlight>>>> =
-    LazyLock::new(Default::default);
+/// Legacy scans by lane and `lookup_hash`: one per token and lane. On its own,
+/// each request queued for the scan turn and scanned the candidates again that
+/// the first had already settled.
+static LEGACY_SCANS: Flights<(ScanLane, String), LegacyScan> = LazyLock::new(Default::default);
 
-/// One request's place in a [`LegacyFlight`]; the last one out removes the
-/// flight.
-struct FlightTicket {
-    key: FlightKey,
-    flight: Option<Arc<LegacyFlight>>,
+/// bcrypt checks by `lookup_hash` and `key_hash`. When the cache entry of a busy
+/// key ended, every request of that moment ran its own.
+static VERIFIES: Flights<(String, String), bool> = LazyLock::new(Default::default);
+
+/// One request's place in a [`Flight`]; the last one out removes the flight.
+struct FlightTicket<K: Eq + Hash + 'static, T: 'static> {
+    flights: &'static Flights<K, T>,
+    key: K,
+    flight: Option<Arc<Flight<T>>>,
 }
 
-impl FlightTicket {
-    fn join(lane: ScanLane, lookup_hash: &str) -> Self {
-        let key = (lane, lookup_hash.to_string());
-        let mut flights = FLIGHTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let flight = match flights.get(&key).and_then(Weak::upgrade) {
+impl<K: Clone + Eq + Hash, T> FlightTicket<K, T> {
+    fn join(flights: &'static Flights<K, T>, key: K) -> Self {
+        let mut open = flights.lock().unwrap_or_else(PoisonError::into_inner);
+        let flight = match open.get(&key).and_then(Weak::upgrade) {
             Some(flight) => flight,
             None => {
-                let flight = Arc::new(LegacyFlight {
+                let flight = Arc::new(Flight {
                     outcome: tokio::sync::Mutex::new(None),
                 });
-                flights.insert(key.clone(), Arc::downgrade(&flight));
+                open.insert(key.clone(), Arc::downgrade(&flight));
                 flight
             }
         };
         Self {
+            flights,
             key,
             flight: Some(flight),
         }
     }
+}
 
-    fn flight(&self) -> &LegacyFlight {
+impl<K: Eq + Hash, T> FlightTicket<K, T> {
+    fn flight(&self) -> &Flight<T> {
         self.flight
             .as_deref()
             .expect("a ticket holds its flight until dropped")
     }
 }
 
-impl Drop for FlightTicket {
+impl<K: Eq + Hash, T> Drop for FlightTicket<K, T> {
     fn drop(&mut self) {
-        let mut flights = FLIGHTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut open = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
         // Dropped under the lock, like every join, so a dead entry is exact.
         drop(self.flight.take());
-        if flights
+        if open
             .get(&self.key)
             .is_some_and(|flight| flight.strong_count() == 0)
         {
-            flights.remove(&self.key);
+            open.remove(&self.key);
         }
     }
 }
@@ -648,7 +660,7 @@ impl Drop for FlightTicket {
 /// Resolve a token that missed `lookup_hash` through the legacy scan of its
 /// lane ([`FailedAuthBudget::lane`]).
 ///
-/// Concurrent requests for the token join one [`LegacyFlight`]: the leader is
+/// Concurrent requests for the token join one [`Flight`]: the leader is
 /// charged to its budget and scans, the others wait at most
 /// [`LEGACY_FLIGHT_MAX_WAIT`] and take its outcome without a charge or a scan
 /// of their own. A shared outcome is the leader's scan of this exact token
@@ -661,7 +673,8 @@ async fn resolve_legacy(
     lookup_hash: &str,
     budget: FailedAuthBudget<'_>,
 ) -> Result<Legacy, (StatusCode, String)> {
-    let ticket = FlightTicket::join(budget.lane(), lookup_hash);
+    let ticket = FlightTicket::join(&LEGACY_SCANS, (budget.lane(), lookup_hash.to_string()));
+    let joined = tokio::time::Instant::now();
     let Ok(mut outcome) =
         tokio::time::timeout(LEGACY_FLIGHT_MAX_WAIT, ticket.flight().outcome.lock()).await
     else {
@@ -672,6 +685,7 @@ async fn resolve_legacy(
         Some(LegacyScan::Found(record)) => return Ok(Legacy::Found(record.clone())),
         Some(LegacyScan::Missed) => return Ok(Legacy::Missed { charge: None }),
         Some(LegacyScan::Busy) => return Ok(Legacy::Busy),
+        None if joined.elapsed() > LEGACY_LEAD_AFTER_AT_MOST => return Ok(Legacy::Busy),
         None => {}
     }
 
@@ -742,6 +756,29 @@ async fn verify_key(token: &str, key_hash: &str) -> Result<bool, (StatusCode, St
     })
 }
 
+/// [`verify_key`], run once for all requests that ask it of the same token and hash
+/// at the same time. Whether a token matches a hash never changes, so sharing it is
+/// safe; whether the key is active and until when, each request has read itself. An
+/// error is not shared: the next request in line tries on its own.
+async fn verify_key_shared(
+    token: &str,
+    lookup_hash: &str,
+    key_hash: &str,
+) -> Result<bool, (StatusCode, String)> {
+    let ticket = FlightTicket::join(&VERIFIES, (lookup_hash.to_string(), key_hash.to_string()));
+    let Ok(mut outcome) =
+        tokio::time::timeout(LEGACY_FLIGHT_MAX_WAIT, ticket.flight().outcome.lock()).await
+    else {
+        return Err(auth_unavailable());
+    };
+    if let Some(matches) = *outcome {
+        return Ok(matches);
+    }
+    let matches = verify_key(token, key_hash).await?;
+    *outcome = Some(matches);
+    Ok(matches)
+}
+
 /// The active key whose `lookup_hash` matches, if bcrypt agrees.
 ///
 /// Mirrors the old scan's `is_active = TRUE` filter; expiry is checked by the
@@ -769,7 +806,9 @@ async fn find_by_lookup_hash(
         // Defense in depth: verify bcrypt even though lookup_hash matched, so a
         // (practically impossible) SHA-256 collision can't authenticate. A
         // collision without a bcrypt match falls through to the legacy scan.
-        Some(record) if verify_key(token, &record.key_hash).await? => Ok(Some(record)),
+        Some(record) if verify_key_shared(token, lookup_hash, &record.key_hash).await? => {
+            Ok(Some(record))
+        }
         _ => Ok(None),
     }
 }
@@ -1121,6 +1160,26 @@ impl<'de> serde::Deserialize<'de> for ApiKeyRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It would wait for the turn on top, and the request timeout would answer for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_waited_long_does_not_begin_a_scan() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let key = (ScanLane::Rest, "waited-long".to_string());
+        let ticket = FlightTicket::join(&LEGACY_SCANS, key);
+        let scanning = ticket.flight().outcome.lock().await;
+        let budget = FailedAuthBudget::ClientIp("192.0.2.1");
+        let (resolved, ()) = tokio::join!(
+            resolve_legacy(&pool, None, "sp_test_x", "waited-long", budget),
+            async {
+                tokio::time::sleep(LEGACY_LEAD_AFTER_AT_MOST + Duration::from_secs(1)).await;
+                drop(scanning);
+            }
+        );
+        assert!(matches!(resolved, Ok(Legacy::Busy)));
+    }
 
     #[test]
     fn test_hash_for_lookup() {

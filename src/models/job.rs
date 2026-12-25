@@ -576,6 +576,7 @@ pub struct JobSummary {
     pub scheduled_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
 }
 
 fn job_type_from_payload(payload: &serde_json::Value) -> String {
@@ -603,6 +604,7 @@ impl From<Job> for JobSummary {
             scheduled_at: job.scheduled_at,
             started_at: job.started_at,
             completed_at: job.completed_at,
+            updated_at: job.updated_at,
         }
     }
 }

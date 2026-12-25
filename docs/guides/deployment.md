@@ -130,7 +130,7 @@ The backend also applies pending migrations itself at startup, so `sqlx migrate 
 
 Before you roll back to 0.1.133 or older, let the deletion of large queues and organizations finish: `SELECT organization_id, queue_name, requested_at FROM pending_deletions;` must return no row. These versions do not know that table. A queue whose deletion is stored there stays paused with part of its jobs, and an organization stays `deleted` and keeps its slug, until a newer server runs again.
 
-**A server of an older version beside the migrations.** Do not start one while a new release starts for the first time. If it happens (a restart, a crash loop, a rollback begun too early), the new server cancels the start of the older one as soon as it holds up an index build: the older one ends with `canceling statement due to user request`, and starts when the migrations are done.
+**A server of an older version beside the migrations.** Do not start one while a new release starts for the first time. If it happens (a restart, a crash loop, a rollback begun too early), the new server cancels the start of the older one as soon as it holds up an index build: the older one ends with `canceling statement due to user request` (0.1.134: `terminating connection due to administrator command`), and starts when the migrations are done.
 
 **Writing a migration** (new files in `migrations/`):
 
@@ -144,16 +144,16 @@ Before you roll back to 0.1.133 or older, let the deletion of large queues and o
 
 **Indexes of `jobs` for large queues.** One release builds `idx_jobs_ready`, `idx_jobs_due`, `idx_jobs_active`, `idx_jobs_finished` and `idx_jobs_dead`, each with `CREATE INDEX CONCURRENTLY` (about a second per 500,000 jobs; reads and writes go on), and drops `idx_jobs_deadletter`, `idx_jobs_org_pending` and `idx_jobs_org_scheduled`, which they replace. `idx_jobs_claim` stays for servers of the version before. When all servers are upgraded, `SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname LIKE 'idx_jobs_%' AND NOT i.indisvalid` returns no row, and a claim shows `Index Scan using idx_jobs_ready` in `EXPLAIN`.
 
+**Prometheus 3 and Grafana 12 in the Compose files.** 0.1.135 moves Prometheus from 2.48 to 3.13 and Grafana from 10.2 to 12.4. Both start on the volumes they have, and both convert them: Prometheus 2.48 and Grafana 10.2 cannot be relied on to read them afterwards. If you may want to go back, stop the two services and copy the volumes `prometheus_data` and `grafana_data` first. If you scrape other servers with your own `prometheus.yml`, read the [migration guide of Prometheus](https://prometheus.io/docs/prometheus/latest/migration/); the files of this repository need no change.
+
 #### 0.1.120 checks
 
 Run these after the rollout (all are read-only except the `UPDATE`s in 4 and 5, which are idempotent).
 
 1. **Stripe webhook events.** In the Stripe dashboard the `/api/v1/billing/webhook` endpoint must also
    send `checkout.session.async_payment_succeeded` and `checkout.session.async_payment_failed`.
-   Payment Link checkouts are no longer trusted; watch the logs for `Not linking a Payment Link
-   checkout` (organization id, customer id, subscription id, event id) and link those customers by
-   hand through the admin API. Cancel a replaced subscription in Stripe or the portal when the
-   upgrade went through a Payment Link.
+   A Payment Link names its organization in its metadata only; see "Selling a plan by hand" in
+   [Operations](./operations.md).
 
 2. **Stored `custom_limits` the new validator would reject.** These organizations keep working (a
    bad value is ignored, so the plan default applies), but the admin editor answers 400 on their
@@ -319,6 +319,7 @@ Run these after the rollout. Everything is read-only; nothing here changes data 
 step in 2.
 
 1. **The two concurrent indexes are valid.** The release builds `idx_workflows_unannounced_outcome`
+   (0.1.135 replaces it with `idx_workflows_unannounced_end`)
    (on `workflows`) and `idx_jobs_org_job_type` (on `jobs`, partial on job types of at most 255
    bytes) with `CREATE INDEX CONCURRENTLY`. As in 0.1.121, the builds never block reads or writes
    but each waits for transactions that were already open, so startup is slow while a long-lived or
@@ -333,7 +334,8 @@ step in 2.
    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
    WHERE c.relname IN ('idx_workflows_unannounced_outcome', 'idx_jobs_org_job_type');
    ```
-   Expect two rows, both `indisvalid = t`. A `job_type` filter should then show an index scan:
+   Expect two rows, both `indisvalid = t` (from 0.1.135 on only `idx_jobs_org_job_type`, or name
+   `idx_workflows_unannounced_end` instead). A `job_type` filter should then show an index scan:
    ```sql
    EXPLAIN SELECT id FROM jobs
    WHERE organization_id = '<an organization id>' AND payload->>'job_type' = 'send_email'

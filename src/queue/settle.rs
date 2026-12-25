@@ -182,9 +182,8 @@ pub async fn complete(
 }
 
 /// Fail the job: a retry after a backoff (1, 2, 4 ... 60 s and up to half a
-/// second) while retries are left and `may_retry`, else the dead-letter queue
-/// with its audit row, in one statement. A step of a cancelled workflow is
-/// cancelled instead of tried again.
+/// second) while retries are left and `may_retry`, else the dead-letter queue. A
+/// step of a cancelled workflow is cancelled instead of tried again.
 pub async fn fail(
     conn: &mut PgConnection,
     lease: HeldLease<'_>,
@@ -193,61 +192,40 @@ pub async fn fail(
 ) -> Result<Settled<FailedJob>, sqlx::Error> {
     let failed: Option<FailedJob> = sqlx::query_as(
         r#"
-        WITH failed AS (
-            UPDATE jobs
-            SET
-                status = CASE
-                    WHEN $1 AND retry_count < max_retries THEN 'scheduled'
-                    ELSE 'deadletter'
-                END,
-                last_error = $2,
-                -- Dead-lettering counts no further retry: the audit row's
-                -- total_retries is the retries that were run.
-                retry_count = CASE
-                    WHEN $1 AND retry_count < max_retries THEN retry_count + 1
-                    ELSE retry_count
-                END,
-                scheduled_at = CASE
-                    WHEN $1 AND retry_count < max_retries
-                    THEN NOW() + make_interval(
-                        secs => LEAST(POWER(2, LEAST(retry_count, 6)), 60) + random() * 0.5
-                    )
-                    ELSE scheduled_at
-                END,
-                assigned_worker_id = NULL,
-                -- lease_id stays, as on a completed job: it is how a repeat of
-                -- this call is recognised. The next claim replaces it.
-                lease_expires_at = NULL,
-                updated_at = NOW()
-            WHERE id = $3
-              AND assigned_worker_id = $4
-              AND organization_id = $5
-              AND status = 'processing'
-              AND lease_expires_at IS NOT NULL
-              AND lease_expires_at > NOW()
-              AND lease_id = $6
-              AND queue_in_key_scope(queue_name, $7::TEXT[])
-            RETURNING id, organization_id, queue_name, workflow_id, status, payload, retry_count,
-                      scheduled_at, completion_webhook, completion_webhook_secret
-        ),
-        audit AS (
-            INSERT INTO dead_letter_queue (
-                id, job_id, organization_id, queue_name, reason,
-                original_payload, error_details, created_at
-            )
-            SELECT
-                gen_random_uuid()::TEXT,
-                id,
-                organization_id,
-                queue_name,
-                $2,
-                payload,
-                jsonb_build_object('final_error', $2::TEXT, 'total_retries', retry_count),
-                NOW()
-            FROM failed
-            WHERE status = 'deadletter'
-        )
-        SELECT
+        UPDATE jobs
+        SET
+            status = CASE
+                WHEN $1 AND retry_count < max_retries THEN 'scheduled'
+                ELSE 'deadletter'
+            END,
+            last_error = $2,
+            -- Dead-lettering counts no further retry: these are the retries
+            -- that were run.
+            retry_count = CASE
+                WHEN $1 AND retry_count < max_retries THEN retry_count + 1
+                ELSE retry_count
+            END,
+            scheduled_at = CASE
+                WHEN $1 AND retry_count < max_retries
+                THEN NOW() + make_interval(
+                    secs => LEAST(POWER(2, LEAST(retry_count, 6)), 60) + random() * 0.5
+                )
+                ELSE scheduled_at
+            END,
+            assigned_worker_id = NULL,
+            -- lease_id stays, as on a completed job: it is how a repeat of
+            -- this call is recognised. The next claim replaces it.
+            lease_expires_at = NULL,
+            updated_at = NOW()
+        WHERE id = $3
+          AND assigned_worker_id = $4
+          AND organization_id = $5
+          AND status = 'processing'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at > NOW()
+          AND lease_id = $6
+          AND queue_in_key_scope(queue_name, $7::TEXT[])
+        RETURNING
             queue_name,
             workflow_id,
             status,
@@ -259,7 +237,6 @@ pub async fn fail(
             END AS retry_delay_secs,
             completion_webhook,
             completion_webhook_secret
-        FROM failed
         "#,
     )
     .bind(may_retry)

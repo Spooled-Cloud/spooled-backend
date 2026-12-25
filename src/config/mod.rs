@@ -271,8 +271,6 @@ pub struct WorkerSettings {
     pub grpc_default_lease_duration_secs: u64,
     /// Maximum concurrent jobs per worker
     pub max_concurrency: u32,
-    /// Fallback poll interval when Redis unavailable
-    pub fallback_poll_interval_secs: u64,
 }
 
 /// Queue configuration
@@ -352,7 +350,7 @@ pub struct TracingSettings {
     pub otlp_endpoint: Option<String>,
     /// Service name for tracing
     pub service_name: String,
-    /// Enable JSON logging
+    /// Log lines as JSON objects, else as text to read
     pub json_logs: bool,
 }
 
@@ -390,6 +388,8 @@ pub struct EmailSettings {
     pub smtp_username: Option<String>,
     /// SMTP password (only for SMTP provider)
     pub smtp_password: Option<String>,
+    /// Another address for the provider's API, for tests. `None`: the provider's own.
+    pub api_url: Option<String>,
 }
 
 /// Cloudflare Turnstile siteverify endpoint.
@@ -471,6 +471,12 @@ where
 /// HSTS header they asked for.
 pub(crate) fn env_flag(name: &str, default: bool) -> Result<bool> {
     flag_from(name, non_empty_env(name).as_deref(), default)
+}
+
+/// `JSON_LOGS`: JSON lines unless it is switched off. The log starts before the
+/// other settings are read.
+pub(crate) fn json_logs_from_env() -> Result<bool> {
+    env_flag("JSON_LOGS", true)
 }
 
 fn flag_from(name: &str, raw: Option<&str>, default: bool) -> Result<bool> {
@@ -650,7 +656,6 @@ impl Settings {
                     non_empty_env("GRPC_DEFAULT_LEASE_DURATION_SECS").as_deref(),
                 )?,
                 max_concurrency: env_parse("WORKER_MAX_CONCURRENCY", "5")?,
-                fallback_poll_interval_secs: env_parse("WORKER_FALLBACK_POLL_INTERVAL_SECS", "5")?,
             },
             queue: QueueSettings {
                 default_max_retries: env_parse("QUEUE_DEFAULT_MAX_RETRIES", "3")?,
@@ -673,7 +678,7 @@ impl Settings {
                 otlp_endpoint: non_empty_env("OTEL_EXPORTER_OTLP_ENDPOINT"),
                 service_name: env::var("OTEL_SERVICE_NAME")
                     .unwrap_or_else(|_| "spooled-backend".to_string()),
-                json_logs: env_flag("JSON_LOGS", false)?,
+                json_logs: json_logs_from_env()?,
             },
             registration: RegistrationSettings {
                 mode: registration_mode_from(non_empty_env("REGISTRATION_MODE").as_deref())?,
@@ -708,6 +713,7 @@ impl Settings {
                     .transpose()?,
                 smtp_username: non_empty_env("SMTP_USERNAME"),
                 smtp_password: non_empty_env("SMTP_PASSWORD"),
+                api_url: None,
             },
             turnstile: TurnstileSettings {
                 secret_key: non_empty_env("TURNSTILE_SECRET_KEY"),
@@ -874,11 +880,6 @@ impl Settings {
             anyhow::bail!("QUEUE_DEFAULT_TIMEOUT_SECS must be positive");
         }
 
-        // Validate fallback poll interval is positive
-        if self.worker.fallback_poll_interval_secs == 0 {
-            anyhow::bail!("WORKER_FALLBACK_POLL_INTERVAL_SECS cannot be 0");
-        }
-
         // Validate max_concurrency is positive
         if self.worker.max_concurrency == 0 {
             anyhow::bail!("WORKER_MAX_CONCURRENCY cannot be 0");
@@ -946,7 +947,6 @@ impl Settings {
                 lease_duration_secs: 30,
                 grpc_default_lease_duration_secs: 300,
                 max_concurrency: 5,
-                fallback_poll_interval_secs: 5,
             },
             queue: QueueSettings {
                 default_max_retries: 3,
@@ -959,7 +959,7 @@ impl Settings {
             tracing: TracingSettings {
                 otlp_endpoint: None,
                 service_name: "spooled-backend".to_string(),
-                json_logs: false,
+                json_logs: true,
             },
             registration: RegistrationSettings {
                 mode: RegistrationMode::Open,
@@ -983,6 +983,7 @@ impl Settings {
                 smtp_port: None,
                 smtp_username: None,
                 smtp_password: None,
+                api_url: None,
             },
             turnstile: TurnstileSettings::default(),
         }
@@ -1381,6 +1382,7 @@ mod tests {
             "DATABASE_TEST_BEFORE_ACQUIRE",
             "DATABASE_DIRECT_URL",
             "GRPC_PORT",
+            "JSON_LOGS",
             "GRPC_DEFAULT_LEASE_DURATION_SECS",
             "TURNSTILE_SECRET_KEY",
             "DEFAULT_PLAN_TIER",

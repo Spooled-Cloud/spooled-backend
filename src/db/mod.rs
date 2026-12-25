@@ -231,6 +231,11 @@ const MIGRATION_WAIT: Duration = Duration::from_secs(600);
 /// by an open transaction on a connection of its own, which keeps no snapshot
 /// between its statements and stays on one server connection behind any pooler.
 /// The key is the migrator's, so servers of older versions respect it.
+///
+/// Every ask is a transaction of its own. An index build notes who has a snapshot
+/// when it looks, and then waits for the end of their whole transactions: a server
+/// that asked again and again in one transaction, and was asking at that moment, held
+/// up the build it waited for.
 async fn run_migrator(options: &PgConnectOptions) -> Result<()> {
     let connect = || async {
         PgConnection::connect_with(options)
@@ -238,28 +243,30 @@ async fn run_migrator(options: &PgConnectOptions) -> Result<()> {
             .context("Failed to connect for migrations - check the database URL configuration")
     };
     let mut lock_holder = connect().await?;
-    let mut lock = lock_holder
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
-    sqlx::raw_sql("SET LOCAL idle_in_transaction_session_timeout = 0")
-        .execute(&mut *lock)
-        .await?;
     let database: String = sqlx::query_scalar("SELECT current_database()::TEXT")
-        .fetch_one(&mut *lock)
+        .fetch_one(&mut lock_holder)
         .await?;
     // A simple query: a prepared one leaves its portal, and with it a snapshot, open.
+    // Not the text of 0.1.134, by which `send_older_servers_away` knows that version.
     let try_lock = format!(
-        "SELECT pg_try_advisory_xact_lock({})",
+        "SELECT pg_try_advisory_xact_lock({}) AS taken",
         migrator_lock_key(&database)
     );
     let started = Instant::now();
-    loop {
+    let lock = loop {
+        let mut asking = lock_holder
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        sqlx::raw_sql("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .execute(&mut *asking)
+            .await?;
         let row = sqlx::raw_sql(sqlx::AssertSqlSafe(try_lock.clone()))
-            .fetch_one(&mut *lock)
+            .fetch_one(&mut *asking)
             .await?;
         if row.try_get(0)? {
-            break;
+            break asking;
         }
+        asking.rollback().await?;
         if started.elapsed() >= MIGRATION_WAIT {
             bail!(
                 "Another session has held the migration lock for {} minutes",
@@ -270,7 +277,7 @@ async fn run_migrator(options: &PgConnectOptions) -> Result<()> {
             info!("Another server is running the migrations; waiting for it");
         }
         tokio::time::sleep(MIGRATION_POLL).await;
-    }
+    };
 
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.set_ignore_missing(true).set_locking(false);
@@ -335,8 +342,10 @@ async fn accept_trimmed_files(
 /// index build waits for every statement that is older than itself, that one
 /// too, and the lock that ends it is given back after the build: both waited
 /// without end, and Postgres sees no deadlock, as the third edge is in this
-/// program. The older server stops with an error, and its next start waits for
-/// the next build or finds everything done.
+/// program. 0.1.134 asks for the lock in one long transaction, for whose end a build
+/// waits when it meets one of the asks; between them there is no statement to cancel,
+/// so its session is ended. The older server stops with an error, and its next start
+/// waits for the next build or finds everything done.
 async fn send_older_servers_away(options: &PgConnectOptions, key: i64, migrating: i32) {
     let mut connection = None;
     loop {
@@ -352,10 +361,14 @@ async fn send_older_servers_away(options: &PgConnectOptions, key: i64, migrating
              WHERE locktype = 'advisory' AND NOT granted \
                AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
                AND classid::BIGINT = $1 >> 32 AND objid::BIGINT = $1 & 4294967295 \
-               AND pid = ANY(pg_blocking_pids($2))",
+               AND pid = ANY(pg_blocking_pids($2)) \
+             UNION ALL \
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE pid = ANY(pg_blocking_pids($2)) AND query = $3",
         )
         .bind(key)
         .bind(migrating)
+        .bind(format!("SELECT pg_try_advisory_xact_lock({key})"))
         .fetch_all(session)
         .await;
         match cancelled {

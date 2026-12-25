@@ -304,6 +304,7 @@ impl GrpcServer {
             health_probe_interval,
             streams,
         } = self;
+        let mut health = health;
 
         let probe = tokio::spawn(probe_database(db, health.clone(), health_probe_interval));
         let probe_abort = probe.abort_handle();
@@ -317,6 +318,11 @@ impl GrpcServer {
             probe.abort();
             let _ = probe.await;
             set_health(&health, ServingStatus::NotServing).await;
+            // A Watch ends when its status is gone, after it has sent this last
+            // change. Left open, one client that watches held the drain to its end.
+            for name in HEALTH_NAMES {
+                health.clear_service_status(name).await;
+            }
             if let Some(runtime) = &signal_runtime {
                 runtime.set_grpc_serving(false);
             }

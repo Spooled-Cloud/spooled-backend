@@ -128,7 +128,6 @@ fn queue_service(db: &TestDatabase) -> QueueServiceImpl {
             lease_duration_secs: 30,
             grpc_default_lease_duration_secs: 300,
             max_concurrency: 10,
-            fallback_poll_interval_secs: 5,
         },
     )
 }

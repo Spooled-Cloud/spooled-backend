@@ -255,7 +255,9 @@ pub static JOB_HISTORY_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Up to `$1` dead-letter copies past their job's retention.
+/// Up to `$1` rows of `dead_letter_queue` past their job's retention. Nothing reads
+/// that table and only servers before 0.1.135 write it: a dead-lettered job is a job
+/// with the status `deadletter`. Any release after it may drop the table.
 static DEAD_LETTER_QUEUE_RETENTION_SQL: LazyLock<String> = LazyLock::new(|| {
     retention_sql(
         r#"
@@ -729,10 +731,8 @@ impl Scheduler {
         }
         self.announce_requeued(&recovered);
 
-        // Move jobs that have exceeded max_retries to deadletter. Also insert a
-        // dead_letter_queue row, matching the explicit-fail path in queue/mod.rs —
-        // otherwise jobs that die via worker timeout are missing from the DLQ
-        // audit table — and the `deadlettered` job_history row that path writes.
+        // Move jobs that have exceeded max_retries to deadletter, with the
+        // `deadlettered` job_history row the explicit-fail path writes too.
         // The moved rows come back so the failure is announced like a reported one.
         let deadlettered: Vec<DeadletteredJob> = sqlx::query_as(
             r#"
@@ -758,25 +758,8 @@ impl Scheduler {
                     LIMIT $1
                     FOR UPDATE SKIP LOCKED
                 ))
-                RETURNING id, organization_id, queue_name, payload, retry_count,
+                RETURNING id, organization_id, queue_name, retry_count,
                           completion_webhook, completion_webhook_secret
-            ),
-            dlq AS (
-                INSERT INTO dead_letter_queue
-                    (id, job_id, organization_id, queue_name, reason, original_payload, error_details, created_at)
-                SELECT
-                    gen_random_uuid()::TEXT,
-                    id,
-                    organization_id,
-                    queue_name,
-                    'Max retries exceeded after lease expiration',
-                    payload,
-                    jsonb_build_object(
-                        'final_error', 'Max retries exceeded after lease expiration',
-                        'total_retries', retry_count
-                    ),
-                    NOW()
-                FROM deadlettered
             ),
             history AS (
                 INSERT INTO job_history (id, job_id, event_type, details, created_at)
@@ -1098,8 +1081,8 @@ impl Scheduler {
 
         self.close_finished_workflows().await?;
 
-        // workflow.completed / workflow.failed for every workflow that ended
-        // since the last pass: just above, or in the progress trigger.
+        // workflow.completed, .failed or .cancelled for every workflow that ended
+        // since the last pass: just above, in the progress trigger or by a cancel.
         if let Err(e) = crate::outgoing_webhooks::events::announce_workflow_outcomes(
             &self.db,
             self.announce.webhooks(),
@@ -1300,27 +1283,8 @@ impl Scheduler {
                           AND w.status = 'offline'
                           AND w.organization_id = jobs.organization_id
                     )
-                RETURNING id, organization_id, queue_name, payload, retry_count,
+                RETURNING id, organization_id, queue_name, retry_count,
                           completion_webhook, completion_webhook_secret
-            ),
-            dlq AS (
-                INSERT INTO dead_letter_queue (
-                    id, job_id, organization_id, queue_name, reason,
-                    original_payload, error_details, created_at
-                )
-                SELECT
-                    gen_random_uuid()::TEXT,
-                    d.id,
-                    d.organization_id,
-                    d.queue_name,
-                    'Max retries exceeded after worker went offline',
-                    d.payload,
-                    jsonb_build_object(
-                        'final_error', 'Max retries exceeded after worker went offline',
-                        'total_retries', d.retry_count
-                    ),
-                    NOW()
-                FROM deadlettered d
             ),
             history AS (
                 INSERT INTO job_history (id, job_id, event_type, details, created_at)
@@ -1491,23 +1455,9 @@ impl Scheduler {
                     updated_at = NOW()
                 FROM expired
                 WHERE jobs.id = expired.id
-                RETURNING jobs.id, jobs.organization_id, jobs.queue_name, jobs.payload,
-                          jobs.last_error, jobs.retry_count, jobs.completion_webhook,
-                          jobs.completion_webhook_secret, expired.status AS old_status
-            ),
-            dlq AS (
-                INSERT INTO dead_letter_queue
-                    (id, job_id, organization_id, queue_name, reason, original_payload, error_details, created_at)
-                SELECT
-                    gen_random_uuid()::TEXT,
-                    id,
-                    organization_id,
-                    queue_name,
-                    $1,
-                    payload,
-                    jsonb_build_object('final_error', last_error, 'total_retries', retry_count),
-                    NOW()
-                FROM deadlettered
+                RETURNING jobs.id, jobs.organization_id, jobs.queue_name, jobs.retry_count,
+                          jobs.completion_webhook, jobs.completion_webhook_secret,
+                          expired.status AS old_status
             ),
             history AS (
                 INSERT INTO job_history (id, job_id, event_type, details, created_at)
@@ -1637,9 +1587,7 @@ impl Scheduler {
             )
             .await;
 
-        // The dead_letter_queue keeps a copy of each dead-lettered job's payload;
-        // it is job data, so it follows job retention too. It was only ever
-        // emptied by an explicit purge.
+        // Copies of payloads that an older server made while this one was starting.
         total_cleaned += self
             .clean_up(
                 "dead-letter copies",

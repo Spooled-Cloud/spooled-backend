@@ -719,8 +719,8 @@ Authorization: Bearer <token>
 `worker_id` is optional but worth setting. Send the same id across restarts and
 registration upserts a single row, so the worker reclaims its identity. Omit it and the
 server mints a UUID — the previous behaviour — but each restart then leaves the old row
-occupying a slot in your plan's worker limit until the stale-worker reaper clears it
-(about two minutes), which is enough for a crash-looping worker on a small plan to `429`
+occupying a slot in your plan's worker limit until it has been silent for 90 seconds
+(or the worker deregistered), which is enough for a crash-looping worker on a small plan to `429`
 itself out of registering. Re-registering an id you already own is not charged against the
 cap. An id belongs to your organization: others may use the same one. For a queue-scoped key, the
 id of a worker of your organization that serves a queue outside the key's scope returns `409`
@@ -745,9 +745,13 @@ Authorization: Bearer <token>
 ### List Workers
 
 ```bash
-GET /api/v1/workers
+GET /api/v1/workers?limit=100&offset=0
 Authorization: Bearer <token>
 ```
+
+`limit` is 100 by default and at most, and `offset` skips that many. The `X-Has-More` header is `true` when
+another page follows. Workers that sent a heartbeat in the last two minutes come first, the newest
+registration on top.
 
 ### Get Worker
 
@@ -877,6 +881,10 @@ Authorization: Bearer <token>
 
 Optional filters: `queue_name` (only schedules for that queue), `is_active` (`true`, `false`, `1` or
 `0`; anything else is a `400`), `limit` (default 100, at most 500) and `offset`. Newest first.
+
+Each schedule has a `last_run_status`: `running` while the job of the last run has not ended, `success`,
+or `failed` when that job was dead-lettered or cancelled, or the run could not create one. It is `null`
+when the schedule never ran, or when that job was deleted since.
 
 ### Get Schedule
 
@@ -1334,7 +1342,8 @@ processing failure is `500` and is retried as well.
 is already confirmed does not replace it yet: the new address is returned as
 `pending_billing_email`, the confirmed address keeps working for email login, and the confirmation
 code is sent to the new one with `POST /api/v1/organizations/billing-email/verification`.
-`POST /api/v1/organizations/billing-email/verify` with that code makes it the billing email.
+`POST /api/v1/organizations/billing-email/verify` with that code makes it the billing email, and the
+former address gets a mail that says so.
 Sending the current address again withdraws a pending change. An organization without a confirmed
 billing email is changed directly (the new address stays unconfirmed until verified).
 
@@ -1497,8 +1506,9 @@ organization's verified billing email.
 | 503 `SERVICE_UNAVAILABLE` | Billing or that plan's price is not configured, or Stripe is unavailable |
 
 Buying a different plan than the current one replaces the current subscription once the payment
-succeeds (the old subscription is cancelled at once, without proration); use the billing portal to
-change plans with proration.
+succeeds. The old subscription is cancelled at once, and its unused time becomes a credit for the next
+invoices of the same customer if the running period was paid in full. There is no refund, and no credit
+for a trial, a discounted, an unpaid or a refunded period.
 
 ### Create Customer Portal Session
 

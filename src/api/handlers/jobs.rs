@@ -627,7 +627,11 @@ pub(crate) async fn enforce_active_jobs_on(
 ) -> AppResult<()> {
     check_active_jobs_added(&mut *tx, org_id, added as u64)
         .await
-        .map_err(|e| AppError::LimitExceeded(Box::new(limit_response(e))))
+        .map_err(|e| match e {
+            // As it is, so that `repeat_on_conflict` runs the transaction again.
+            crate::api::middleware::limits::LimitCheckError::Conflict(e) => AppError::Database(e),
+            refused => AppError::LimitExceeded(Box::new(limit_response(refused))),
+        })
 }
 
 pub(crate) enum EnqueueGuardError {

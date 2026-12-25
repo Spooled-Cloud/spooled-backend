@@ -115,11 +115,23 @@ pub struct ErrorResponse {
     pub details: Option<serde_json::Value>,
 }
 
+/// `Retry-After` when Postgres rolled a transaction back because of others.
+const CONFLICT_RETRY_AFTER_SECS: u64 = 1;
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         // Handle pre-built limit exceeded response
         if let AppError::LimitExceeded(response) = self {
             return *response;
+        }
+        // A concurrent transaction won, again and again. Nothing was changed, and the
+        // same request can be sent again.
+        if let AppError::Database(e) = &self {
+            if crate::db::is_conflict(e) {
+                tracing::warn!(error = %e, "A transaction lost against concurrent ones");
+                return AppError::RateLimitExceededWithRetry(CONFLICT_RETRY_AFTER_SECS)
+                    .into_response();
+            }
         }
 
         // Check for rate limit with retry-after

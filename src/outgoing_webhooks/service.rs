@@ -29,6 +29,7 @@ use tracing::{debug, error, info, warn};
 
 use super::events;
 use super::format::body_for;
+use crate::config::EmailSettings;
 use crate::models::WebhookFormat;
 use crate::security::{
     build_outbound_http_client, validate_webhook_url as validate_url_ssrf, UrlValidationOptions,
@@ -296,6 +297,8 @@ struct Inner {
     started: OnceLock<()>,
     dropped: AtomicU64,
     completions_dropped: AtomicU64,
+    /// How to tell an organization that its webhook was switched off.
+    mail: OnceLock<EmailSettings>,
 }
 
 /// An event on its way into the table.
@@ -483,8 +486,14 @@ impl OutgoingWebhookService {
                 started: OnceLock::new(),
                 dropped: AtomicU64::new(0),
                 completions_dropped: AtomicU64::new(0),
+                mail: OnceLock::new(),
             }),
         }
+    }
+
+    /// Mail the organization when its webhook is switched off after repeated failures.
+    pub fn send_notices_with(&self, settings: EmailSettings) {
+        let _ = self.inner.mail.set(settings);
     }
 
     pub fn limits(&self) -> DeliveryLimits {
@@ -1127,19 +1136,19 @@ impl Inner {
         .bind(AUTO_DISABLE_HOURS)
         .fetch_one(&mut *tx)
         .await?;
-        let switched_off = long_enough
-            && failures >= AUTO_DISABLE_FAILURE_THRESHOLD
-            && sqlx::query(
+        // Its name and organization, from the one statement that switches it off.
+        let mut switched_off: Option<(String, String)> = None;
+        if long_enough && failures >= AUTO_DISABLE_FAILURE_THRESHOLD {
+            switched_off = sqlx::query_as(
                 "UPDATE outgoing_webhooks SET enabled = FALSE, last_status = $2 \
-                 WHERE id = $1 AND enabled",
+                 WHERE id = $1 AND enabled RETURNING name, organization_id",
             )
             .bind(webhook_id)
             .bind(AUTO_DISABLED_STATUS)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                > 0;
-        if switched_off {
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
+        if switched_off.is_some() {
             sqlx::query(
                 r#"
                 UPDATE outgoing_webhook_health
@@ -1159,13 +1168,47 @@ impl Inner {
             .await?;
         }
         tx.commit().await?;
-        if switched_off {
+        if let Some((name, org_id)) = switched_off {
             error!(
                 webhook_id,
                 failures, "Outgoing webhook switched off: its deliveries have failed for a day"
             );
+            self.tell_switched_off(&name, &org_id).await;
         }
         Ok(())
+    }
+
+    /// One mail to the login address of the organization, if it has one.
+    async fn tell_switched_off(&self, webhook: &str, org_id: &str) {
+        let Some(settings) = self.mail.get() else {
+            return;
+        };
+        let address: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT billing_email FROM organizations \
+             WHERE id = $1 AND billing_email IS NOT NULL \
+               AND billing_email_verified_at IS NOT NULL AND plan_tier <> 'deleted'",
+        )
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await;
+        match address {
+            Ok(Some(address)) => crate::mailer::notify(
+                settings,
+                &address,
+                "A Spooled Cloud webhook was switched off",
+                vec![
+                    format!(
+                        "Your webhook \"{webhook}\" was switched off, because its deliveries \
+                         have failed for more than a day. No events are sent to it any more."
+                    ),
+                    "The last error is shown with the webhook in the dashboard. Once its endpoint \
+                     works again, enable the webhook there or with the API."
+                        .to_string(),
+                ],
+            ),
+            Ok(None) => {}
+            Err(e) => warn!(error = %e, "Could not read whom to tell about a webhook"),
+        }
     }
 }
 

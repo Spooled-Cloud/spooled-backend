@@ -208,8 +208,7 @@ pool connection for as long as it runs. The job-type search (`job_type`, `q`) re
 
 Workers find their jobs by asking for them (`POST /jobs/claim`, gRPC `Dequeue`), and `StreamJobs` looks
 into the database once a second. Redis has no part in that: when it is down, jobs run as before, and only
-the realtime events are lost. `WORKER_FALLBACK_POLL_INTERVAL_SECS` no longer changes anything; it may
-stay in a configuration.
+the realtime events are lost.
 
 ### Redis Tuning
 
@@ -261,7 +260,7 @@ days in force at its start (`Finished data is deleted after this time`):
 | Data | Retention | Notes |
 |------|-----------|-------|
 | Completed and cancelled jobs | Job retention (Free 3 days, Starter 14, Pro 30, Enterprise 90) | A step of a workflow that still exists is kept, and goes with it |
-| Failed and dead-lettered jobs, and their `dead_letter_queue` rows | Job retention | Kept while a pending, scheduled or processing job waits on them, and while their workflow exists (a failed workflow stays retryable until it is purged) |
+| Failed and dead-lettered jobs | Job retention | Kept while a pending, scheduled or processing job waits on them, and while their workflow exists (a failed workflow stays retryable until it is purged) |
 | Jobs that did not start before their `expires_at` | None: removed on the next pass | A job that already ran and waits for a retry is dead-lettered instead |
 | Workflows | Job retention, after they finish | Their steps are removed in the same pass |
 | `schedule_runs`, job history, delivery history | History retention (Free 1 day, Starter 7, Pro 30, Enterprise 90) | |
@@ -341,7 +340,7 @@ VACUUM FULL jobs;
 | Metric | Description | Alert Threshold |
 |--------|-------------|-----------------|
 | `spooled_job_max_age_seconds` | How long the oldest job has waited that a worker could take now; 0 when none waits. Delayed jobs count from the time they are due, workflow steps from their release; blocked jobs and paused queues do not count | > 300s warning, > 900s critical |
-| `spooled_jobs_pending` | Queue depth | Growing trend |
+| `spooled_jobs_pending` | Queue depth, counted in the database every 15 seconds | Growing trend |
 | `spooled_pending_deletion_age_seconds` | How long the oldest deletion of a large queue or organization has been under way (`pending_deletions`); 0 when there is none | > 3600 warning: it fails again and again, see the log line `A deletion stopped` |
 | `spooled_workers_healthy` | Healthy workers | == 0 critical |
 | `spooled_jobs_deadlettered_total` | DLQ rate | > 5 in 15 min |
@@ -516,15 +515,37 @@ The billing endpoint `/api/v1/billing/webhook` must be subscribed to these Strip
 method (SEPA, ACH) is never linked to its organization.
 
 A paid plan is bought through `POST /api/v1/billing/checkout`, which creates a Checkout Session
-bound to the authenticated organization. Only such a session is trusted to say which
-organization paid. A legacy Payment Link checkout (organization named by a `client_reference_id`
-anyone can edit) links only an organization on the free plan, without a live or unpaid subscription
-and without a plan set by an operator, whose **verified** billing email the payer used, and never
-cancels a subscription; otherwise the error log shows `Not linking a Payment Link checkout` and the
-customer has to be linked by hand. Variables:
-`STRIPE_SECRET_KEY`, `STRIPE_STARTER_PRICE_ID`, `STRIPE_PRO_PRICE_ID` (checkout answers 503
+bound to the authenticated organization. Variables: `STRIPE_SECRET_KEY`, `STRIPE_STARTER_PRICE_ID`, `STRIPE_PRO_PRICE_ID` (checkout answers 503
 without them) and the optional `FRONTEND_URL` (where Checkout returns the customer,
 default `https://spooled.cloud`).
+
+**Selling a plan by hand.** There are two ways:
+
+- A Stripe Payment Link for one of the two plan prices, with the metadata `spooled_org_id` set to the id
+  of the organization. It works like a checkout: it links the customer and replaces the subscription the
+  organization has. Make one link per organization, limit it to one payment, and deactivate it afterwards.
+- Any subscription in Stripe, linked with `PATCH /api/v1/admin/organizations/{id}` and
+  `{"stripe_customer_id": "cus_...", "stripe_subscription_id": "sub_..."}`.
+
+A payment that does not name its organization in the metadata changes nothing. The log says `A checkout
+was paid that names no organization`, with the ids for the `PATCH`. A `client_reference_id` in the address
+of a link and the email of the payer are ignored: anybody can type them. Later events of a customer that
+no organization is linked to are answered `409` while they are less than an hour old, so Stripe shows them
+as failed and sends them again (a checkout may still be on its way), and `200` after that. Linking reads
+the subscription from Stripe, so nothing is lost by it.
+
+**Changing the plan through a checkout.** The old subscription is cancelled as soon as the new one is paid.
+Stripe credits the unused time to the balance of the same customer, and the balance pays for the next
+invoices; it is never paid out. The credit is given only when the running period was paid in full through
+Stripe, at the current price, and was neither refunded nor disputed. In every other case (a trial, an
+unpaid invoice, a discount, a period paid from the balance, another customer, an error while asking
+Stripe) the old subscription is cancelled without a credit, and the log names the reason. A cancel, or the
+deletion of an organization, gives no credit. A restricted `STRIPE_SECRET_KEY` must be allowed to read
+invoices, payment intents and charges, else there is never a credit.
+
+**A payment that fails.** The organization keeps its plan while Stripe tries again (`past_due`). It goes back
+to the free plan when Stripe cancels the subscription or marks it `unpaid`, so the retry settings in Stripe
+decide how long that takes.
 
 Two error log lines ask for a look into the Stripe dashboard, because somebody paid and got nothing:
 
@@ -599,7 +620,6 @@ Postgres connections use TLS when the URL asks for it (`sslmode=require` / `veri
 | `WORKER_LEASE_DURATION_SECS` | `30` | Default job lease for a REST claim or heartbeat that sets none |
 | `GRPC_DEFAULT_LEASE_DURATION_SECS` | `300` | Lease for gRPC `Dequeue` / `StreamJobs` / `ProcessJobs` claims when the request sets none (`0` or blank = 300; at most 3600 s; at or below `WORKER_HEARTBEAT_INTERVAL_SECS` the server refuses to start). Returned by gRPC `Register`. Kept at 300 by default because the Go SDK's `StreamJobs` cannot send a lease |
 | `WORKER_MAX_CONCURRENCY` | `5` | Max jobs per worker |
-| `WORKER_FALLBACK_POLL_INTERVAL_SECS` | `5` | No longer used |
 
 ### Outgoing Webhooks
 
@@ -616,8 +636,8 @@ A webhook is disabled automatically when at least 20 deliveries in a row have fa
 24 hours (`enabled = false`, `last_status = "auto_disabled"`, the reason in `disabled_reason`); re-enable it
 with `PUT /api/v1/outgoing-webhooks/{id}` and `{"enabled": true}`.
 
-`workflow.completed` and `workflow.failed` are sent by the scheduler, not by the request that
-finished the workflow: a pass at the end of the 10 second dependency tick claims up to 500 workflows
+`workflow.completed`, `workflow.failed` and `workflow.cancelled` are sent by the scheduler, not by the
+request that finished or cancelled the workflow: a pass at the end of the 10 second dependency tick claims up to 500 workflows
 that ended in the last hour (`workflows.announced_completed_at` records what was announced) and stores
 their deliveries in the same transaction. A scheduler that did not run for over an hour loses them, and a
 workflow retried within one tick never announces its failure. If the scheduler is stalled (`/health` shows
@@ -683,7 +703,8 @@ curl -X PATCH "http://localhost:8080/api/v1/admin/organizations/$ORG_ID" \
 
 ### Logging
 
-The server writes JSON log lines to stdout. `RUST_LOG` sets the level (for example `info,spooled_backend=debug`).
+The server writes JSON log lines to stdout. `JSON_LOGS=false` writes text that is easier to read instead.
+`RUST_LOG` sets the level (for example `info,spooled_backend=debug`).
 
 ---
 

@@ -412,6 +412,18 @@ async fn queue_endpoints_and_error_bodies() {
         "{body}"
     );
 
+    // A server without Stripe has no portal: that is no fault of the server.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/v1/billing/portal",
+        Some(&t.key),
+        Some(json!({"return_url": "http://localhost:3000/billing"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "SERVICE_UNAVAILABLE", "{body}");
+
     // Missing auth: JSON with code + message.
     let (status, body) = call(&app, "GET", "/api/v1/jobs", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);

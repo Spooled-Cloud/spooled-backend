@@ -996,7 +996,6 @@ mod grpcq {
             lease_duration_secs: LEASE_SECS,
             grpc_default_lease_duration_secs: grpc_default_lease_secs,
             max_concurrency: 10,
-            fallback_poll_interval_secs: 5,
         }
     }
 
@@ -1346,13 +1345,6 @@ mod grpcq {
                 last_error.unwrap_or_default().contains("too large"),
                 "{path}: the dead-letter reason names the size"
             );
-            let (dlq,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM dead_letter_queue WHERE job_id = $1")
-                    .bind(&big)
-                    .fetch_one(db.pool())
-                    .await
-                    .unwrap();
-            assert_eq!(dlq, 1, "{path}");
             let counters: (i64, i64) = sqlx::query_as(
                 "SELECT jobs_processed, jobs_failed FROM workers WHERE id = 'w-huge'",
             )
@@ -1952,20 +1944,6 @@ mod grpcq {
             retry,
             lease_id: lease.to_string(),
         };
-        let pool = db.pool().clone();
-        let total_retries = |id: String| {
-            let pool = pool.clone();
-            async move {
-                let (n,): (Option<i64>,) = sqlx::query_as(
-                    "SELECT (error_details->>'total_retries')::BIGINT FROM dead_letter_queue WHERE job_id = $1",
-                )
-                .bind(&id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-                n
-            }
-        };
 
         // Last attempt (3 of 3) through the unary RPC.
         let last = seed_processing_job(db.pool(), &t.org_id, "w-dlq", "l-last", 3).await;
@@ -1979,7 +1957,6 @@ mod grpcq {
             job_state(db.pool(), &last).await,
             ("deadletter".to_string(), 3)
         );
-        assert_eq!(total_retries(last).await, Some(3));
 
         // retry = false on a first attempt counts no retry.
         let first = seed_processing_job(db.pool(), &t.org_id, "w-dlq", "l-first", 0).await;
@@ -1991,7 +1968,6 @@ mod grpcq {
             job_state(db.pool(), &first).await,
             ("deadletter".to_string(), 0)
         );
-        assert_eq!(total_retries(first).await, Some(0));
 
         // A retried failure still counts the attempt.
         let retried = seed_processing_job(db.pool(), &t.org_id, "w-dlq", "l-retry", 1).await;
@@ -2023,7 +1999,6 @@ mod grpcq {
             job_state(db.pool(), &streamed).await,
             ("deadletter".to_string(), 3)
         );
-        assert_eq!(total_retries(streamed).await, Some(3));
     }
 
     // BEGRPC-18: the gRPC job.created webhook reports the real initial status
@@ -3165,7 +3140,6 @@ fn grpcw_worker_settings() -> spooled_backend::config::WorkerSettings {
         lease_duration_secs: 30,
         grpc_default_lease_duration_secs: 300,
         max_concurrency: 10,
-        fallback_poll_interval_secs: 5,
     }
 }
 
@@ -4048,7 +4022,7 @@ mod wave3_runtime {
         .unwrap();
         let addr = server.local_addr();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let drain = Duration::from_secs(2);
+        let drain = Duration::from_secs(30);
         let serving = tokio::spawn(server.serve(shutdown_rx, drain, Some(Arc::clone(&runtime))));
         let mut health = HealthClient::new(grpc_channel(addr).await);
 
@@ -4075,11 +4049,14 @@ mod wave3_runtime {
         assert_eq!(next.status, ServingStatus::NotServing as i32);
         assert!(!runtime.grpc_serving());
 
-        // The open watch stream never ends by itself, yet serve returns once
-        // the drain bound has passed.
-        let result = tokio::time::timeout(drain + Duration::from_secs(3), serving)
+        // The watch ends with it, so the server does not wait for the watcher.
+        let last = tokio::time::timeout(Duration::from_secs(2), watch.message())
             .await
-            .expect("the drain is bounded")
+            .expect("the watch ends");
+        assert!(!matches!(last, Ok(Some(_))), "{last:?}");
+        let result = tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("an open watch does not hold the drain")
             .unwrap();
         assert!(result.is_ok(), "{result:?}");
     }
@@ -4478,7 +4455,6 @@ mod wave3_review {
                 lease_duration_secs: 30,
                 grpc_default_lease_duration_secs: 300,
                 max_concurrency: 10,
-                fallback_poll_interval_secs: 5,
             },
         );
 
@@ -5198,122 +5174,6 @@ async fn w4_billing_payment_link_checkout_cannot_take_over_a_subscribed_org() {
         Some("sub_victim")
     );
     assert_eq!(billing.plan_tier, "starter");
-    assert!(
-        w4b_received(&stripe, "DELETE", None).await.is_empty(),
-        "nothing may be canceled"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// BEBILL-02: a Payment Link checkout links an unsubscribed org only when the
-// payer used the org's verified billing email; it never cancels anything.
-// ---------------------------------------------------------------------------
-#[tokio::test]
-async fn w4_billing_payment_link_checkout_needs_the_verified_billing_email() {
-    let db = TestDatabase::new().await;
-    let app = app_with(&db, w4b_settings());
-    let stripe = wiremock::MockServer::start().await;
-    let now = chrono::Utc::now().timestamp();
-
-    // Email mismatch -> not linked.
-    let other = seed_tenant(db.pool()).await;
-    w4b_set_billing(db.pool(), &other.org_id, "free", None, None, None).await;
-    let session = w4b_session(
-        json!({ "client_reference_id": other.org_id }),
-        "cus_w4_mismatch",
-        "sub_w4_mismatch",
-        "not-the-owner@example.com",
-        "paid",
-    );
-    let (status, body) = w4b_deliver(
-        &app,
-        &stripe,
-        &w4b_event(
-            "evt_w4_mismatch",
-            "checkout.session.completed",
-            now,
-            session,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let billing = w4b_billing(db.pool(), &other.org_id).await;
-    assert_eq!(billing.stripe_customer_id, None, "{billing:?}");
-    assert_eq!(billing.plan_tier, "free");
-
-    // Matching but unverified email -> not linked.
-    let unverified = seed_tenant(db.pool()).await;
-    w4b_set_billing(db.pool(), &unverified.org_id, "free", None, None, None).await;
-    sqlx::query("UPDATE organizations SET billing_email_verified_at = NULL WHERE id = $1")
-        .bind(&unverified.org_id)
-        .execute(db.pool())
-        .await
-        .unwrap();
-    let session = w4b_session(
-        json!({ "client_reference_id": unverified.org_id }),
-        "cus_w4_unverified",
-        "sub_w4_unverified",
-        &w4b_billing_email(db.pool(), &unverified.org_id).await,
-        "paid",
-    );
-    let (status, body) = w4b_deliver(
-        &app,
-        &stripe,
-        &w4b_event(
-            "evt_w4_unverified",
-            "checkout.session.completed",
-            now,
-            session,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        w4b_billing(db.pool(), &unverified.org_id)
-            .await
-            .stripe_customer_id,
-        None
-    );
-
-    // Verified email (any case), no live subscription -> linked.
-    let owner = seed_tenant(db.pool()).await;
-    w4b_set_billing(
-        db.pool(),
-        &owner.org_id,
-        "free",
-        Some("cus_w4_old"),
-        Some("sub_w4_ended"),
-        Some("canceled"),
-    )
-    .await;
-    w4b_mock_subscription(&stripe, "sub_w4_owner", "cus_w4_owner", W4B_STARTER_PRICE).await;
-    let session = w4b_session(
-        json!({ "client_reference_id": owner.org_id }),
-        "cus_w4_owner",
-        "sub_w4_owner",
-        &w4b_billing_email(db.pool(), &owner.org_id)
-            .await
-            .to_uppercase(),
-        "paid",
-    );
-    let (status, body) = w4b_deliver(
-        &app,
-        &stripe,
-        &w4b_event("evt_w4_owner", "checkout.session.completed", now, session),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let billing = w4b_billing(db.pool(), &owner.org_id).await;
-    assert_eq!(billing.stripe_customer_id.as_deref(), Some("cus_w4_owner"));
-    assert_eq!(
-        billing.stripe_subscription_id.as_deref(),
-        Some("sub_w4_owner")
-    );
-    assert_eq!(billing.plan_tier, "starter");
-    assert!(
-        billing.stripe_superseded_subscription_ids.is_empty(),
-        "{billing:?}"
-    );
     assert!(
         w4b_received(&stripe, "DELETE", None).await.is_empty(),
         "nothing may be canceled"
@@ -6410,6 +6270,47 @@ mod wave4_authrl {
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
         };
         (status, response_headers, json)
+    }
+
+    /// Failed sign-ins are counted for the peer, whatever address its headers name,
+    /// and for the address in the header once the operator has named that header.
+    #[tokio::test]
+    async fn failed_sign_ins_are_counted_for_the_client_that_made_them() {
+        let db = TestDatabase::new().await;
+        for behind_proxy in [false, true] {
+            let mut settings = Settings::load_for_testing();
+            if behind_proxy {
+                settings = behind_cloudflare(settings);
+            }
+            let (app, cache, _redis) = redis_app(&db, settings).await;
+            let count = |ip: &str| {
+                let id = spooled_backend::api::middleware::client_ip::rate_limit_id(ip);
+                let cache = cache.clone();
+                async move { cache.get(&format!("auth_fail:{id}")).await.unwrap() }
+            };
+            for uri in ["/api/v1/auth/login", "/api/v1/queues"] {
+                let peer = in_prefix(&unique_prefix(), 1);
+                let named = in_prefix(&unique_prefix(), 1);
+                let key = format!("sp_test_{}", uuid::Uuid::new_v4().simple());
+                let bearer = format!("Bearer {key}");
+                let mut headers = vec![("CF-Connecting-IP", named.as_str())];
+                let (method, body) = if uri.ends_with("login") {
+                    ("POST", Some(json!({ "api_key": key })))
+                } else {
+                    headers.push(("Authorization", bearer.as_str()));
+                    ("GET", None)
+                };
+                let (status, _, body) = call_from(&app, &peer, method, uri, &headers, body).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+                let (counted, spared) = if behind_proxy {
+                    (&named, &peer)
+                } else {
+                    (&peer, &named)
+                };
+                assert_eq!(count(counted).await.as_deref(), Some("1"), "{uri}");
+                assert_eq!(count(spared).await, None, "{uri}");
+            }
+        }
     }
 
     fn unique_address(tag: &str) -> String {
@@ -10451,7 +10352,6 @@ mod wave5_keys {
                 lease_duration_secs: 30,
                 grpc_default_lease_duration_secs: 300,
                 max_concurrency: 10,
-                fallback_poll_interval_secs: 5,
             },
         )
     }
@@ -11211,7 +11111,6 @@ mod w5_integration {
                 lease_duration_secs: 30,
                 grpc_default_lease_duration_secs: 300,
                 max_concurrency: 10,
-                fallback_poll_interval_secs: 5,
             },
         )
     }
@@ -14587,7 +14486,7 @@ mod w8_events {
             "POST",
             "/api/v1/outgoing-webhooks",
             &[("Authorization", &auth)],
-            Some(json!({"name": "w8", "url": "https://example.com/w8", "events": ["workflow.cancelled"]})),
+            Some(json!({"name": "w8", "url": "https://example.com/w8", "events": ["workflow.paused"]})),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -14940,7 +14839,8 @@ mod w8_events {
         // fire the trigger).
         let failed = seed_workflow(pool, &t.org_id, "running", None).await;
         let failed_job = seed_workflow_job(pool, &t.org_id, &failed, "deadletter").await;
-        // Never announced: ended before the last hour, or cancelled.
+        // Never sent: ended before the last hour, or cancelled, which this webhook
+        // did not ask for.
         let old = seed_workflow(pool, &t.org_id, "completed", Some("2 hours")).await;
         let cancelled = seed_workflow(pool, &t.org_id, "cancelled", Some("1 minute")).await;
 
@@ -15036,7 +14936,7 @@ mod w8_events {
         .await
         .unwrap();
         let plan = plan.join("\n");
-        assert!(plan.contains("idx_workflows_unannounced_outcome"), "{plan}");
+        assert!(plan.contains("idx_workflows_unannounced_end"), "{plan}");
         assert!(!plan.contains("Seq Scan on workflows"), "{plan}");
 
         // And only the one unannounced outcome is claimed.
@@ -15051,7 +14951,7 @@ mod w8_events {
     #[tokio::test]
     async fn w8_workflow_outcome_index_repair_rebuilds_an_invalid_index() {
         let db = TestDatabase::new().await;
-        let index = "idx_workflows_unannounced_outcome";
+        let index = "idx_workflows_unannounced_end";
         let valid = |pool: sqlx::PgPool| async move {
             sqlx::query_scalar::<_, bool>(
                 "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
@@ -15070,7 +14970,7 @@ mod w8_events {
         assert!(!valid(db.pool().clone()).await);
         let mut tx = db.pool().begin().await.unwrap();
         sqlx::raw_sql(include_str!(
-            "../migrations/20261014100202_workflow_outcome_index_repair.sql"
+            "../migrations/20261230100200_workflow_end_index_repair.sql"
         ))
         .execute(&mut *tx)
         .await

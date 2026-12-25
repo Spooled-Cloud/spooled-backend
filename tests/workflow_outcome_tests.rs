@@ -108,7 +108,6 @@ fn grpc_service(db: &TestDatabase) -> QueueServiceImpl {
             lease_duration_secs: 30,
             grpc_default_lease_duration_secs: 300,
             max_concurrency: 10,
-            fallback_poll_interval_secs: 5,
         },
     )
 }
@@ -431,8 +430,6 @@ async fn a_retry_does_not_forget_a_purged_failure() {
     let (status, body) = call(&app, "POST", &retry, &t.key, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(flow.state(db.pool()).await, "running|0|1");
-    let copies = "SELECT COUNT(*)::TEXT FROM dead_letter_queue WHERE job_id = $1";
-    assert_eq!(text(db.pool(), copies, flow.step("b")).await, "0");
     let b = claim(&app, &t, "qb").await;
     settle(&app, &t, "complete", &b).await;
     assert_eq!(flow.state(db.pool()).await, "failed|1|1");
@@ -570,7 +567,12 @@ async fn a_retry_beside_a_cancel_leaves_nothing_to_run() {
     for bulk in [false, true] {
         let flow = Flow::new(&app, &t, &[("a", "qa", &[]), ("b", "qb", &[])]).await;
         let a = dead_letter(&db, &app, &t, "qa").await;
-        // Holds the retry after it has changed the job.
+        // Holds the retry after it has changed the job, where it deletes the copy that
+        // a server of an older version left.
+        let copy = "INSERT INTO dead_letter_queue \
+                        (job_id, organization_id, queue_name, reason, original_payload) \
+                    SELECT id, organization_id, queue_name, 'failed', payload FROM jobs WHERE id = $1";
+        exec(db.pool(), copy, &a).await;
         let mut hold = db.pool().begin().await.unwrap();
         sqlx::query("SELECT 1 FROM dead_letter_queue WHERE job_id = $1 FOR UPDATE")
             .bind(&a)

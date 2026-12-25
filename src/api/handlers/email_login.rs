@@ -1491,218 +1491,8 @@ The Spooled Cloud Team"#,
             println!("Code: {}", code);
             println!("=======================================\n");
         }
-        EmailProvider::Resend => {
-            send_via_resend(state, email, subject, &body, &html_body).await?;
-        }
-        EmailProvider::Sendgrid => {
-            send_via_sendgrid(state, email, subject, &body, &html_body).await?;
-        }
-        EmailProvider::Postmark => {
-            send_via_postmark(state, email, subject, &body, &html_body).await?;
-        }
-        EmailProvider::Smtp => {
-            send_via_smtp(state, email, subject, &body, &html_body).await?;
-        }
+        _ => crate::mailer::send(&state.settings.email, email, subject, &body, &html_body).await?,
     }
-
-    Ok(())
-}
-
-/// Send email via Resend
-async fn send_via_resend(
-    state: &AppState,
-    to: &str,
-    subject: &str,
-    text: &str,
-    html: &str,
-) -> AppResult<()> {
-    let api_key =
-        state.settings.email.api_key.as_ref().ok_or_else(|| {
-            AppError::Internal("EMAIL_API_KEY not configured for Resend".to_string())
-        })?;
-
-    let client = reqwest::Client::new();
-    let response = client
-        .post("https://api.resend.com/emails")
-        .header("Authorization", format!("Bearer {}", api_key))
-        .json(&serde_json::json!({
-            "from": format!("{} <{}>", state.settings.email.from_name, state.settings.email.from_address),
-            "to": [to],
-            "subject": subject,
-            "text": text,
-            "html": html
-        }))
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to send email: {}", e)))?;
-
-    if !response.status().is_success() {
-        let error = response.text().await.unwrap_or_default();
-        error!(error = %error, "Resend email failed");
-        return Err(AppError::Internal("Failed to send email".to_string()));
-    }
-
-    Ok(())
-}
-
-/// Send email via SendGrid
-async fn send_via_sendgrid(
-    state: &AppState,
-    to: &str,
-    subject: &str,
-    text: &str,
-    html: &str,
-) -> AppResult<()> {
-    let api_key = state.settings.email.api_key.as_ref().ok_or_else(|| {
-        AppError::Internal("EMAIL_API_KEY not configured for SendGrid".to_string())
-    })?;
-
-    let client = reqwest::Client::new();
-    let response = client
-        .post("https://api.sendgrid.com/v3/mail/send")
-        .header("Authorization", format!("Bearer {}", api_key))
-        .json(&serde_json::json!({
-            "personalizations": [{
-                "to": [{"email": to}]
-            }],
-            "from": {
-                "email": state.settings.email.from_address,
-                "name": state.settings.email.from_name
-            },
-            "subject": subject,
-            "content": [
-                {"type": "text/plain", "value": text},
-                {"type": "text/html", "value": html}
-            ]
-        }))
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to send email: {}", e)))?;
-
-    if !response.status().is_success() {
-        let error = response.text().await.unwrap_or_default();
-        error!(error = %error, "SendGrid email failed");
-        return Err(AppError::Internal("Failed to send email".to_string()));
-    }
-
-    Ok(())
-}
-
-/// Send email via Postmark
-async fn send_via_postmark(
-    state: &AppState,
-    to: &str,
-    subject: &str,
-    text: &str,
-    html: &str,
-) -> AppResult<()> {
-    let api_key = state.settings.email.api_key.as_ref().ok_or_else(|| {
-        AppError::Internal("EMAIL_API_KEY not configured for Postmark".to_string())
-    })?;
-
-    let client = reqwest::Client::new();
-    let response = client
-        .post("https://api.postmarkapp.com/email")
-        .header("X-Postmark-Server-Token", api_key)
-        .header("Accept", "application/json")
-        .json(&serde_json::json!({
-            "From": format!("{} <{}>", state.settings.email.from_name, state.settings.email.from_address),
-            "To": to,
-            "Subject": subject,
-            "TextBody": text,
-            "HtmlBody": html
-        }))
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to send email: {}", e)))?;
-
-    if !response.status().is_success() {
-        let error = response.text().await.unwrap_or_default();
-        error!(error = %error, "Postmark email failed");
-        return Err(AppError::Internal("Failed to send email".to_string()));
-    }
-
-    Ok(())
-}
-
-/// Send email via SMTP (using lettre)
-async fn send_via_smtp(
-    state: &AppState,
-    to: &str,
-    subject: &str,
-    text: &str,
-    html: &str,
-) -> AppResult<()> {
-    use lettre::{
-        message::{header::ContentType, Mailbox, MultiPart, SinglePart},
-        transport::smtp::authentication::Credentials,
-        AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
-    };
-
-    let smtp_host = state
-        .settings
-        .email
-        .smtp_host
-        .as_ref()
-        .ok_or_else(|| AppError::Internal("SMTP_HOST not configured".to_string()))?;
-
-    let smtp_port = state.settings.email.smtp_port.unwrap_or(587);
-
-    let from_mailbox: Mailbox = format!(
-        "{} <{}>",
-        state.settings.email.from_name, state.settings.email.from_address
-    )
-    .parse()
-    .map_err(|e| AppError::Internal(format!("Invalid from address: {}", e)))?;
-
-    let to_mailbox: Mailbox = to
-        .parse()
-        .map_err(|e| AppError::Internal(format!("Invalid to address: {}", e)))?;
-
-    let email = Message::builder()
-        .from(from_mailbox)
-        .to(to_mailbox)
-        .subject(subject)
-        .multipart(
-            MultiPart::alternative()
-                .singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_PLAIN)
-                        .body(text.to_string()),
-                )
-                .singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_HTML)
-                        .body(html.to_string()),
-                ),
-        )
-        .map_err(|e| AppError::Internal(format!("Failed to build email: {}", e)))?;
-
-    // Build SMTP transport
-    let transport = if let (Some(username), Some(password)) = (
-        state.settings.email.smtp_username.as_ref(),
-        state.settings.email.smtp_password.as_ref(),
-    ) {
-        let creds = Credentials::new(username.clone(), password.clone());
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(smtp_host)
-            .map_err(|e| AppError::Internal(format!("Failed to create SMTP transport: {}", e)))?
-            .port(smtp_port)
-            .credentials(creds)
-            .build()
-    } else {
-        // No auth
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(smtp_host)
-            .map_err(|e| AppError::Internal(format!("Failed to create SMTP transport: {}", e)))?
-            .port(smtp_port)
-            .build()
-    };
-
-    transport
-        .send(email)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to send email via SMTP: {}", e)))?;
-
-    info!(to = %to, "Email sent via SMTP");
 
     Ok(())
 }
@@ -2041,11 +1831,12 @@ pub async fn verify_billing_email(
     // transaction so a failed revoke does not leave the new address in place
     // with the old login still working.
     let mut tx = state.db.pool().begin().await?;
-    let previous: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT billing_email FROM organizations WHERE id = $1")
-            .bind(&ctx.organization_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let previous: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT billing_email, billing_email_verified_at IS NOT NULL FROM organizations WHERE id = $1",
+    )
+    .bind(&ctx.organization_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let updated = sqlx::query(
         "UPDATE organizations \
          SET billing_email = $2, billing_email_verified_at = NOW(), \
@@ -2071,13 +1862,18 @@ pub async fn verify_billing_email(
         return Err(invalid().into());
     }
     let mut revoked_hashes = Vec::new();
-    if let Some((Some(old),)) = previous {
+    let mut left = None;
+    if let Some((Some(old), was_login)) = previous {
         if old.to_lowercase() != email {
             revoked_hashes =
                 revoke_email_login_identity(&mut tx, &ctx.organization_id, &old).await?;
+            left = was_login.then_some(old);
         }
     }
     tx.commit().await?;
+    if let Some(old) = left {
+        tell_former_login_address(&state, &old, Some(&email));
+    }
     if let Some(cache) = state.cache.as_ref() {
         for hash in &revoked_hashes {
             crate::api::handlers::api_keys::invalidate_api_key_cache(cache, hash).await;
@@ -2123,6 +1919,24 @@ pub(crate) async fn revoke_email_login_identity(
 }
 
 /// Mask email for privacy in logs and responses
+/// Tell an address that it does not open its organization any more. Somebody who took
+/// an account over must not be able to do that in silence.
+pub(crate) fn tell_former_login_address(state: &AppState, old: &str, new: Option<&str>) {
+    let changed_to = match new {
+        Some(new) => format!("changed to {}", mask_email(new)),
+        None => "removed".to_string(),
+    };
+    crate::mailer::notify(
+        &state.settings.email,
+        old,
+        "Your Spooled Cloud login address was changed",
+        vec![
+            format!("The login address of your Spooled Cloud organization was {changed_to}. You can no longer log in with this address."),
+            "If you did not expect this, write to support@spooled.cloud.".to_string(),
+        ],
+    );
+}
+
 fn mask_email(email: &str) -> String {
     let parts: Vec<&str> = email.split('@').collect();
     if parts.len() != 2 {
