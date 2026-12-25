@@ -19,6 +19,29 @@ use crate::outgoing_webhooks::service::OutgoingWebhookService;
 use crate::queue::settle::{CompletedJob, FailedJob};
 use crate::queue::RequeuedJob;
 
+/// Largest result (bytes of JSON) in a realtime event. Every open stream of the
+/// organization gets a copy; a larger one is read with `GET /jobs/{id}`. Webhooks
+/// carry it whole.
+const MAX_EVENT_RESULT_BYTES: usize = 64 * 1024;
+
+/// Whether `value` takes more than `limit` bytes as JSON, without building the text.
+fn is_larger_than(value: &Value, limit: usize) -> bool {
+    struct Room(usize);
+    impl std::io::Write for Room {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            match self.0.checked_sub(bytes.len()) {
+                Some(left) => self.0 = left,
+                None => return Err(std::io::ErrorKind::WriteZero.into()),
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Room(limit), value).is_err()
+}
+
 /// The realtime events. The variant is the `type` of the message, and
 /// [`RealtimeEvent::event_type`] its name in SSE and in `events=`.
 ///
@@ -50,6 +73,9 @@ pub enum RealtimeEvent {
         timestamp: DateTime<Utc>,
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
+        /// The result is too large for an event ([`MAX_EVENT_RESULT_BYTES`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        result_omitted: bool,
     },
     /// An attempt failed. Follows the status change to `scheduled` (it will be
     /// retried) or `deadletter`.
@@ -212,6 +238,15 @@ impl Announcer {
         &self.webhooks
     }
 
+    /// For many jobs at once: an announcer that keeps the webhook events until
+    /// [`OutgoingWebhookService::queue_held`].
+    pub fn holding(&self) -> Self {
+        Self {
+            cache: self.cache.clone(),
+            webhooks: Arc::new(self.webhooks.holding()),
+        }
+    }
+
     pub fn job_created(&self, org_id: &str, job: NewJob<'_>, source: JobSource<'_>) {
         self.publish(
             org_id,
@@ -263,6 +298,10 @@ impl Announcer {
             "status": "completed",
             "result": job.result,
         });
+        let result_omitted = job
+            .result
+            .as_ref()
+            .is_some_and(|result| is_larger_than(result, MAX_EVENT_RESULT_BYTES));
         self.publish(
             org_id,
             RealtimeEvent::JobCompleted {
@@ -270,7 +309,8 @@ impl Announcer {
                 queue_name: job.queue_name,
                 duration_ms: job.duration_ms.unwrap_or(0).max(0),
                 timestamp: Utc::now(),
-                result: job.result,
+                result: job.result.filter(|_| !result_omitted),
+                result_omitted,
             },
         );
         self.webhook(org_id, "job.completed", job_id, data.clone());
@@ -509,6 +549,14 @@ impl Announcer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_size_of_a_result_is_the_size_of_its_json() {
+        let value = json!({"a": "é\n", "b": [1, 2]});
+        let bytes = value.to_string().len();
+        assert!(!is_larger_than(&value, bytes));
+        assert!(is_larger_than(&value, bytes - 1));
+    }
+
     /// The wire format, which installed clients depend on: `type` is the name of
     /// the variant, `data` its fields, and every event has a `timestamp`.
     #[test]
@@ -544,6 +592,7 @@ mod tests {
                     duration_ms: 5,
                     timestamp,
                     result: Some(json!({"a": 1})),
+                    result_omitted: false,
                 },
                 "JobCompleted",
                 json!({"job_id": "j", "queue_name": "q", "duration_ms": 5, "result": {"a": 1}}),

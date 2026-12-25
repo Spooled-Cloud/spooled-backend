@@ -1806,14 +1806,22 @@ pub async fn verify_billing_email(
     // whoever guesses one could sign up others' addresses as theirs.
     let counts = SignInCounts::new(&state);
     let tries = counts.bucket("confirm-try", &[&email]);
-    spend_or_refuse(
+    if let Err(refused) = spend_or_refuse(
         &counts,
         &tries,
         MAX_CONFIRMATION_TRIES_PER_ADDRESS,
         HOUR,
         "Too many attempts for this address. Please",
     )
-    .await?;
+    .await
+    {
+        // The code was not looked at: it stays good for when the wait is over.
+        sqlx::query("UPDATE email_login_codes SET attempts = attempts - 1 WHERE id = $1")
+            .bind(code_id)
+            .execute(state.db.pool())
+            .await?;
+        return Err(refused);
+    }
     let submitted = format!("{VERIFY_CODE_PREFIX}{}", request.code.trim());
     if !constant_time_compare(&submitted, &stored) {
         return Err(invalid().into());

@@ -6627,7 +6627,10 @@ components:
               format: int64
               description: "`JobCompleted`: from the claim to the completion"
             result:
-              description: "`JobCompleted`: what the worker sent, any JSON; absent when it sent none"
+              description: "`JobCompleted`: what the worker sent, any JSON; absent when it sent none, or when it is larger than 64 KiB (see `result_omitted`)"
+            result_omitted:
+              type: boolean
+              description: "`JobCompleted`: `true` when the result is too large for an event; read it with `GET /jobs/{id}`. Absent otherwise"
             error:
               type: string
               description: "`JobFailed`"

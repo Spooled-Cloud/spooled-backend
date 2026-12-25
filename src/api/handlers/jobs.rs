@@ -735,6 +735,15 @@ pub async fn create(
     Extension(ctx): Extension<ApiKeyContext>,
     ValidatedJson(request): ValidatedJson<CreateJobRequest>,
 ) -> AppResult<(StatusCode, Json<CreateJobResponse>)> {
+    settle::to_the_end(create_job(state, ctx, request)).await
+}
+
+/// [`create`], from the quota to the announcement.
+async fn create_job(
+    state: AppState,
+    ctx: ApiKeyContext,
+    request: CreateJobRequest,
+) -> AppResult<(StatusCode, Json<CreateJobResponse>)> {
     // Enforce API key queue scope (empty/`*` = all queues allowed)
     if !ctx.can_access_queue(&request.queue_name) {
         return Err(AppError::Authorization(format!(
@@ -1644,6 +1653,15 @@ pub async fn retry(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
 ) -> AppResult<Json<Job>> {
+    settle::to_the_end(retry_and_announce(state, ctx, id)).await
+}
+
+/// [`retry`] with its announcement.
+async fn retry_and_announce(
+    state: AppState,
+    ctx: ApiKeyContext,
+    id: String,
+) -> AppResult<Json<Job>> {
     // Capture previous status for realtime event (failed vs deadletter) AND enforce
     // queue scope: a restricted key cannot retry jobs in queues outside its scope.
     let before: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
@@ -1898,6 +1916,15 @@ pub async fn bulk_enqueue(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     ValidatedJson(request): ValidatedJson<crate::models::BulkEnqueueRequest>,
+) -> AppResult<Json<crate::models::BulkEnqueueResponse>> {
+    settle::to_the_end(enqueue_batch(state, ctx, request)).await
+}
+
+/// [`bulk_enqueue`], from the quota to the announcement.
+async fn enqueue_batch(
+    state: AppState,
+    ctx: ApiKeyContext,
+    request: crate::models::BulkEnqueueRequest,
 ) -> AppResult<Json<crate::models::BulkEnqueueResponse>> {
     // Enforce API key queue scope (empty/`*` = all queues allowed)
     if !ctx.can_access_queue(&request.queue_name) {
@@ -2760,6 +2787,15 @@ pub async fn retry_dlq(
     Extension(ctx): Extension<ApiKeyContext>,
     ValidatedJson(request): ValidatedJson<crate::models::RetryDlqRequest>,
 ) -> AppResult<Json<crate::models::RetryDlqResponse>> {
+    settle::to_the_end(retry_dlq_and_announce(state, ctx, request)).await
+}
+
+/// [`retry_dlq`] with its announcement.
+async fn retry_dlq_and_announce(
+    state: AppState,
+    ctx: ApiKeyContext,
+    request: crate::models::RetryDlqRequest,
+) -> AppResult<Json<crate::models::RetryDlqResponse>> {
     // Use safe_limit method to enforce bounds
     let limit = request.safe_limit();
 
@@ -2831,6 +2867,15 @@ pub async fn purge_dlq(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     ValidatedJson(request): ValidatedJson<crate::models::PurgeDlqRequest>,
+) -> AppResult<Json<crate::models::PurgeDlqResponse>> {
+    settle::to_the_end(purge_dlq_and_announce(state, ctx, request)).await
+}
+
+/// [`purge_dlq`] with its announcement.
+async fn purge_dlq_and_announce(
+    state: AppState,
+    ctx: ApiKeyContext,
+    request: crate::models::PurgeDlqRequest,
 ) -> AppResult<Json<crate::models::PurgeDlqResponse>> {
     if !request.confirm {
         return Err(AppError::BadRequest(

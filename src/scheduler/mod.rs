@@ -23,7 +23,7 @@ use crate::cache::RedisCache;
 use crate::config::PlanLimits;
 use crate::models::{CronSchedule, DEPENDENCY_FAILED_CANCEL_REASON, PARENT_FAILED_CANCEL_REASON};
 use crate::observability::Metrics;
-use crate::outgoing_webhooks::service::OutgoingWebhookService;
+use crate::outgoing_webhooks::service::{OutgoingWebhookService, Patience};
 use crate::queue::claim::{ready_jobs, ready_since};
 use crate::queue::settle::FailedJob;
 use crate::queue::{cancel_steps_of_cancelled_workflows, finish_requeue, RequeuedJob};
@@ -679,12 +679,16 @@ impl Scheduler {
     pub async fn recover_expired_leases(&self) -> Result<()> {
         // In batches, for the reasons of activate_scheduled_jobs.
         let started = Instant::now();
-        while self.recover_expired_lease_batch().await? && started.elapsed() < SWEEP_TIME {}
+        let mut patience = Patience::default();
+        // The waits have a limit of their own; leases must not be left for them.
+        while self.recover_expired_lease_batch(&mut patience).await?
+            && started.elapsed() < SWEEP_TIME + patience.waited()
+        {}
         Ok(())
     }
 
     /// `true` when there may be more.
-    async fn recover_expired_lease_batch(&self) -> Result<bool> {
+    async fn recover_expired_lease_batch(&self, patience: &mut Patience) -> Result<bool> {
         // Only retry jobs that haven't exceeded max_retries
         // Jobs that have exceeded max_retries should go to deadletter
 
@@ -729,7 +733,7 @@ impl Scheduler {
         if !recovered.is_empty() {
             warn!(count = recovered.len(), "Recovered expired leases");
         }
-        self.announce_requeued(&recovered);
+        self.announce_requeued(&recovered, patience).await;
 
         // Move jobs that have exceeded max_retries to deadletter, with the
         // `deadlettered` job_history row the explicit-fail path writes too.
@@ -793,24 +797,39 @@ impl Scheduler {
             self.metrics
                 .jobs_deadlettered
                 .inc_by(deadlettered.len() as u64);
-            self.announce_deadlettered(deadlettered, "Max retries exceeded after lease expiration");
+            self.announce_deadlettered(
+                deadlettered,
+                "Max retries exceeded after lease expiration",
+                patience,
+            )
+            .await;
         }
 
         Ok(more || exhausted == SWEEP_BATCH)
     }
 
-    fn announce_requeued(&self, jobs: &[RequeuedJob]) {
+    /// This and the other announcements of a sweep come after its commit, and wait
+    /// until there is a place for each webhook event.
+    async fn announce_requeued(&self, jobs: &[RequeuedJob], patience: &mut Patience) {
         let retried = jobs.iter().filter(|job| job.status == "pending").count();
         self.metrics.jobs_retried.inc_by(retried as u64);
+        let later = self.announce.holding();
         for job in jobs {
-            self.announce.job_released(job);
+            later.job_released(job);
         }
+        later.webhooks().queue_held(patience).await;
     }
 
     /// Announce jobs a sweep moved to `deadletter` like a reported failure.
     /// Without this, the most common production failure (a worker dying on the
     /// last attempt) was the only silent one.
-    fn announce_deadlettered(&self, jobs: Vec<DeadletteredJob>, error: &str) {
+    async fn announce_deadlettered(
+        &self,
+        jobs: Vec<DeadletteredJob>,
+        error: &str,
+        patience: &mut Patience,
+    ) {
+        let later = self.announce.holding();
         for job in jobs {
             let old_status = job.old_status.as_deref().unwrap_or("processing");
             let failed = FailedJob {
@@ -823,9 +842,9 @@ impl Scheduler {
                 completion_webhook: job.completion_webhook,
                 completion_webhook_secret: job.completion_webhook_secret,
             };
-            self.announce
-                .job_failed(&job.organization_id, &job.id, old_status, failed, error);
+            later.job_failed(&job.organization_id, &job.id, old_status, failed, error);
         }
+        later.webhooks().queue_held(patience).await;
     }
 
     /// Update Prometheus metrics from database
@@ -888,6 +907,7 @@ impl Scheduler {
     /// This is a safety net to catch any jobs that weren't updated
     /// during parent completion (e.g., race conditions, server restarts)
     pub async fn update_job_dependencies(&self) -> Result<()> {
+        let mut patience = Patience::default();
         // Safety net for the completion path. Set the flag from
         // `check_job_dependencies_met`, not from `parent_job_id` alone: a child
         // can also wait on other `job_dependencies` rows, and forcing TRUE made
@@ -951,7 +971,8 @@ impl Scheduler {
                 count = cancelled_children.len(),
                 "Cancelled child jobs due to failed parent dependencies"
             );
-            self.announce_cancelled(&cancelled_children, "parent_failed");
+            self.announce_cancelled(&cancelled_children, "parent_failed", &mut patience)
+                .await;
         }
 
         // Workflow jobs express dependencies via job_dependencies (not
@@ -979,7 +1000,8 @@ impl Scheduler {
                 .await?;
 
             let batch = cancelled_batch.len() as u64;
-            self.announce_cancelled(&cancelled_batch, "dependency_failed");
+            self.announce_cancelled(&cancelled_batch, "dependency_failed", &mut patience)
+                .await;
             workflow_cancelled += batch;
             if batch == 0 {
                 break;
@@ -1038,7 +1060,7 @@ impl Scheduler {
             );
         }
 
-        self.cancel_leftover_steps().await?;
+        self.cancel_leftover_steps(&mut patience).await?;
 
         // A workflow starts when its first job is claimed. The progress trigger
         // says so at that moment, unless somebody else holds the row; this
@@ -1098,7 +1120,7 @@ impl Scheduler {
     /// Cancel the steps that wait in a cancelled workflow. Every path that puts a
     /// job back into the queue looks at its workflow; this is for what a server of
     /// an older version has left, or still leaves.
-    async fn cancel_leftover_steps(&self) -> Result<()> {
+    async fn cancel_leftover_steps(&self, patience: &mut Patience) -> Result<()> {
         let steps: Vec<String> = sqlx::query_scalar(
             "SELECT j.id FROM workflows w JOIN jobs j ON j.workflow_id = w.id \
              WHERE w.status = 'cancelled' AND j.status IN ('pending', 'scheduled') LIMIT $1",
@@ -1128,7 +1150,8 @@ impl Scheduler {
                 count = waiting.len(),
                 "Cancelled steps that waited in cancelled workflows"
             );
-            self.announce_cancelled(&waiting, REASON_WORKFLOW_CANCELLED);
+            self.announce_cancelled(&waiting, REASON_WORKFLOW_CANCELLED, patience)
+                .await;
         }
         Ok(())
     }
@@ -1247,7 +1270,8 @@ impl Scheduler {
                 "Released jobs from offline workers (will retry)"
             );
         }
-        self.announce_requeued(&released);
+        let mut patience = Patience::default();
+        self.announce_requeued(&released, &mut patience).await;
 
         // Move jobs that have exceeded max_retries to deadletter.
         //
@@ -1319,7 +1343,9 @@ impl Scheduler {
             self.announce_deadlettered(
                 deadlettered,
                 "Max retries exceeded after worker went offline",
-            );
+                &mut patience,
+            )
+            .await;
         }
 
         Ok(())
@@ -1348,11 +1374,17 @@ impl Scheduler {
         Ok(())
     }
 
-    fn announce_cancelled(&self, jobs: &[CancelledJob], reason: &str) {
+    async fn announce_cancelled(
+        &self,
+        jobs: &[CancelledJob],
+        reason: &str,
+        patience: &mut Patience,
+    ) {
+        let later = self.announce.holding();
         for cancelled in jobs {
-            self.announce
-                .job_cancelled(&cancelled.organization_id, &cancelled.job, Some(reason));
+            later.job_cancelled(&cancelled.organization_id, &cancelled.job, Some(reason));
         }
+        later.webhooks().queue_held(patience).await;
     }
 
     /// Cancel the waiting jobs `doomed` describes (a condition on `child`) and
@@ -1488,7 +1520,8 @@ impl Scheduler {
                 "Dead-lettered jobs that expired while waiting for a retry"
             );
             self.metrics.jobs_deadlettered.inc_by(expired.len() as u64);
-            self.announce_deadlettered(expired, REASON);
+            self.announce_deadlettered(expired, REASON, &mut Patience::default())
+                .await;
         }
         Ok(())
     }
@@ -1846,8 +1879,11 @@ impl Scheduler {
         }
         tx.commit().await?;
 
-        self.announce_cancelled(&expired_children, "parent_expired");
-        self.announce_cancelled(&expired_dependents, "dependency_expired");
+        let mut patience = Patience::default();
+        self.announce_cancelled(&expired_children, "parent_expired", &mut patience)
+            .await;
+        self.announce_cancelled(&expired_dependents, "dependency_expired", &mut patience)
+            .await;
 
         // A workflow may have lost its last open step.
         if expired_cleaned > 0 {

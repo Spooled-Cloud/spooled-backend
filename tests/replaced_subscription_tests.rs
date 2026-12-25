@@ -686,3 +686,52 @@ async fn a_payment_that_names_no_organization_changes_nothing() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(billing(db.pool(), &org).await, "pro|cus_1|sub_stranger|");
 }
+
+/// A bank debit settles days after the purchase. What was bought last wins, not
+/// what was paid last.
+#[tokio::test]
+async fn a_debit_that_settles_late_replaces_only_an_older_purchase() {
+    const DAY: i64 = 86_400;
+    for debit_is_newer in [false, true] {
+        let db = TestDatabase::new().await;
+        let app = app(&db);
+        let (server, stripe) = FakeStripe::start().await;
+        let org = organization(db.pool(), "free", None).await;
+        let (debit_at, card_at) = if debit_is_newer {
+            (now() - 4 * DAY, now() - 5 * DAY)
+        } else {
+            (now() - 5 * DAY, now() - 4 * DAY)
+        };
+        let mut debit = paid_subscription("sub_debit", STARTER, 1000, debit_at);
+        debit["customer"] = "cus_debit".into();
+        stripe.has(debit);
+        let mut card = paid_subscription("sub_card", PRO, 5000, card_at);
+        card["customer"] = "cus_card".into();
+        stripe.has(card);
+
+        let mut unpaid = checkout(&org, "cus_debit", "sub_debit");
+        unpaid["created"] = debit_at.into();
+        unpaid["data"]["object"]["payment_status"] = "unpaid".into();
+        let mut paid = checkout(&org, "cus_card", "sub_card");
+        paid["created"] = card_at.into();
+        let mut purchases = [(debit_at, unpaid), (card_at, paid)];
+        purchases.sort_by_key(|(at, _)| *at);
+        for (_, purchase) in &purchases {
+            let (status, body) = deliver(&app, &server, purchase).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(billing(db.pool(), &org).await, "pro|cus_card|sub_card|");
+
+        let mut settled = checkout(&org, "cus_debit", "sub_debit");
+        settled["type"] = "checkout.session.async_payment_succeeded".into();
+        let (status, body) = deliver(&app, &server, &settled).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (expected, canceled) = if debit_is_newer {
+            ("starter|cus_debit|sub_debit|", "sub_card")
+        } else {
+            ("pro|cus_card|sub_card|", "sub_debit")
+        };
+        assert_eq!(billing(db.pool(), &org).await, expected);
+        assert_eq!(stripe.canceled(), [canceled]);
+    }
+}

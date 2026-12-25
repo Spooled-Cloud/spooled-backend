@@ -21,6 +21,7 @@ use crate::announce::{Announcer, ChangedJob};
 use crate::api::middleware::limits::lock_resource;
 use crate::cache::RedisCache;
 use crate::db::repeat_on_conflict;
+use crate::outgoing_webhooks::service::Patience;
 
 /// Up to this many rows go in one transaction, all or nothing: well under a
 /// second of work.
@@ -167,11 +168,22 @@ pub async fn cancelled_dependents(
     .await
 }
 
-/// After the commit of [`cancelled_dependents`].
+/// After the commit of [`cancelled_dependents`], in a request: what finds no place at
+/// once waits in a task of its own.
 pub fn announce_cancelled(announce: &Announcer, org_id: &str, cancelled: &[ChangedJob]) {
-    for job in cancelled {
-        announce.job_cancelled(org_id, job, Some("dependency_deleted"));
+    if cancelled.is_empty() {
+        return;
     }
+    let later = hold_cancelled(announce, org_id, cancelled);
+    later.webhooks().as_ref().clone().spawn_queue_held();
+}
+
+fn hold_cancelled(announce: &Announcer, org_id: &str, cancelled: &[ChangedJob]) -> Announcer {
+    let later = announce.holding();
+    for job in cancelled {
+        later.job_cancelled(org_id, job, Some("dependency_deleted"));
+    }
+    later
 }
 
 /// Everything in one transaction. `false`: there is no such queue.
@@ -486,7 +498,9 @@ async fn finish(pool: &PgPool, announce: &Announcer, id: &str) -> Result<(), sql
     while let Some((org_id, cancelled)) =
         repeat_on_conflict("deletion batch", || delete_batch(pool, id)).await?
     {
-        announce_cancelled(announce, &org_id, &cancelled);
+        // Between two batches nothing is locked.
+        let later = hold_cancelled(announce, &org_id, &cancelled);
+        later.webhooks().queue_held(&mut Patience::default()).await;
     }
     Ok(())
 }

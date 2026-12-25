@@ -982,7 +982,7 @@ fn api_key_cache_key(lookup_hash: &str) -> String {
     format!("api_key:{}", lookup_hash)
 }
 
-fn auth_miss_key(lookup_hash: &str) -> String {
+pub(crate) fn auth_miss_key(lookup_hash: &str) -> String {
     format!("auth_miss:{}", lookup_hash)
 }
 

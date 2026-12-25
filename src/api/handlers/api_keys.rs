@@ -347,6 +347,22 @@ pub async fn update(
     // This prevents stale cached keys from being used
     if let Some(ref cache) = state.cache {
         invalidate_api_key_cache(cache, &existing.key_hash).await;
+        if key.is_active {
+            // A use while the key was off is remembered as a refusal, which would
+            // outlast switching it on again.
+            let lookup_hash: Option<String> =
+                sqlx::query_scalar("SELECT lookup_hash FROM api_keys WHERE id = $1")
+                    .bind(&id)
+                    .fetch_optional(state.db.pool())
+                    .await?
+                    .flatten();
+            if let Some(lookup_hash) = lookup_hash {
+                let miss = crate::api::middleware::auth::auth_miss_key(&lookup_hash);
+                if let Err(e) = cache.delete(&miss).await {
+                    tracing::warn!(error = %e, "Failed to forget the refusals of an API key");
+                }
+            }
+        }
     }
 
     Ok(Json(key.into()))

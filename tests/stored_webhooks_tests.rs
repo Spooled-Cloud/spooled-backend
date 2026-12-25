@@ -15,11 +15,13 @@ use axum::Router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use spooled_backend::announce::Announcer;
 use spooled_backend::api::{router, AppState};
 use spooled_backend::config::{Environment, Settings};
 use spooled_backend::db::Database;
 use spooled_backend::observability::Metrics;
-use spooled_backend::outgoing_webhooks::service::OutgoingWebhookService;
+use spooled_backend::outgoing_webhooks::service::{DeliveryLimits, OutgoingWebhookService};
+use spooled_backend::scheduler::Scheduler;
 
 use common::TestDatabase;
 
@@ -864,4 +866,167 @@ async fn waiting_deliveries_of_a_disabled_webhook_are_closed() {
         "{error}"
     );
     assert_eq!(receiver.got().len(), 0);
+}
+
+/// Room for 4 events of requests and 1 of a sweep.
+fn small_service(db: &TestDatabase) -> Arc<OutgoingWebhookService> {
+    let limits = DeliveryLimits {
+        max_concurrent: 8,
+        queue_capacity: 4,
+        per_webhook_concurrency: 8,
+    };
+    Arc::new(OutgoingWebhookService::with_limits(
+        (*db.pool).clone(),
+        5,
+        limits,
+    ))
+}
+
+const DEPENDENTS: usize = 50;
+
+/// A job with this status in queue `first`, and 50 in queue `then` that wait for it.
+async fn seed_dependents(pool: &sqlx::PgPool, org_id: &str, parent: &str, status: &str) {
+    sqlx::query(
+        "INSERT INTO jobs (id, organization_id, queue_name, payload, status) \
+         VALUES ($1, $2, 'first', '{}', $3)",
+    )
+    .bind(parent)
+    .bind(org_id)
+    .bind(status)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH waiting AS ( \
+             INSERT INTO jobs (id, organization_id, queue_name, payload, status, dependencies_met) \
+             SELECT $1 || '-' || n, $2, 'then', '{}', 'pending', FALSE \
+             FROM generate_series(1, $3) n RETURNING id \
+         ) \
+         INSERT INTO job_dependencies (id, job_id, depends_on_job_id) \
+         SELECT gen_random_uuid()::TEXT, id, $1 FROM waiting",
+    )
+    .bind(parent)
+    .bind(org_id)
+    .bind(DEPENDENTS as i32)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn insert_cancelled_hook(pool: &sqlx::PgPool, org_id: &str, url: &str) -> String {
+    let hook = insert_hook(pool, org_id, url).await;
+    sqlx::query("UPDATE outgoing_webhooks SET events = ARRAY['job.cancelled'] WHERE id = $1")
+        .bind(&hook)
+        .execute(pool)
+        .await
+        .unwrap();
+    hook
+}
+
+/// The jobs whose `job.cancelled` is stored for the webhook.
+async fn cancelled_stored(pool: &sqlx::PgPool, hook: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT payload->'data'->>'job_id') FROM outgoing_webhook_deliveries \
+         WHERE webhook_id = $1 AND event = 'job.cancelled'",
+    )
+    .bind(hook)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// They went into memory without a pause, and what found no place was dropped.
+#[tokio::test]
+async fn a_sweep_over_more_jobs_than_places_loses_no_event() {
+    let db = TestDatabase::new().await;
+    let tenant = seed_tenant(db.pool()).await;
+    let receiver = Receiver::start(200, Duration::ZERO).await;
+    let hook = insert_cancelled_hook(db.pool(), &tenant.org_id, &receiver.url).await;
+    seed_dependents(db.pool(), &tenant.org_id, "dead", "deadletter").await;
+    let webhooks = small_service(&db);
+    let scheduler = Scheduler::new(
+        Arc::clone(&db.pool),
+        None,
+        Arc::new(Metrics::new()),
+        Arc::clone(&webhooks),
+    );
+
+    scheduler.update_job_dependencies().await.unwrap();
+    webhooks.finish().await;
+    assert_eq!(webhooks.deliveries_dropped(), 0);
+    assert_eq!(cancelled_stored(db.pool(), &hook).await, DEPENDENTS as i64);
+
+    // Jobs whose worker died at the last attempt, each with a webhook of its own.
+    sqlx::query(
+        "INSERT INTO jobs (id, organization_id, queue_name, payload, status, max_retries, \
+                           lease_expires_at, started_at, completion_webhook) \
+         SELECT 'lost-' || n, $1, 'q', '{}', 'processing', 0, NOW() - INTERVAL '1 second', \
+                NOW(), $2 FROM generate_series(1, 50) n",
+    )
+    .bind(&tenant.org_id)
+    .bind(&receiver.url)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    scheduler.recover_expired_leases().await.unwrap();
+    webhooks.finish().await;
+    assert_eq!(webhooks.completions_dropped(), 0);
+    assert_eq!(webhooks.deliveries_dropped(), 0);
+}
+
+#[tokio::test]
+async fn deleting_a_job_that_many_wait_for_loses_no_event() {
+    let db = TestDatabase::new().await;
+    let tenant = seed_tenant(db.pool()).await;
+    let receiver = Receiver::start(200, Duration::ZERO).await;
+    let hook = insert_cancelled_hook(db.pool(), &tenant.org_id, &receiver.url).await;
+    let webhooks = small_service(&db);
+    let app = app_with(&db, &webhooks);
+
+    seed_dependents(db.pool(), &tenant.org_id, "purged", "deadletter").await;
+    let purge = json!({"confirm": true});
+    let (status, body) = call(&app, &tenant, "POST", "/jobs/dlq/purge", Some(purge)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The end of the process waits for what still waits for a place.
+    webhooks.finish().await;
+    assert_eq!(webhooks.deliveries_dropped(), 0, "purge");
+    assert_eq!(cancelled_stored(db.pool(), &hook).await, DEPENDENTS as i64);
+
+    seed_dependents(db.pool(), &tenant.org_id, "queued", "failed").await;
+    let (status, body) = call(
+        &app,
+        &tenant,
+        "DELETE",
+        "/queues/first?delete_jobs=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    webhooks.finish().await;
+    assert_eq!(webhooks.deliveries_dropped(), 0, "queue deletion");
+    assert_eq!(
+        cancelled_stored(db.pool(), &hook).await,
+        2 * DEPENDENTS as i64
+    );
+
+    // In batches, as the scheduler carries on with a large one.
+    seed_dependents(db.pool(), &tenant.org_id, "batched", "failed").await;
+    sqlx::query(
+        "INSERT INTO pending_deletions (organization_id, queue_name, jobs_until, worked_at) \
+         VALUES ($1, 'first', NOW(), NOW() - INTERVAL '1 hour')",
+    )
+    .bind(&tenant.org_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let announce = Announcer::new(None, Arc::clone(&webhooks));
+    spooled_backend::deletions::finish_abandoned(db.pool(), &announce)
+        .await
+        .unwrap();
+    webhooks.finish().await;
+    assert_eq!(webhooks.deliveries_dropped(), 0, "batches");
+    assert_eq!(
+        cancelled_stored(db.pool(), &hook).await,
+        3 * DEPENDENTS as i64
+    );
 }

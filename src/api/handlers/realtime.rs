@@ -32,6 +32,7 @@ pub use crate::announce::RealtimeEvent;
 
 use crate::announce::events_channel;
 use crate::api::handlers::auth::{is_token_revoked, Claims};
+use crate::api::handlers::org_events::OrgEvents;
 use crate::api::handlers::require_queue_access;
 use crate::api::AppState;
 use crate::cache::RedisCache;
@@ -935,15 +936,17 @@ pub async fn websocket_handler(
 /// Called before the request is answered. A client that has its answer may
 /// create a job at once, and used to miss the events of the moment in which the
 /// server was still connecting to Redis.
-async fn listen(
-    state: &AppState,
-    org_id: &str,
-) -> Result<Option<redis::aio::PubSubStream>, StreamEnd> {
+async fn listen(state: &AppState, org_id: &str) -> Result<Option<OrgEvents>, StreamEnd> {
     let Some(cache) = &state.cache else {
         return Ok(None);
     };
     match cache.subscribe(&events_channel(org_id)).await {
-        Ok(pubsub) => Ok(Some(pubsub.into_on_message())),
+        Ok(pubsub) => {
+            let payloads = pubsub
+                .into_on_message()
+                .filter_map(|message| std::future::ready(message.get_payload::<String>().ok()));
+            Ok(Some(OrgEvents::new(org_id, payloads)))
+        }
         Err(e) => {
             warn!(error = %e, org_id = %org_id, "Realtime stream could not subscribe to the org's events");
             Err(StreamEnd::ChannelClosed)
@@ -1012,7 +1015,7 @@ async fn handle_websocket(
     events: Option<Vec<String>>,
     mut auth: StreamAuth,
     slot: ConnectionSlot,
-    channel: Result<Option<redis::aio::PubSubStream>, StreamEnd>,
+    channel: Result<Option<OrgEvents>, StreamEnd>,
     state: AppState,
 ) {
     let (mut sender, mut receiver) = socket.split();
@@ -1660,17 +1663,10 @@ fn sse_channel_closed() -> Event {
 }
 
 /// Wait for the next payload on the org pub/sub channel. Resolves to `None` once
-/// the channel closes; pends forever when there is no channel (no Redis).
-async fn next_pubsub_payload(messages: &mut Option<redis::aio::PubSubStream>) -> Option<String> {
+/// the channel closes or the client was too slow; pends forever when there is no channel (no Redis).
+async fn next_pubsub_payload(messages: &mut Option<OrgEvents>) -> Option<String> {
     match messages {
-        Some(stream) => {
-            while let Some(msg) = stream.next().await {
-                if let Ok(payload) = msg.get_payload::<String>() {
-                    return Some(payload);
-                }
-            }
-            None
-        }
+        Some(events) => events.next().await,
         None => std::future::pending().await,
     }
 }

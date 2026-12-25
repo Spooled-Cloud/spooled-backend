@@ -563,24 +563,13 @@ impl QueueServiceImpl {
 
         Ok(job)
     }
-}
 
-#[tonic::async_trait]
-impl QueueService for QueueServiceImpl {
-    /// Enqueue a new job
-    async fn enqueue(
+    /// `Enqueue` of an authenticated caller, from the quota to the announcement.
+    async fn enqueue_job(
         &self,
-        request: Request<EnqueueRequest>,
+        auth: &GrpcAuthContext,
+        req: EnqueueRequest,
     ) -> Result<Response<EnqueueResponse>, Status> {
-        // Authenticate
-        let auth =
-            authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
-                .await?;
-        // Enforce plan-based rate limits (org + optional per-key override)
-        self.enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
-            .await?;
-        let req = request.into_inner();
-
         // Validate queue name
         Self::validate_queue_name(&req.queue_name)?;
 
@@ -860,7 +849,7 @@ impl QueueService for QueueServiceImpl {
                 &mut *tx,
                 &auth.organization_id,
                 idempotency_key.as_deref().unwrap_or_default(),
-                queue_scope_filter(&auth),
+                queue_scope_filter(auth),
             )
             .await
             .map(|replay| replay.filter(|r| r.in_scope).map(|r| (r.id, false))),
@@ -946,6 +935,26 @@ impl QueueService for QueueServiceImpl {
             job_id: returned_id,
             created,
         }))
+    }
+}
+
+#[tonic::async_trait]
+impl QueueService for QueueServiceImpl {
+    /// Enqueue a new job
+    async fn enqueue(
+        &self,
+        request: Request<EnqueueRequest>,
+    ) -> Result<Response<EnqueueResponse>, Status> {
+        // Authenticate
+        let auth =
+            authenticate_request_with_cache(self.pool.as_ref(), self.cache.as_ref(), &request)
+                .await?;
+        // Enforce plan-based rate limits (org + optional per-key override)
+        self.enforce_rate_limits(&auth.organization_id, &auth.api_key_id, auth.rate_limit)
+            .await?;
+        let req = request.into_inner();
+        let this = self.clone();
+        settle::to_the_end(async move { this.enqueue_job(&auth, req).await }).await
     }
 
     /// Dequeue jobs for processing

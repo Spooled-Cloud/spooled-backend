@@ -26,6 +26,7 @@ use crate::models::{
     ListInboundDeliveriesQuery, WebhookDeliverySummary, INBOUND_DELIVERY_CREATED,
     INBOUND_DELIVERY_DUPLICATE,
 };
+use crate::queue::settle;
 
 /// Maximum webhook payload size (5MB)
 const MAX_WEBHOOK_PAYLOAD_SIZE: usize = 5 * 1024 * 1024;
@@ -127,6 +128,16 @@ pub async fn custom(
     Path(org_id): Path<String>,
     headers: HeaderMap,
     ValidatedJson(request): ValidatedJson<CustomWebhookRequest>,
+) -> AppResult<Json<CustomWebhookResponse>> {
+    settle::to_the_end(take_event(state, org_id, headers, request)).await
+}
+
+/// [`custom`], from the quota to the announcement.
+async fn take_event(
+    state: AppState,
+    org_id: String,
+    headers: HeaderMap,
+    request: CustomWebhookRequest,
 ) -> AppResult<Json<CustomWebhookResponse>> {
     // In production, require HTTPS for webhooks
     validate_https_in_production(&state, &headers)?;

@@ -37,6 +37,7 @@ use crate::{
         WorkflowStatus, DEPENDENCY_CANCEL_REASONS,
     },
     outgoing_webhooks::events,
+    queue::settle,
 };
 
 /// Whether a key sees the workflow `w`; `$scope` is the parameter with its
@@ -348,6 +349,15 @@ pub async fn create(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     ValidatedJson(request): ValidatedJson<CreateWorkflowRequest>,
+) -> AppResult<Json<CreateWorkflowResponse>> {
+    settle::to_the_end(create_workflow(state, ctx, request)).await
+}
+
+/// [`create`], from the quota to the announcement.
+async fn create_workflow(
+    state: AppState,
+    ctx: ApiKeyContext,
+    request: CreateWorkflowRequest,
 ) -> AppResult<Json<CreateWorkflowResponse>> {
     let workflow_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
@@ -850,6 +860,15 @@ pub async fn retry(
     Extension(ctx): Extension<ApiKeyContext>,
     Path(workflow_id): Path<String>,
 ) -> AppResult<Json<WorkflowResponse>> {
+    settle::to_the_end(retry_and_announce(state, ctx, workflow_id)).await
+}
+
+/// [`retry`] with its announcement.
+async fn retry_and_announce(
+    state: AppState,
+    ctx: ApiKeyContext,
+    workflow_id: String,
+) -> AppResult<Json<WorkflowResponse>> {
     let retried = repeat_on_conflict("workflow retry", || {
         retry_in_transaction(&state, &ctx, &workflow_id)
     })
@@ -896,6 +915,15 @@ pub async fn cancel(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     Path(workflow_id): Path<String>,
+) -> AppResult<Json<WorkflowResponse>> {
+    settle::to_the_end(cancel_and_announce(state, ctx, workflow_id)).await
+}
+
+/// [`cancel`] with its announcement.
+async fn cancel_and_announce(
+    state: AppState,
+    ctx: ApiKeyContext,
+    workflow_id: String,
 ) -> AppResult<Json<WorkflowResponse>> {
     // Everyone locks the steps before the workflow, but a step that comes back
     // to `pending` meanwhile (a lost lease) is locked after it. Postgres aborts

@@ -47,6 +47,7 @@ pub mod email_login;
 pub mod health;
 pub mod jobs;
 pub mod metrics;
+mod org_events;
 pub mod organizations;
 pub mod outgoing_webhooks;
 pub mod queues;

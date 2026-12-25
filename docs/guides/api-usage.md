@@ -1579,7 +1579,7 @@ The name in brackets is the SSE `event:` and the name for `events=`.
 |---|---|---|
 | `JobCreated` (`job.created`) | A job is created; not for an idempotent repeat | `job_id`, `queue_name`, `priority` |
 | `JobStatusChange` (`job.status`) | A job's status changes: claimed, completed, failed, cancelled, retried, its lease lost | `job_id`, `queue_name`, `old_status`, `new_status` |
-| `JobCompleted` (`job.completed`) | Right after the change to `completed` | `job_id`, `queue_name`, `duration_ms`, `result` (when the worker sent one) |
+| `JobCompleted` (`job.completed`) | Right after the change to `completed` | `job_id`, `queue_name`, `duration_ms`, `result` (when the worker sent one), `result_omitted` (`true` when the result is larger than 64 KiB: read it with `GET /jobs/{id}`) |
 | `JobFailed` (`job.failed`) | An attempt fails, right after the change to `scheduled` (it is retried) or `deadletter` | `job_id`, `queue_name`, `error`, `retry_count` |
 | `WorkerRegistered` (`worker.registered`) | A worker registers, also again | `worker_id`, `queue_name`, `hostname` |
 | `WorkerHeartbeat` (`worker.heartbeat`) | The **status** of a worker changes: by a heartbeat, or to `offline` when it has sent none for more than 2 minutes. Not for every heartbeat | `worker_id`, `queue_name`, `status` |
@@ -1589,6 +1589,8 @@ The name in brackets is the SSE `event:` and the name for `events=`.
 | `Ping` | On a WebSocket: after connecting, every 30 seconds, and as the answer to a `Ping` | |
 | `Error` | The stream has a problem | `message` |
 
+- A client that reads too slowly is disconnected: when 4 MiB of events wait for it (less when the whole server is busy), the
+  stream ends like one whose event channel closed. Reconnect, and read what was missed over the API.
 - A delayed job that becomes due sends nothing: it counts as `pending` from its time on.
 - There are no events for queues that are paused or resumed, schedules, workflows as a whole or a job's
   progress. [Outgoing webhooks](./webhooks.md#event-types) have the first three.

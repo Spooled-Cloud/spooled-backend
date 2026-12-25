@@ -475,6 +475,8 @@ attempts have failed:
   server stops before it has noted your answer. The `id` in the body stays the same on every attempt.
 - An event is stored a moment after the change it reports. Only a server that is killed in that moment, or
   that cannot store it because of a longer outage of the database or too many events at once, loses it.
+  When Spooled itself changes many jobs at once (it cancels the jobs that wait for a failed or deleted one,
+  or dead-letters the jobs of a lost worker), their events wait up to 15 seconds for their turn to be stored.
   Reconcile with the API where a missing event would hurt.
 
 Five attempts is the default; on a self-hosted deployment the limit is `OUTGOING_WEBHOOK_MAX_ATTEMPTS`

@@ -1281,8 +1281,8 @@ async fn a_stop_sends_the_streams_away_and_ends_quickly() {
         Client::web_socket(narrow(addr).await, "/api/v1/ws", key).await,
         Client::sse(narrow(addr).await, "/api/v1/events", key).await,
     );
-    let big = "x".repeat(500_000);
-    for _ in 0..20 {
+    let big = "x".repeat(50_000);
+    for _ in 0..60 {
         server.publish("a", &big).await;
     }
     // A connection that is kept open for the next request, and a request that
@@ -1371,4 +1371,44 @@ async fn a_stop_sends_the_streams_away_and_ends_quickly() {
         .await
         .unwrap();
     assert_eq!(left, "pending");
+}
+
+/// Every open stream gets a copy of an event, so a large result stays out of it.
+/// The job and its webhook have it whole.
+#[tokio::test]
+async fn a_large_result_is_left_out_of_the_event_only() {
+    let server = Server::start().await;
+    server.hook(&["job.completed"]).await;
+    let mut events = server.listen().await;
+    for (size, omitted) in [(1_000, false), (100_000, true)] {
+        let id = server.enqueue("large", json!({})).await;
+        let lease = server.claim("large").await;
+        let result = json!({"text": "x".repeat(size)});
+        let done = json!({"worker_id": "w", "lease_id": lease, "result": result});
+        server
+            .ok("POST", &format!("/jobs/{id}/complete"), done)
+            .await;
+
+        let event = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let message = events.messages.next().await.unwrap();
+                let text: String = message.get_payload().unwrap();
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["type"] == "JobCompleted" && event["data"]["job_id"] == id {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let data = &event["data"];
+        let text: String = data.to_string().chars().take(300).collect();
+        assert_eq!(data.get("result").is_none(), omitted, "{size}: {text}");
+        assert_eq!(data.get("result_omitted").is_some(), omitted);
+
+        let job = server.ok("GET", &format!("/jobs/{id}"), json!({})).await;
+        assert_eq!(job["result"], result);
+    }
+    let sent = server.webhooks("job.completed", 2).await;
+    assert!(sent.iter().any(|hook| hook.to_string().len() > 100_000));
 }

@@ -388,8 +388,9 @@ pub async fn release_in(
 }
 
 /// Run `work` to its end, even when its caller hangs up or runs into the request
-/// timeout: both drop the handler. A job that was settled just before would stay
-/// unannounced for ever, because a repeated call is only told that it is done.
+/// timeout: both drop the handler. A job that was stored or settled just before would
+/// stay unannounced for ever, because a repeated call is only told that it is done, and
+/// the daily quota reserved for a job that was not stored yet would be lost.
 pub async fn to_the_end<F>(work: F) -> F::Output
 where
     F: Future + Send + 'static,

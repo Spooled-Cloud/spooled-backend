@@ -1266,7 +1266,8 @@ enum CheckoutLink {
     /// The organization was deleted, or never existed here.
     NoOrganization,
     /// The checkout is older than the last billing event applied to the
-    /// organization, which is on `current` (None: on no live subscription).
+    /// organization, or its payment arrived long after the purchase. The organization
+    /// is on `current` (None: on no live subscription).
     Late {
         current: Option<String>,
     },
@@ -1296,6 +1297,7 @@ async fn link_own_checkout(
         customer_id,
         subscription_id,
         event_time,
+        delayed: event.event_type == "checkout.session.async_payment_succeeded",
         allow_late,
     };
 
@@ -1325,6 +1327,10 @@ async fn link_own_checkout(
             link_checkout(state, link(Some(current))).await?
         } else {
             supersede_subscription(state, org_id, subscription_id).await?;
+            error!(org_id = %org_id, session_id = %session_id, subscription_id = %subscription_id,
+                event_id = %event.id,
+                "A checkout was paid after the organization had bought a newer subscription. The \
+                 older one is canceled; check in Stripe whether to refund its payment");
             CheckoutLink::Outdated
         };
     }
@@ -1379,6 +1385,9 @@ struct CheckoutToLink<'a> {
     customer_id: &'a str,
     subscription_id: &'a str,
     event_time: DateTime<Utc>,
+    /// The payment arrived days after the purchase (a bank debit), so the time of
+    /// the event does not tell when it was bought.
+    delayed: bool,
     /// Link although a later event was applied, if the organization is still on
     /// this subscription (the one the checkout was compared with).
     allow_late: Option<Option<String>>,
@@ -1409,7 +1418,8 @@ async fn link_checkout(state: &AppState, checkout: CheckoutToLink<'_>) -> AppRes
     let current = org.current_subscription().map(str::to_string);
     let late = org
         .stripe_last_event_at
-        .is_some_and(|last| last > checkout.event_time);
+        .is_some_and(|last| last > checkout.event_time)
+        || (checkout.delayed && current.is_some());
     if late && !is_current && checkout.allow_late.as_ref() != Some(&current) {
         return Ok(CheckoutLink::Late { current });
     }

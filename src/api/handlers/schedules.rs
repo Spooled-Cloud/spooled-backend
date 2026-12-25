@@ -28,6 +28,7 @@ use crate::models::{
     columns, ApiKeyContext, CreateScheduleRequest, CreateScheduleResponse, CronSchedule, Schedule,
     UpdateScheduleRequest,
 };
+use crate::queue::settle;
 
 /// Refuse to wake a paused schedule up when its queue is new and the plan has no
 /// room for another. A paused schedule holds no queue, so any number of them
@@ -768,6 +769,15 @@ pub async fn trigger(
     State(state): State<AppState>,
     Extension(ctx): Extension<ApiKeyContext>,
     Path(id): Path<String>,
+) -> Result<Json<TriggerResponse>, Response> {
+    settle::to_the_end(trigger_schedule(state, ctx, id)).await
+}
+
+/// [`trigger`], from the quota to the announcement.
+async fn trigger_schedule(
+    state: AppState,
+    ctx: ApiKeyContext,
+    id: String,
 ) -> Result<Json<TriggerResponse>, Response> {
     // Queue scope: firing a schedule is an indirect enqueue into its queue. Out of
     // the key's scope it does not exist, as for every other call.

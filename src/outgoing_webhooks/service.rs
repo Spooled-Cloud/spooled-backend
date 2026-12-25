@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
@@ -34,6 +34,7 @@ use crate::models::WebhookFormat;
 use crate::security::{
     build_outbound_http_client, validate_webhook_url as validate_url_ssrf, UrlValidationOptions,
 };
+use crate::shutdown::Shutdown;
 
 /// Failed deliveries in a row after which a webhook may be switched off. They must
 /// span [`AUTO_DISABLE_HOURS`] too: twenty events fail within seconds when a busy
@@ -66,6 +67,11 @@ pub const MAX_WAITING_DELIVERIES: i64 = 10_000;
 /// Tasks that store events. A burst must not take the connections that requests
 /// are waiting for.
 const STORING_TASKS: usize = 4;
+
+/// How long one sweep may wait, in all its waits together, for places for its
+/// events. Well under the two minutes after which `/health` reports the scheduler
+/// as stalled, and the minute after which a deletion counts as abandoned.
+const SWEEP_PATIENCE: Duration = Duration::from_secs(15);
 
 /// Seconds to wait after the failed attempts 1 to 4: five attempts in 31 minutes.
 /// The first retry comes soon for a receiver that restarts.
@@ -272,6 +278,9 @@ impl DeliveryLimits {
 #[derive(Clone)]
 pub struct OutgoingWebhookService {
     inner: Arc<Inner>,
+    /// Where the events go in a copy that holds them back
+    /// ([`OutgoingWebhookService::holding`]).
+    held: Option<Arc<Mutex<Vec<Event>>>>,
 }
 
 struct Inner {
@@ -286,13 +295,17 @@ struct Inner {
     busy: Mutex<HashMap<String, i32>>,
     /// One permit for each event that is not stored yet.
     room: Arc<Semaphore>,
-    /// As large as `room`, and every event in it holds a permit, so a send never
+    /// The places of the sweeps, which may wait for one. They are places of their
+    /// own: somebody who waits gets every place that becomes free, and a request,
+    /// which does not wait, would find none as long as a sweep is busy.
+    sweep_room: Arc<Semaphore>,
+    /// As large as both rooms, and every event in it holds a permit, so a send never
     /// finds it full.
     queue_tx: mpsc::Sender<Queued>,
     queue_rx: tokio::sync::Mutex<mpsc::Receiver<Queued>>,
     /// Something is due, or a slot is free again.
     wake: Notify,
-    stopping: AtomicBool,
+    stopping: Shutdown,
     /// The tasks start on first use: a runtime is guaranteed there, not in `new`.
     started: OnceLock<()>,
     dropped: AtomicU64,
@@ -305,6 +318,43 @@ struct Inner {
 struct Queued {
     event: Event,
     _room: OwnedSemaphorePermit,
+}
+
+/// What is left of the time that one sweep may wait for places ([`SWEEP_PATIENCE`]).
+pub struct Patience {
+    left: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            left: SWEEP_PATIENCE,
+        }
+    }
+}
+
+impl Patience {
+    /// How long the sweep has waited so far.
+    pub fn waited(&self) -> Duration {
+        SWEEP_PATIENCE.saturating_sub(self.left)
+    }
+}
+
+/// The events of each organization in their order, and the organizations in turn. If
+/// the time for waiting is not enough, it is for the one with thousands of events
+/// that it is not, and not for those that come after it.
+fn take_turns(events: Vec<Event>) -> Vec<Event> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut turns: Vec<(usize, Event)> = events
+        .into_iter()
+        .map(|event| {
+            let turn = seen.entry(event.organization_id.clone()).or_default();
+            *turn += 1;
+            (*turn, event)
+        })
+        .collect();
+    turns.sort_by_key(|(turn, _)| *turn);
+    turns.into_iter().map(|(_, event)| event).collect()
 }
 
 /// Something that happened, and who hears of it.
@@ -451,6 +501,12 @@ fn retry_delay_secs(made: i32) -> u32 {
         .unwrap_or(LATER_RETRY_DELAY_SECS)
 }
 
+/// The places for the events of sweeps, beside those of `queue_capacity`: enough to
+/// keep the storing tasks busy.
+fn sweep_places(limits: DeliveryLimits) -> usize {
+    (limits.queue_capacity / 4).max(1)
+}
+
 impl OutgoingWebhookService {
     pub fn new(pool: PgPool, max_attempts: i32, max_concurrent_deliveries: usize) -> Self {
         Self::with_limits(
@@ -469,8 +525,10 @@ impl OutgoingWebhookService {
             Duration::from_secs(5),
             ORG_WEBHOOK_USER_AGENT,
         );
-        let (queue_tx, queue_rx) = mpsc::channel(limits.queue_capacity);
+        let sweep_places = sweep_places(limits);
+        let (queue_tx, queue_rx) = mpsc::channel(limits.queue_capacity + sweep_places);
         Self {
+            held: None,
             inner: Arc::new(Inner {
                 pool,
                 client,
@@ -479,10 +537,11 @@ impl OutgoingWebhookService {
                 slots: Arc::new(Semaphore::new(limits.max_concurrent)),
                 busy: Mutex::new(HashMap::new()),
                 room: Arc::new(Semaphore::new(limits.queue_capacity)),
+                sweep_room: Arc::new(Semaphore::new(sweep_places)),
                 queue_tx,
                 queue_rx: tokio::sync::Mutex::new(queue_rx),
                 wake: Notify::new(),
-                stopping: AtomicBool::new(false),
+                stopping: Shutdown::default(),
                 started: OnceLock::new(),
                 dropped: AtomicU64::new(0),
                 completions_dropped: AtomicU64::new(0),
@@ -510,10 +569,9 @@ impl OutgoingWebhookService {
 
     /// Events that are not stored yet.
     pub fn deliveries_queued(&self) -> usize {
-        self.inner
-            .limits
-            .queue_capacity
-            .saturating_sub(self.inner.room.available_permits())
+        let inner = &self.inner;
+        (inner.limits.queue_capacity + sweep_places(inner.limits))
+            .saturating_sub(inner.room.available_permits() + inner.sweep_room.available_permits())
     }
 
     /// Events and deliveries for organizations' webhooks that were dropped, since
@@ -534,9 +592,10 @@ impl OutgoingWebhookService {
         self.inner.ensure_started();
     }
 
-    /// Take no more deliveries. They stay stored for the next server.
+    /// Take no more deliveries, and end the waiting of sweeps. What is stored stays
+    /// for the next server.
     pub fn stop_sending(&self) {
-        self.inner.stopping.store(true, Ordering::SeqCst);
+        self.inner.stopping.begin();
         self.inner.wake.notify_one();
     }
 
@@ -545,7 +604,13 @@ impl OutgoingWebhookService {
     pub async fn finish(&self) {
         let all = |permits: usize| u32::try_from(permits).unwrap_or(u32::MAX);
         let (inner, limits) = (&self.inner, self.inner.limits);
+        // Events that wait for a place come first.
+        inner.stopping.released().await;
         let _stored = inner.room.acquire_many(all(limits.queue_capacity)).await;
+        let _swept = inner
+            .sweep_room
+            .acquire_many(all(sweep_places(limits)))
+            .await;
         let _sent = inner.slots.acquire_many(all(limits.max_concurrent)).await;
     }
 
@@ -562,10 +627,51 @@ impl OutgoingWebhookService {
     ) {
         let event = Event::new(organization_id, event, resource_id, payload);
         let implied = event.implied();
-        self.inner.queue(event);
+        self.queue(event);
         if let Some(implied) = implied {
-            self.inner.queue(implied);
+            self.queue(implied);
         }
+    }
+
+    fn queue(&self, event: Event) {
+        match &self.held {
+            Some(held) => held.lock().unwrap_or_else(|e| e.into_inner()).push(event),
+            None => self.inner.queue(event),
+        }
+    }
+
+    /// A copy that keeps its events until [`Self::queue_held`]. For whoever changes
+    /// many jobs at once: [`Self::spawn_dispatch`] drops what finds no place.
+    pub fn holding(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            held: Some(Arc::default()),
+        }
+    }
+
+    /// Queue the events of a copy from [`Self::holding`], and wait for places while
+    /// `patience` lasts. After that, and once the server stops, an event that finds
+    /// no place is dropped and counted.
+    ///
+    /// Not inside a transaction or with a lock: the events ahead may be waiting for a
+    /// database that is away.
+    pub async fn queue_held(&self, patience: &mut Patience) {
+        let _hold = self.inner.stopping.hold();
+        let Some(held) = &self.held else { return };
+        let events = std::mem::take(&mut *held.lock().unwrap_or_else(|e| e.into_inner()));
+        for event in take_turns(events) {
+            self.inner.queue_patiently(event, patience).await;
+        }
+    }
+
+    /// [`Self::queue_held`] in a task of its own, for a request, which need not wait.
+    /// [`Self::finish`] waits for it.
+    pub fn spawn_queue_held(self) {
+        let hold = self.inner.stopping.hold();
+        tokio::spawn(async move {
+            self.queue_held(&mut Patience::default()).await;
+            drop(hold);
+        });
     }
 
     /// Tell the URL a job carries (`completion_webhook`) that the job has ended.
@@ -580,7 +686,7 @@ impl OutgoingWebhookService {
     ) {
         let mut event = Event::new(organization_id.to_string(), event, String::new(), payload);
         event.completion = Some(CompletionTarget { url, secret });
-        self.inner.queue(event);
+        self.queue(event);
     }
 
     /// Store an event for an organization's webhooks and return when that is done.
@@ -689,9 +795,40 @@ impl Inner {
             self.note_drop("too many events at once", &event);
             return;
         };
+        self.queue_in(room, event);
+    }
+
+    fn queue_in(&self, room: OwnedSemaphorePermit, event: Event) {
         if let Err(e) = self.queue_tx.try_send(Queued { event, _room: room }) {
             self.note_drop("event queue closed", &e.into_inner().event);
         }
+    }
+
+    /// Queue an event of a sweep, which may wait for a place.
+    async fn queue_patiently(self: &Arc<Self>, event: Event, patience: &mut Patience) {
+        self.ensure_started();
+        match self.sweep_place(patience).await {
+            Some(place) => self.queue_in(place, event),
+            None => self.queue(event),
+        }
+    }
+
+    /// `None`: there is none, and no more time to wait for one.
+    async fn sweep_place(&self, patience: &mut Patience) -> Option<OwnedSemaphorePermit> {
+        if let Ok(place) = Arc::clone(&self.sweep_room).try_acquire_owned() {
+            return Some(place);
+        }
+        if patience.left.is_zero() || self.stopping.has_begun() {
+            return None;
+        }
+        let began = tokio::time::Instant::now();
+        let place = tokio::select! {
+            place = Arc::clone(&self.sweep_room).acquire_owned() => place.ok(),
+            _ = self.stopping.begun() => None,
+            _ = tokio::time::sleep(patience.left) => None,
+        };
+        patience.left = patience.left.saturating_sub(began.elapsed());
+        place
     }
 
     fn note_drop(&self, reason: &str, event: &Event) {
@@ -856,7 +993,7 @@ impl Inner {
     /// Send what is due, for ever.
     async fn send_due(self: Arc<Self>) {
         let mut closed_unwanted: Option<Instant> = None;
-        while !self.stopping.load(Ordering::SeqCst) {
+        while !self.stopping.has_begun() {
             if closed_unwanted.is_none_or(|at| at.elapsed() >= CLOSE_UNWANTED_EVERY) {
                 closed_unwanted = Some(Instant::now());
                 if let Err(e) = sqlx::query(CLOSE_UNWANTED_SQL).execute(&self.pool).await {
@@ -872,7 +1009,7 @@ impl Inner {
             while let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() {
                 slots.push(slot);
             }
-            if self.stopping.load(Ordering::SeqCst) {
+            if self.stopping.has_begun() {
                 return;
             }
             let taken = self.take_due(slots.len()).await.unwrap_or_else(|e| {
@@ -1373,6 +1510,100 @@ mod tests {
             MAX_SENDERS
         );
         assert_eq!(limits(2, 0, 9).normalized(), limits(2, 1, 2));
+    }
+
+    /// A service with 4 places for requests and 1 for sweeps, whose database never
+    /// answers: an event keeps its place for minutes. With a paused clock.
+    fn without_database() -> OutgoingWebhookService {
+        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let limits = DeliveryLimits {
+            max_concurrent: 1,
+            queue_capacity: 4,
+            per_webhook_concurrency: 1,
+        };
+        OutgoingWebhookService::with_limits(pool, 1, limits)
+    }
+
+    fn cancel_jobs(service: &OutgoingWebhookService, org_id: &str, jobs: usize) {
+        for n in 0..jobs {
+            service.spawn_dispatch(
+                org_id.into(),
+                "job.cancelled".into(),
+                n.to_string(),
+                json!({}),
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sweep_waits_once_for_all_its_events_and_then_drops() {
+        let service = without_database();
+        let mut patience = Patience::default();
+        let began = tokio::time::Instant::now();
+        for _ in 0..2 {
+            let sweep = service.holding();
+            cancel_jobs(&sweep, "o", 10);
+            sweep.queue_held(&mut patience).await;
+        }
+        let waited = began.elapsed();
+        assert!(
+            waited >= SWEEP_PATIENCE && waited < SWEEP_PATIENCE + Duration::from_secs(1),
+            "{waited:?}"
+        );
+        // One place of the sweeps, and then the four of everybody.
+        assert_eq!(service.deliveries_queued(), 5);
+        assert_eq!(service.deliveries_dropped(), 15);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sweep_that_waits_takes_no_place_from_a_request() {
+        let service = without_database();
+        let sweep = service.holding();
+        cancel_jobs(&sweep, "large", 1_000);
+        let waiting = tokio::spawn(async move {
+            sweep.queue_held(&mut Patience::default()).await;
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel_jobs(&service, "small", 4);
+        assert_eq!(service.deliveries_dropped(), 0);
+        assert_eq!(service.deliveries_queued(), 5);
+        assert!(!waiting.is_finished());
+        waiting.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_the_server_ends_the_waiting() {
+        let service = without_database();
+        let sweep = service.holding();
+        cancel_jobs(&sweep, "o", 10);
+        let began = tokio::time::Instant::now();
+        sweep.spawn_queue_held();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(service.deliveries_queued(), 1, "the others wait");
+        service.stop_sending();
+        // The end of the process waits for the task as well.
+        service.inner.stopping.released().await;
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert_eq!(service.deliveries_queued(), 5);
+        assert_eq!(service.deliveries_dropped(), 5);
+    }
+
+    #[test]
+    fn organizations_take_turns_in_a_sweep() {
+        let event = |org: &str, job: &str| {
+            Event::new(org.into(), "job.cancelled".into(), job.into(), json!({}))
+        };
+        let events = vec![
+            event("a", "1"),
+            event("a", "2"),
+            event("a", "3"),
+            event("b", "4"),
+        ];
+        let order: Vec<String> = take_turns(events)
+            .into_iter()
+            .map(|event| event.resource_id)
+            .collect();
+        assert_eq!(order, ["1", "4", "2", "3"]);
     }
 
     #[test]

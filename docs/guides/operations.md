@@ -349,7 +349,7 @@ VACUUM FULL jobs;
 | `spooled_api_request_duration_seconds` | API latency | p99 > 1s |
 | `spooled_database_connections_active` / `spooled_database_connections_max` | Pool usage | > 80% warning, > 95% critical |
 | `spooled_outgoing_webhook_deliveries_dropped_total` | Org webhook events that were not stored: too many at once, 10,000 deliveries of the webhook waiting, or a database error | Any increase |
-| `spooled_outgoing_webhook_queue_depth` | Webhook events in memory, on their way into the database. What waits there to be sent: `SELECT count(*) FROM outgoing_webhook_deliveries WHERE next_attempt_at IS NOT NULL` | Close to 16 x `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` (1,024 by default) |
+| `spooled_outgoing_webhook_queue_depth` | Webhook events in memory, on their way into the database. What waits there to be sent: `SELECT count(*) FROM outgoing_webhook_deliveries WHERE next_attempt_at IS NOT NULL` | Close to 16 x `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` (1,024 by default). A large sweep or deletion alone keeps it at a quarter of that for some seconds |
 | `spooled_outgoing_webhook_deliveries_in_flight` | Webhook requests in flight | At `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` for long |
 | `spooled_completion_webhooks_dropped_total` | The same for the completion webhooks of jobs | Any increase |
 
@@ -628,7 +628,7 @@ Postgres connections use TLS when the URL asks for it (`sslmode=require` / `veri
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OUTGOING_WEBHOOK_MAX_ATTEMPTS` | `5` | Delivery attempts per event before giving up: 10 seconds, 1, 5 and 25 minutes apart, every later one an hour |
-| `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` | `64` | Webhook requests in flight per server, completion webhooks of jobs included. One webhook gets at most a quarter. Also sizes the memory for events that are not stored yet (16 per request; events past it are dropped and counted) |
+| `OUTGOING_WEBHOOK_MAX_CONCURRENT_DELIVERIES` | `64` | Webhook requests in flight per server, completion webhooks of jobs included. One webhook gets at most a quarter. Also sizes the memory for events that are not stored yet: 16 per request, and 4 more for those of the server's own sweeps, of dead-letter purges and of queue deletions. An event of a request that finds no place is dropped and counted; a sweep waits for places, up to 15 seconds in all |
 
 Deliveries wait in `outgoing_webhook_deliveries` (`next_attempt_at` is set) and any server sends them, so a
 restart loses none. A server that stops lets the requests in flight end; what it had taken when it was

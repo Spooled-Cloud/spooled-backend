@@ -1120,3 +1120,82 @@ async fn only_failed_sign_ins_are_counted() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert!((1..=60).contains(&retry_after(&headers)), "{headers:?}");
 }
+
+/// Redis remembers a refused key for a minute. Switched on again, the key works at once.
+#[tokio::test]
+async fn a_key_switched_on_again_works_at_once() {
+    let db = TestDatabase::new().await;
+    let (cache, _redis) = redis().await;
+    let app = server_with(&db, Some(cache), settings());
+    let t = tenant(&db).await;
+    let (key, id) = api_key(&db, &t.org_id, &["*"], false).await;
+    let uri = format!("/api/v1/api-keys/{id}");
+    let list = "/api/v1/organizations";
+
+    for on in [false, true] {
+        let body = Some(json!({"is_active": on}));
+        let (status, body) = with_key(&app, &t.key, "PUT", &uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = with_key(&app, &key, "GET", list, None).await;
+        let expected = if on {
+            StatusCode::OK
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(status, expected, "{body}");
+    }
+}
+
+/// Others may have used up the tries of an address. The code of the one who is
+/// refused then was not looked at, so it still works after the wait.
+#[tokio::test]
+async fn a_refused_try_does_not_spend_the_billing_code() {
+    let db = TestDatabase::new().await;
+    let app = server(&db);
+    let owner = tenant(&db).await;
+    let target = format!("new-{}", owner.email);
+    let set = |t: &Tenant| format!("/api/v1/organizations/{}", t.org_id);
+    let address = Some(json!({ "billing_email": target }));
+
+    for _ in 0..2 {
+        let stranger = tenant(&db).await;
+        with_key(&app, &stranger.key, "PUT", &set(&stranger), address.clone()).await;
+        for _ in 0..5 {
+            let (status, body) = with_key(&app, &stranger.key, "POST", CONFIRM, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            for _ in 0..5 {
+                let wrong = Some(json!({"code": "abcdef"}));
+                with_key(&app, &stranger.key, "POST", CONFIRM_CODE, wrong).await;
+            }
+        }
+    }
+
+    with_key(&app, &owner.key, "PUT", &set(&owner), address).await;
+    sqlx::query("DELETE FROM sign_in_counts WHERE resets_at > NOW() AND count = 10")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let (status, body) = with_key(&app, &owner.key, "POST", CONFIRM, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let code: String = sqlx::query_scalar(
+        "SELECT substr(code, 8) FROM email_login_codes \
+         WHERE organization_id = $1 AND code LIKE 'verify:%'",
+    )
+    .bind(&owner.org_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let right = Some(json!({ "code": code }));
+    for _ in 0..6 {
+        let (status, body) = with_key(&app, &owner.key, "POST", CONFIRM_CODE, right.clone()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    }
+
+    // The hour is over.
+    sqlx::query("DELETE FROM sign_in_counts")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let (status, body) = with_key(&app, &owner.key, "POST", CONFIRM_CODE, right).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

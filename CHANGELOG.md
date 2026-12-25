@@ -9,6 +9,28 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.137] - 2026-12-25
+
+### Changed
+
+- **A result larger than 64 KiB is left out of the realtime event `job.completed`** (WebSocket and SSE). The event then has `result_omitted: true`, and `GET /jobs/{id}` has the result. Every open stream gets a copy of an event.
+  Webhooks carry the whole result as before.
+- **What waits for a client that reads too slowly is limited.** When 4 MiB of events wait for it, its stream ends like one whose event channel closed, and the client connects again. The server kept them all in memory.
+
+### Fixed
+
+- **Webhook events are no longer lost when many jobs change at once.** When the server cancelled the jobs that waited for a failed or deleted one, dead-lettered the jobs of lost workers, or a purge or the deletion of a queue
+  cancelled dependents, the events and completion webhooks beyond about 1,000 at a time were dropped. They now wait up to 15 seconds for their turn to be stored, and take no places from the events of single requests.
+- **An enqueue whose caller hung up no longer uses up the daily quota.** When the connection was closed, or the request ran into its timeout, before the job was stored, the job did not exist but still counted for the day; a bulk
+  request lost its whole number. The request is now worked on to its end: `POST /jobs`, `/jobs/bulk`, `/workflows`, `/schedules/{id}/trigger`, incoming webhooks and gRPC `Enqueue`. Repeat a request that got no answer with the same
+  idempotency key, and it creates nothing twice.
+- **A job is announced although its caller hung up**, now also when it was created, retried or cancelled: by an enqueue, a retry of the job, the dead-letter queue or the workflow, a purge, or the cancel of a workflow. 0.1.136 did this
+  for the reports of workers and the cancel of a job.
+- **A bank debit that settles late no longer replaces a newer purchase.** A customer who chose a plan by bank debit and bought another one by card before the debit arrived was put back on the first one, and the newer
+  subscription was cancelled. Now the subscription that was bought last stays. The log names the payment of the older one, which is not refunded by itself.
+- **An API key that is switched on again works at once.** When it had been used while it was off, it was refused for up to a minute more.
+- **A code for a billing address stays good** when it is refused only because others used up the tries for that address. Each refusal counted against the code, and after five of them it was dead.
+
 ## [0.1.136] - 2026-12-24
 
 ### Changed
